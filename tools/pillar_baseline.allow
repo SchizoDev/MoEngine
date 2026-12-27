@@ -1,0 +1,30 @@
+# Reviewed baseline allowlist for `node tools/check_pillars.mjs --full-tree`.
+# Format: <rule-id> <file-path-or-prefix>
+# Only pre-existing reviewed exceptions belong here; new code in active paths must comply.
+
+# Backseat model (keep compiling, do not spend optimization cycles on it)
+* src/models/qwen4exp/
+
+# C++ std::set_terminate crash handler must terminate via std::abort()
+no-library-exit-abort src/platform/process.cpp
+
+# Peer-stage secondary GPU owns its own cells (main card sessions use the KV pool)
+no-hardcoded-concurrency-cap-extended src/dense/stage.cpp
+
+# Offline quantization helper library (not on-load default weight requantization)
+no-silent-onload-ptq src/safetensors/quant_pack.cpp
+no-silent-onload-ptq src/safetensors/mmproj_builder.cpp
+
+# Legacy CPU ISA dispatch / pool unreachable abort guards
+no-library-exit-abort src/kernels/cpu/native_expert.cpp
+no-library-exit-abort src/kernels/cpu/exl3_cpu.cpp
+no-library-exit-abort src/kernels/cpu/exl3_avx512.cpp
+no-library-exit-abort src/kernels/cpu/exl3_avx2.cpp
+no-library-exit-abort src/kernels/cpu/x86_absent.cpp
+no-library-exit-abort src/kernels/cpu/pool.cpp
+
+# Legacy standalone kernel sync helpers (used only by explicit synchronous APIs / unit tests)
+no-kernel-device-sync src/kernels/cuda/quantize_act.cu
+no-kernel-device-sync src/kernels/cuda/elementwise.cu
+no-kernel-device-sync src/kernels/cuda/bf16_gemv.cu
+no-kernel-device-sync src/kernels/cuda/sampler.cu

@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static-and-tools:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Static boundary, logging, include, layering, and plugin-wall checks
+        run: |
+          tools/check_platform_boundary.sh
+          tools/check_stderr_logging.sh
+          tools/check_cu_includes.sh
+          tools/check_model_layering.sh
+          tools/check_plugin_layering.sh
+
+      - name: Web UI log parser and DOM contract tests
+        run: |
+          node tests/web/test_web_logs.cjs
+          node tests/web/test_webui_contract.mjs
+
+      - name: 7-Pillar static quality gate
+        run: |
+          if git rev-parse --verify origin/main >/dev/null 2>&1; then
+            node tools/check_pillars.mjs --diff origin/main...HEAD
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            node tools/check_pillars.mjs --diff HEAD~1...HEAD
+          else
+            node tools/check_pillars.mjs
+          fi
+
+      - name: Install optional offline tool test dependencies
+        run: pip install -r requirements-test.txt
+
+      - name: Tool and quality-gate unit tests
+        run: |
+          PYTHONPATH=tools python -m unittest \
+            tools/test_extract_modifiers.py \
+            tools/test_quality_gates.py \
+            tools/test_tokenizer.py \
+            tools/test_bench_fixtures.py \
+            tools/test_tools_fixes.py \
+            tools/test_architecture_contracts.py \
+            tools/test_bench_abba.py
+          PYTHONPATH=tools/quality_suite python -m unittest tools/quality_suite/test_score.py
+          PYTHONPATH=tools/ci python -m unittest tools/ci/test_vllm_parity_gate.py
+          python -m unittest tools/migrations/test_config_v1_to_v2.py
+
+  core-isolation-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Core-only (-DMOENGINE_PLUGINS="") plugin wall & symbol gate
+        run: |
+          set -euo pipefail
+          tools/check_plugin_layering.sh
+          mkdir -p /tmp/core-gate
+          g++ -std=c++20 -O2 -Wall -Wextra -Iinclude -c src/plugins/registry.cpp -o /tmp/core-gate/registry.o
+          g++ -std=c++20 -O2 -Wall -Wextra -Iinclude -c src/plugins/builtin_plugins.cpp -o /tmp/core-gate/builtin_plugins.o
+          ar rcs /tmp/core-gate/libmoengine_plugins.a /tmp/core-gate/registry.o /tmp/core-gate/builtin_plugins.o
+          g++ -std=c++20 -O2 -Wall -Wextra -Iinclude tests/plugins/format_plugin_test.cpp /tmp/core-gate/libmoengine_plugins.a -o /tmp/core-gate/format_plugin_test
+          /tmp/core-gate/format_plugin_test
+          tools/check_core_symbols.sh /tmp/core-gate

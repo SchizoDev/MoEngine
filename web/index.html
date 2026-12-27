@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>MoEngine</title>
+<link rel="icon" href="web/favicon.svg?v=2" type="image/svg+xml">
+<link rel="icon" href="web/favicon-32.png?v=2" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="web/apple-touch-icon.png?v=2" sizes="180x180">
+<link rel="stylesheet" href="web/app.css">
+<script defer src="web/logs.js"></script>
+<script defer src="web/app.js"></script>
+</head>
+<body>
+
+<header class="taskbar">
+  <div class="brand-box">
+    <span class="brand-ico"><img src="web/mark.svg" alt="MoEngine"></span>
+    <span class="brand-title">MoEngine</span>
+  </div>
+
+  <div class="combo90" id="model-combo">
+    <button type="button" class="combo90-btn" id="model-combo-btn" role="combobox" aria-haspopup="listbox" aria-expanded="false" aria-controls="model-combo-menu" aria-label="Model">
+      <span class="combo90-val" id="model-combo-val">—</span>
+      <span class="combo90-arrow" aria-hidden="true">▼</span>
+    </button>
+    <div class="combo90-menu" id="model-combo-menu" role="listbox" hidden></div>
+  </div>
+
+  <button type="button" class="btn90" id="btn-unload" hidden>Unload</button>
+
+  <div class="well led-box" id="status-pill">
+    <span class="led" id="status-led"></span>
+    <span id="status-text">CONNECTING</span>
+  </div>
+
+  <span class="grow"></span>
+
+  <button type="button" class="btn90" id="btn-theme">Dark / 95</button>
+</header>
+
+<form class="auth-bar" id="auth" hidden>
+  <label for="key">API KEY</label>
+  <input id="key" type="password" autocomplete="off" placeholder="Required by this server">
+  <button type="submit" class="btn90">Connect</button>
+</form>
+
+<main class="desktop">
+  <!-- Empty / Unloaded State -->
+  <section class="win active" id="empty-win" hidden>
+    <div class="win-bar">
+      <div class="win-bar-left"><span class="win-title-patch">IDLE</span></div>
+    </div>
+    <div class="win-body empty-win">
+      <h2 id="empty-title">NO MODEL LOADED</h2>
+      <div class="tb-grp" id="quick-models"></div>
+    </div>
+  </section>
+
+  <div id="active-desktop" style="display:flex; flex-direction:column; gap:10px;">
+    <!-- TELEMETRY -->
+    <section class="win active" data-win="telemetry" aria-label="Telemetry">
+      <div class="win-bar">
+        <div class="win-bar-left"><span class="win-title-patch">TELEMETRY</span></div>
+        <div class="win-bar-right"><span id="gpu-name-hdr">—</span></div>
+      </div>
+      <div class="faceplate">
+        <div class="bay clickable-bay" id="bay-dec" role="button" tabindex="0" aria-label="Inspect decode telemetry">
+          <div class="bay-head"><span>DECODE</span><span class="mono" id="dec-status">IDLE</span></div>
+          <div class="kpi-big idle" id="kpi-dec">0.0<small>tok/s</small></div>
+          <div class="well scope" id="chart-dec"></div>
+        </div>
+
+        <div class="bay clickable-bay" id="bay-pre" role="button" tabindex="0" aria-label="Inspect prefill telemetry">
+          <div class="bay-head"><span>PREFILL</span><span class="mono" id="cache-badge">—</span></div>
+          <div class="kpi-big cy idle" id="kpi-pre">0<small>tok/s</small></div>
+          <div class="well scope cy" id="chart-pre"></div>
+        </div>
+
+        <div class="bay" id="bay-vram">
+          <div class="meter-wrap clickable-meter" id="btn-vram-inspect" role="button" tabindex="0" aria-label="Inspect VRAM breakdown">
+            <div class="bay-head"><span>VRAM</span><span class="mono" id="vram-lbl">—</span></div>
+            <div class="well led-blocks" id="vram-blocks" style="grid-template-columns:repeat(32,1fr);"></div>
+            <div class="swatch-row" id="vram-leg"></div>
+          </div>
+          <div class="meter-wrap" style="margin-top:auto;">
+            <div class="meter-head"><span>EXPERTS</span><b id="exp-lbl">—</b></div>
+            <div class="well led-blocks compact" id="exp-bar" style="grid-template-columns:repeat(32,1fr);"></div>
+          </div>
+        </div>
+
+        <div class="bay" id="bay-gpu">
+          <div class="bay-head"><span>GPU</span><span class="mono" id="cpu-lbl">—</span></div>
+          <div class="hw-row">
+            <div class="hw-cell"><div class="v" id="hw-util">—</div><div class="hw-gauge"><span id="g-util"></span></div></div>
+            <div class="hw-cell"><div class="v" id="hw-pow">—</div><div class="hw-gauge"><span id="g-pow"></span></div></div>
+            <div class="hw-cell"><div class="v" id="hw-temp">—</div><div class="hw-gauge"><span id="g-temp"></span></div></div>
+          </div>
+          <div class="meter-wrap clickable-meter" id="btn-ram-inspect" role="button" tabindex="0" aria-label="Inspect host RAM breakdown" style="margin-top:auto;">
+            <div class="meter-head"><span>RAM</span><b id="ram-lbl">—</b></div>
+            <div class="well led-blocks" id="ram-blocks" style="grid-template-columns:repeat(24,1fr);"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ROW 2: SLOTS + TOKENS | REQUESTS + LOGS -->
+    <div class="grid-mid">
+      <div class="col-stack">
+        <section class="win" data-win="slots" aria-label="Slots">
+          <div class="win-bar">
+            <div class="win-bar-left"><span class="win-title-patch">SLOTS</span></div>
+            <div class="win-bar-right"><span id="slot-count-hdr">—</span></div>
+          </div>
+          <div class="win-body">
+            <button type="button" class="queue-bar" id="queue-bar" hidden aria-label="Inspect queued sessions">
+              <span class="queue-left"><span class="led warn" id="queue-led"></span><span id="queue-lbl">QUEUE</span></span>
+              <span class="queue-right" id="queue-items"></span>
+            </button>
+            <div class="slot-tbl" id="slot-list"></div>
+          </div>
+        </section>
+
+        <section class="win" data-win="tokens" aria-label="Tokens">
+          <div class="win-bar">
+            <div class="win-bar-left"><span class="win-title-patch">TOKENS</span></div>
+            <div class="win-bar-right">
+              <span id="lb-reqs-tot">0 REQS</span>
+              <button type="button" class="btn90" id="btn-reset-tok">Reset</button>
+            </div>
+          </div>
+          <div class="win-body">
+            <div class="token-strip" id="token-grid"></div>
+            <div class="lb-tbl" id="lb-list"></div>
+          </div>
+        </section>
+      </div>
+
+      <div class="col-stack">
+        <div class="mob-tabs" role="tablist">
+          <button type="button" class="btn90 pressed" data-mtab="req">Requests</button>
+          <button type="button" class="btn90" data-mtab="log">Logs</button>
+        </div>
+
+        <section class="win" data-win="requests" id="win-req" aria-label="Requests">
+          <div class="win-bar">
+            <div class="win-bar-left"><span class="win-title-patch">REQUESTS</span></div>
+          </div>
+          <div class="win-body">
+            <div class="req-tbl" id="req-list"></div>
+          </div>
+        </section>
+
+        <section class="win" data-win="logs" id="win-log" aria-label="Logs">
+          <div class="win-bar">
+            <div class="win-bar-left"><span class="win-title-patch">LOGS</span></div>
+            <div class="win-bar-right">
+              <span id="log-status" style="color:var(--fg-3); margin-right:4px;"></span>
+              <button type="button" class="btn90 pressed" data-lf="all">All</button>
+              <button type="button" class="btn90" data-lf="warn" id="btn-warn-filter">Warn (0)</button>
+            </div>
+          </div>
+          <div class="win-body">
+            <div class="well log-well" id="log-well" role="log" aria-live="off"></div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </div>
+</main>
+
+<!-- Modal Dialog -->
+<div class="dlg-backdrop" id="dlg-backdrop" hidden>
+  <section class="win active dlg-win" role="dialog" aria-modal="true" aria-labelledby="dlg-title">
+    <div class="win-bar">
+      <div class="win-bar-left"><span class="win-title-patch" id="dlg-title">INSPECT</span></div>
+      <div class="win-bar-right">
+        <button type="button" class="btn90 ghost" id="dlg-close">X</button>
+      </div>
+    </div>
+    <div class="dlg-body" id="dlg-body"></div>
+  </section>
+</div>
+
+</body>
+</html>

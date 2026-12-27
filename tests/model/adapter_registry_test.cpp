@@ -1,0 +1,38 @@
+// tests/model/adapter_registry_test.cpp - the adapter registry: lookup by architecture and the qwen4exp metadata
+// validation. Host only: no model and no runtime are linked.
+#include "../core/gguf_fixture.hpp"
+#include "moengine/model/adapter.hpp"
+#include "meta_adapters.hpp"
+
+#include <cstdio>
+#include <filesystem>
+
+namespace {
+int failures = 0;
+void check(bool ok, const char* what) {
+    std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
+    if (!ok) ++failures;
+}
+}  // namespace
+
+int main() {
+    using namespace moengine;
+    test::register_meta_adapters();
+    check(model::find_adapter("qwen4exp") != nullptr, "qwen4exp adapter registered");
+    check(model::find_adapter("llama") == nullptr, "an unknown architecture has no adapter");
+
+    const auto dir = std::filesystem::temp_directory_path() / "moengine_adapter_registry_test";
+    std::filesystem::create_directories(dir);
+    using namespace fixture;
+
+    write(dir / "other.gguf", {str("general.architecture", "llama")}, {});
+    check(model::check_architecture(GgufFile((dir / "other.gguf").string())).find("no model adapter") != std::string::npos,
+          "an unregistered architecture is refused by name");
+
+    write(dir / "qwen.gguf", {str("general.architecture", "qwen4exp")}, {});
+    check(model::check_architecture(GgufFile((dir / "qwen.gguf").string())).find("block_count") != std::string::npos,
+          "qwen4exp without its keys is refused");
+
+    std::filesystem::remove_all(dir);
+    return failures ? 1 : 0;
+}

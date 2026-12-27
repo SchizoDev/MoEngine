@@ -1,0 +1,123 @@
+// tests/program/engine_session_test.cpp - Engine::start against a stand-in engine (this binary run with --serve): an
+// error-marked log line during a healthy start does not fail it, an engine that exits before READY does, with its
+// error lines in the reason; an engine with lossy flags reports them. Also the default engine and fixtures paths.
+// CPU only.
+#include "moengine/program/engine_session.hpp"
+#include "moengine/program/info_encoding.hpp"
+
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <string>
+#include <vector>
+
+namespace {
+int failures = 0;
+void check(bool ok, const std::string& what, const std::string& got = "") {
+    std::printf("engine_session %-58s -> %s\n", what.c_str(), ok ? "ok" : "FAILED   <-- WRONG");
+    if (!ok) std::printf("  got: [%s]\n", got.c_str());
+    failures |= !ok;
+}
+
+// The stand-in: `--serve ok` logs a warning and an error line, then serves; `--serve die` logs an error line and exits;
+// `--serve lossy` starts as an engine with Muse's quantized KV flag does.
+int stand_in(const std::string& mode) {
+    if (mode == "lossy") {
+        std::fprintf(stderr, "moengine: warning: lossy flags enabled, these flags will affect the accuracy of the served model\n");
+        std::fprintf(stderr, "moengine: warning: --kv-cache-dtype int8 quantizes KV cache relative to Meta's bf16 baseline\n");
+        std::fflush(stderr);
+        std::printf("INFO batch_slots=1\nINFO lossy=--kv-cache-dtype%%20int8\nREADY 4096 stop\n");
+        std::fflush(stdout);
+        for (std::string line; std::getline(std::cin, line);)
+            if (line.rfind("QUIT", 0) == 0) break;
+        return 0;
+    }
+    std::fprintf(stderr, "moengine serve: warning: a copy was skipped\n");
+    std::fprintf(stderr, "moengine serve: error: a swap failed (layer 3)\n");
+    std::fflush(stderr);
+    if (mode == "die") return 1;
+    std::printf("INFO batch_slots=1\nREADY 4096 stop\n");
+    std::fflush(stdout);
+    for (std::string line; std::getline(std::cin, line);)
+        if (line.rfind("QUIT", 0) == 0) break;
+    return 0;
+}
+
+std::string read_all(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc >= 3 && std::strcmp(argv[1], "--serve") == 0) return stand_in(argv[2]);
+    check(moengine::program::info_encode("--kv-cache-dtype int8") == "--kv-cache-dtype%20int8",
+          "INFO values preserve whitespace through encoding");
+    check(moengine::program::info_decode("--kv-cache-dtype%20int8") == "--kv-cache-dtype int8",
+          "INFO values decode without truncation");
+    check(moengine::program::info_decode(moengine::program::info_encode("100% sure")) == "100% sure",
+          "INFO encoding round-trips percent signs");
+    check(moengine::program::fixture_vocab_refusal(120831, 120832, "d").empty(), "fixtures inside the vocabulary run");
+    check(moengine::program::fixture_vocab_refusal(248069, 0, "d").empty(), "an unknown vocabulary refuses nothing");
+    check(moengine::program::fixture_vocab_refusal(248069, 120832, "d").find("token id 248069, past this model's vocabulary of 120832") != std::string::npos,
+          "fixtures of another tokenizer are refused by id and vocabulary");
+
+    const std::string self = std::filesystem::absolute(argv[0]).string();
+    const std::string dir = std::filesystem::temp_directory_path().string();
+    {
+        const std::string log = dir + "/engine_session_test_ok.log";
+        moengine::program::Engine e;
+        std::string err;
+        const bool up = e.start(self, {"ok"}, log, err);
+        check(up, "an error line in a healthy start does not fail it", err);
+        check(e.info["batch_slots"] == "1", "the INFO line is read", e.info["batch_slots"]);
+        check(e.info.count("lossy") == 0, "a start without lossy flags reports none");
+        e.stop();
+        check(read_all(log).find("error: a swap failed") != std::string::npos, "the error line is in the log");
+        std::filesystem::remove(log);
+    }
+    {
+        const std::string log = dir + "/engine_session_test_die.log";
+        moengine::program::Engine e;
+        std::string err;
+        const bool up = e.start(self, {"die"}, log, err);
+        check(!up, "an engine that exits before READY fails the start");
+        check(err.find("the engine exited before READY") == 0, "the reason says so", err);
+        check(err.find("error: a swap failed (layer 3)") != std::string::npos, "the reason carries the error line", err);
+        check(err.find("warning:") == std::string::npos, "the reason leaves the warning out", err);
+        std::filesystem::remove(log);
+    }
+    {
+        const std::string log = dir + "/engine_session_test_lossy.log";
+        moengine::program::Engine e;
+        std::string err;
+        const bool up = e.start(self, {"lossy"}, log, err);
+        check(up, "a start with lossy flags is a start", err);
+        check(e.info["lossy"] == "--kv-cache-dtype int8", "the complete lossy value is read from INFO", e.info["lossy"]);
+        e.stop();
+        std::filesystem::remove(log);
+    }
+    {   // the engine and fixtures a program uses without --engine / --fixtures
+        namespace fs = std::filesystem;
+        const fs::path top = fs::path(dir) / "engine_session_test_install";
+        fs::remove_all(top);
+        fs::create_directories(top / "bin");
+        const std::string bench = (top / "bin" / "moengine-bench").string(), built = "/build/bin/moengine";
+        check(moengine::program::default_engine(bench, built) == built, "no engine beside the program: the build's");
+        std::ofstream((top / "bin" / "moengine").string()) << "x";
+        fs::permissions(top / "bin" / "moengine", fs::perms::owner_all);
+        const std::string got = moengine::program::default_engine(bench, built);
+        check(got == (top / "bin" / "moengine").string(), "the engine beside the program", got);
+        check(moengine::program::default_engine("", built) == built, "a program that cannot name itself: the build's");
+        check(moengine::program::default_fixtures(top.string(), "/build/data/bench") == "/build/data/bench",
+              "no data/bench in the install: the build's fixtures");
+        fs::create_directories(top / "data" / "bench");
+        check(moengine::program::default_fixtures(top.string(), "/build/data/bench") == (top / "data" / "bench").string(),
+              "the install's data/bench");
+        fs::remove_all(top);
+    }
+    return failures ? 1 : 0;
+}

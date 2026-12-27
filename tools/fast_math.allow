@@ -1,0 +1,12 @@
+# Allowlisted fast-math intrinsics verified by Blackwell (sm_120) bitwise parity tests (#298).
+# Each file listed here has explicit // ptx-ok: annotations on the specific intrinsics required
+# to match the reference kernels bit-for-bit on sm_120 (0 ULP).
+# All other active kernels (gqa_attn.cu, moe_mxfp8.cu, moe_ffn.cu, quantize_swiglu.cu, vision.cu)
+# use IEEE math.
+include/moengine/kernels/gdn_commit.cuh
+src/kernels/cuda/dense_ops.cu
+src/kernels/cuda/gdn_prompt.cu
+src/kernels/cuda/gdn_window.cu
+src/kernels/cuda/gu2.cuh
+src/kernels/cuda/iq_kernels.cu
+src/kernels/cuda/native_mmvq.cu

@@ -1,0 +1,75 @@
+{
+  "models": [
+    {
+      "id": "Qwen4-35B-A3B",
+      "name": "Qwen4 35B A3B",
+      "type": "moe",
+      "maxContext": 1048576,
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "maxGpus": 8,
+      "expertsInRam": true,
+      "pack": null,
+      "guide": "qwen4-35b-a3b.md"
+    },
+    {
+      "id": "NemoChonk-Nano-95B-A7B",
+      "name": "NemoChonk Nano 95B A7B",
+      "type": "moe",
+      "maxContext": 1048576,
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxGpus": 1,
+      "expertsInRam": true,
+      "pack": null,
+      "guide": "nemochonk.md"
+    },
+    {
+      "id": "NemoChonk-Flash-422B-A24B",
+      "name": "NemoChonk Flash 422B A24B",
+      "type": "moe",
+      "maxContext": 1048576,
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxGpus": 1,
+      "expertsInRam": true,
+      "pack": null,
+      "guide": "nemochonk.md"
+    },
+    {
+      "id": "Muse-Glimmer-1.5-30B-NVFP4",
+      "name": "Muse Glimmer 1.5 30B NVFP4",
+      "type": "dense",
+      "maxContext": 1048576,
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxGpus": 1,
+      "expertsInRam": false,
+      "pack": null,
+      "guide": "muse-glimmer.md"
+    },
+    {
+      "id": "Hy4.1-flash",
+      "name": "Hy4.1 Flash NVFP4",
+      "type": "moe",
+      "maxContext": 1048576,
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxGpus": 1,
+      "expertsInRam": true,
+      "pack": null,
+      "guide": "hy4-flash.md"
+    }
+  ]
+}

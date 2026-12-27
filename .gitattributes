@@ -1,0 +1,6 @@
+# copies of real packs' native_experts.txt, parsed byte for byte by tests/core/expert_layout_test.cpp
+tests/data/native_experts/** -text
+
+# exclude internal agent configs from public git-archive exports without disrupting private dev
+.pi export-ignore
+.agents export-ignore

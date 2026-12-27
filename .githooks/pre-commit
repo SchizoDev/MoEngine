@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if command -v node >/dev/null 2>&1 && [ -f tools/check_pillars.mjs ]; then
+  node tools/check_pillars.mjs --staged
+fi
+
+for check in \
+  tools/check_platform_boundary.sh \
+  tools/check_stderr_logging.sh \
+  tools/check_model_layering.sh \
+  tools/check_cu_includes.sh \
+  tools/check_plugin_layering.sh; do
+  if [ -f "$check" ]; then
+    bash "$check"
+  fi
+done

@@ -1,0 +1,457 @@
+// src/platform/process.cpp - see include/moengine/platform/process.hpp.
+#include "moengine/platform/process.hpp"
+
+#include "moengine/core/progress.hpp"
+#include "moengine/platform/file.hpp"
+#include "moengine/platform/system.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <climits>
+#include <csignal>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <string>
+#include <vector>
+
+#include <dlfcn.h>
+#include <execinfo.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+namespace moengine::platform {
+
+namespace {
+/// argv as the exec and spawn calls want it: writable elements, terminated by a null.
+std::vector<char*> c_argv(std::vector<std::string>& args) {
+    std::vector<char*> av;
+    av.reserve(args.size() + 1);
+    for (std::string& s : args) av.push_back(s.data());
+    av.push_back(nullptr);
+    return av;
+}
+
+int exited(int status) {
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return -1;
+}
+}  // namespace
+
+bool spawn_piped(const std::vector<std::string>& argv, const std::string& stderr_path, PipedChild& out,
+                 std::string& err) {
+    out = PipedChild{};
+    if (argv.empty()) { err = "no program to start"; return false; }
+    int in[2] = {-1, -1}, outp[2] = {-1, -1};
+    int lf = -1;
+    auto close_all = [&] {
+        for (int fd : {in[0], in[1], outp[0], outp[1], lf})
+            if (fd >= 0) close(fd);
+    };
+    if (pipe2(in, O_CLOEXEC) != 0 || pipe2(outp, O_CLOEXEC) != 0) {
+        close_all();
+        err = "pipe failed";
+        return false;
+    }
+    const bool inherit_stderr = (stderr_path == "-");
+    if (!inherit_stderr) {
+        if (stderr_path.empty()) {
+            lf = open("/dev/null", O_WRONLY | O_CLOEXEC);
+        } else {
+            lf = open(stderr_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        }
+        if (lf < 0) {
+            const int e = errno;
+            close_all();
+            err = "cannot open child error log " + (stderr_path.empty() ? std::string("/dev/null") : stderr_path) + ": " +
+                  std::strerror(e);
+            return false;
+        }
+    }
+    std::vector<std::string> store = argv;
+    std::vector<char*> av = c_argv(store);
+    const pid_t pid = fork();
+    if (pid < 0) {
+        close_all();
+        err = "fork failed";
+        return false;
+    }
+    if (pid == 0) {
+        auto wire = [](int src, int dst) {
+            if (src == dst) (void) fcntl(dst, F_SETFD, 0);
+            else (void) dup2(src, dst);
+        };
+        wire(in[0], 0);
+        wire(outp[1], 1);
+        if (!inherit_stderr) wire(lf, 2);
+        // Any remaining pipe/log FDs are marked O_CLOEXEC and closed automatically on execv.
+        execv(store[0].c_str(), av.data());
+        _exit(127);
+    }
+    close(in[0]);
+    close(outp[1]);
+    close(lf);
+    out.in_fd = in[1];
+    out.out_fd = outp[0];
+    out.child.id = (int64_t) pid;
+    return true;
+}
+
+bool pipe_write_all(int fd, const void* data, size_t n) {
+    if (fd < 0) return false;
+    const char* p = (const char*) data;
+    size_t off = 0;
+    while (off < n) {
+        const ssize_t w = ::write(fd, p + off, n - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (w == 0) return false;
+        off += (size_t) w;
+    }
+    return true;
+}
+
+int64_t pipe_read(int fd, void* dst, size_t n) {
+    if (fd < 0) { errno = EBADF; return -1; }
+    if (n == 0) return 0;
+    for (;;) {
+        const ssize_t r = ::read(fd, dst, n);
+        if (r < 0 && errno == EINTR) continue;
+        return (int64_t) r;
+    }
+}
+
+bool pipe_wait_readable(int fd, int timeout_ms) {
+    if (fd < 0) return true;
+    pollfd p{fd, POLLIN, 0};
+    const int r = ::poll(&p, 1, timeout_ms);
+    return r != 0;   // an interrupted or failed poll lets the read report it
+}
+
+int child_wait(Child& c, int timeout_ms) {
+    if (c.id <= 0) return -1;
+    const bool block = timeout_ms < 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+        int status = 0;
+        const pid_t r = waitpid((pid_t) c.id, &status, block ? 0 : WNOHANG);
+        if (r == (pid_t) c.id) {
+            c.id = -1;   // reaped: a second wait would report the child as gone
+            return exited(status);
+        }
+        if (r == 0) {   // still running, and the call was not told to wait for it
+            if (std::chrono::steady_clock::now() >= deadline) return -1;
+            const timespec every{0, 20 * 1000 * 1000};   // a look every 20 ms; a signal interrupts it, and it is looked at again
+            (void) nanosleep(&every, nullptr);
+            continue;
+        }
+        if (r < 0 && errno == EINTR) continue;
+        return -1;   // ECHILD: there is nothing left to wait for
+    }
+}
+
+void child_terminate(Child& c) {
+    if (c.id > 0) (void) kill((pid_t) c.id, SIGTERM);
+}
+
+void child_close(Child& c) {
+    c.id = -1;
+}
+
+namespace {
+Child g_stop_child;   // the child a stop signal ends: the run's engine, while it is running
+
+void on_stop_signal(int) noexcept {
+    if (g_stop_child.id > 0) child_terminate(g_stop_child);
+    // The child has been told; this process does not wait for it to finish writing.
+    ::_exit(130);
+}
+}  // namespace
+
+void set_stop_child(const Child& c) { g_stop_child = c; }
+void clear_stop_child() { g_stop_child = Child{}; }
+
+void install_child_stop_signals() {
+    (void) std::signal(SIGINT, on_stop_signal);
+    (void) std::signal(SIGTERM, on_stop_signal);
+}
+
+void ignore_broken_pipe() {
+    (void) std::signal(SIGPIPE, SIG_IGN);
+}
+
+namespace {
+std::atomic<bool> g_crash_logged{false};
+
+struct CrashBuf {
+    char data[512];
+    size_t n = 0;
+
+    void putc(char c) noexcept {
+        if (n + 1 < sizeof data) data[n++] = c;
+    }
+    void puts(const char* s) noexcept {
+        if (s == nullptr) return;
+        for (; *s != '\0' && n + 1 < sizeof data; ++s) data[n++] = *s;
+    }
+    void put_u64(uint64_t v) noexcept {
+        char tmp[24];
+        int k = 0;
+        do {
+            tmp[k++] = (char) ('0' + (v % 10));
+            v /= 10;
+        } while (v != 0);
+        while (k > 0) putc(tmp[--k]);
+    }
+    void put_i64(int64_t v) noexcept {
+        if (v < 0) {
+            putc('-');
+            put_u64((uint64_t) (-(v + 1)) + 1u);
+        } else {
+            put_u64((uint64_t) v);
+        }
+    }
+    void put_hex(uint64_t v, int min_digits = 1) noexcept {
+        static constexpr char kHex[] = "0123456789ABCDEF";
+        char tmp[16];
+        int k = 0;
+        do {
+            tmp[k++] = kHex[v & 0xf];
+            v >>= 4;
+        } while (v != 0 || k < min_digits);
+        puts("0x");
+        while (k > 0) putc(tmp[--k]);
+    }
+};
+
+// `with_memory` is false in a POSIX signal handler: the Linux reading opens and parses /proc files, which is not
+// async-signal-safe.
+void append_crash_stage(CrashBuf& b, bool with_memory) noexcept {
+    const auto& p = moengine::core::progress();
+    const char* where = p.where.load(std::memory_order_relaxed);
+    const int64_t detail = p.detail.load(std::memory_order_relaxed);
+    const int64_t chunk = p.chunk.load(std::memory_order_relaxed);
+    b.puts(" in ");
+    b.puts(where != nullptr ? where : "unknown");
+    if (detail >= 0) {
+        b.puts(" (");
+        b.put_i64(detail);
+        b.putc(')');
+    }
+    if (chunk >= 0) {
+        b.puts(" chunk ");
+        b.put_i64(chunk);
+    }
+    if (!with_memory) return;
+    const ProcessMemory pm = process_memory();
+    if (pm.rss_mib > 0 || pm.avail_mib > 0) {
+        b.puts(", ");
+        b.put_u64(pm.rss_mib);
+        b.puts(" MiB RSS, ");
+        b.put_u64(pm.avail_mib);
+        b.puts(" MiB RAM free");
+    }
+}
+
+void write_crash_line(const CrashBuf& b) noexcept {
+    const ssize_t r = ::write(STDERR_FILENO, b.data, b.n);
+    (void) r;
+}
+
+void write_crash_backtrace() noexcept {
+    void* frames[24]{};
+    const int n = ::backtrace(frames, 24);
+    if (n > 0) ::backtrace_symbols_fd(frames, n, STDERR_FILENO);
+}
+
+void on_terminate() noexcept {
+    if (!g_crash_logged.exchange(true, std::memory_order_relaxed)) {
+        CrashBuf b;
+        b.puts("moengine crash: error: unhandled exception (");
+        try {
+            if (const std::exception_ptr ep = std::current_exception()) std::rethrow_exception(ep);
+            b.puts("unknown exception");
+        } catch (const std::exception& e) {
+            b.puts(e.what());   // inside the catch: the object rethrown can be a copy that ends with it
+        } catch (...) {
+            b.puts("unknown exception");
+        }
+        b.putc(')');
+        append_crash_stage(b, true);
+        b.putc('\n');
+        write_crash_line(b);
+        write_crash_backtrace();
+    }
+    std::abort();
+}
+
+const char* posix_signal_name(int sig) noexcept {
+    switch (sig) {
+        case SIGSEGV: return "SIGSEGV";
+        case SIGBUS: return "SIGBUS";
+        case SIGILL: return "SIGILL";
+        case SIGFPE: return "SIGFPE";
+        case SIGABRT: return "SIGABRT";
+        default: return "signal";
+    }
+}
+
+void on_crash_signal(int sig, siginfo_t* info, void*) noexcept {
+    if (!g_crash_logged.exchange(true, std::memory_order_relaxed)) {
+        CrashBuf b;
+        b.puts("moengine crash: error: ");
+        b.puts(posix_signal_name(sig));
+        if (info != nullptr && info->si_code > 0 && info->si_addr != nullptr) {   // a fault, not a sent signal
+            b.puts(" at ");
+            b.put_hex((uintptr_t) info->si_addr);
+        }
+        append_crash_stage(b, false);
+        b.putc('\n');
+        write_crash_line(b);
+        write_crash_backtrace();
+    }
+    (void) ::raise(sig);   // blocked until this returns, then the default action (SA_RESETHAND) ends the process
+}
+}  // namespace
+
+void install_crash_handler() {
+    (void) std::set_terminate(on_terminate);
+    // backtrace() loads its unwinder on first use, which allocates: do it now, not in the handler
+    void* warm[1];
+    (void) ::backtrace(warm, 1);
+    // a stack overflow of the calling thread faults with no stack left to run a handler on
+    static char alt_stack[64 * 1024];
+    stack_t ss{};
+    ss.ss_sp = alt_stack;
+    ss.ss_size = sizeof alt_stack;
+    (void) ::sigaltstack(&ss, nullptr);
+    struct sigaction sa{};
+    sa.sa_sigaction = on_crash_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_SIGINFO | SA_RESETHAND | SA_ONSTACK;
+    for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT}) (void) sigaction(sig, &sa, nullptr);
+}
+
+void child_kill(Child& c) {
+    if (c.id <= 0) return;
+    (void) ::kill((pid_t) c.id, SIGKILL);
+}
+
+namespace {
+struct CudaCheckpointApi {
+    using InitFn = int (*)(unsigned int);
+    using PidFn = int (*)(int, void*);
+    InitFn cuInit = nullptr;
+    PidFn lock = nullptr;
+    PidFn checkpoint = nullptr;
+    PidFn restore = nullptr;
+    PidFn unlock = nullptr;
+    bool ok = false;
+};
+
+const CudaCheckpointApi& cuda_checkpoint_api() {
+    static const CudaCheckpointApi api = [] {
+        CudaCheckpointApi a;
+        void* handle = ::dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+        if (!handle) return a;
+        a.cuInit = reinterpret_cast<CudaCheckpointApi::InitFn>(::dlsym(handle, "cuInit"));
+        a.lock = reinterpret_cast<CudaCheckpointApi::PidFn>(::dlsym(handle, "cuCheckpointProcessLock"));
+        a.checkpoint = reinterpret_cast<CudaCheckpointApi::PidFn>(::dlsym(handle, "cuCheckpointProcessCheckpoint"));
+        a.restore = reinterpret_cast<CudaCheckpointApi::PidFn>(::dlsym(handle, "cuCheckpointProcessRestore"));
+        a.unlock = reinterpret_cast<CudaCheckpointApi::PidFn>(::dlsym(handle, "cuCheckpointProcessUnlock"));
+        if (!a.cuInit || !a.lock || !a.checkpoint || !a.restore || !a.unlock) return a;
+        if (a.cuInit(0) != 0) return a;
+        a.ok = true;
+        return a;
+    }();
+    return api;
+}
+}  // namespace
+
+bool cuda_checkpoint_available() {
+    return cuda_checkpoint_api().ok;
+}
+
+bool cuda_checkpoint_suspend(int64_t pid, std::string& err) {
+    const auto& api = cuda_checkpoint_api();
+    if (!api.ok) {
+        err = "CUDA driver process checkpointing is not available";
+        return false;
+    }
+    if (pid <= 0) {
+        err = "invalid child pid";
+        return false;
+    }
+    int rc = api.lock(static_cast<int>(pid), nullptr);
+    if (rc != 0) {
+        err = "cuCheckpointProcessLock failed (CUresult " + std::to_string(rc) + ")";
+        return false;
+    }
+    rc = api.checkpoint(static_cast<int>(pid), nullptr);
+    if (rc != 0) {
+        (void) api.unlock(static_cast<int>(pid), nullptr);
+        err = "cuCheckpointProcessCheckpoint failed (CUresult " + std::to_string(rc) + ")";
+        return false;
+    }
+    return true;
+}
+
+bool cuda_checkpoint_resume(int64_t pid, std::string& err) {
+    const auto& api = cuda_checkpoint_api();
+    if (!api.ok) {
+        err = "CUDA driver process checkpointing is not available";
+        return false;
+    }
+    if (pid <= 0) {
+        err = "invalid child pid";
+        return false;
+    }
+    int rc = api.restore(static_cast<int>(pid), nullptr);
+    if (rc != 0) {
+        err = "cuCheckpointProcessRestore failed (CUresult " + std::to_string(rc) + ")";
+        return false;
+    }
+    rc = api.unlock(static_cast<int>(pid), nullptr);
+    if (rc != 0) {
+        err = "cuCheckpointProcessUnlock failed (CUresult " + std::to_string(rc) + ")";
+        return false;
+    }
+    return true;
+}
+
+void set_env(const std::string& name, const std::string& value) {
+    setenv(name.c_str(), value.c_str(), 1);
+}
+
+int spawn_and_wait(const std::vector<std::string>& argv) {
+    if (argv.empty()) { errno = EINVAL; return -1; }
+    // The child's own exec failure has to reach the caller, and a spawn reports it the way the platform does:
+    // posix_spawnp answers with the error the exec would have returned.
+    std::vector<std::string> args = argv;
+    std::vector<char*> av = c_argv(args);
+    pid_t pid = -1;
+    const int e = posix_spawnp(&pid, args[0].c_str(), nullptr, nullptr, av.data(), environ);
+    if (e != 0) { errno = e; return -1; }
+    Child c;
+    c.id = (int64_t) pid;
+    return child_wait(c, -1);
+}
+
+int exec_replacing(const std::vector<std::string>& argv) {
+    if (argv.empty()) { errno = EINVAL; return -1; }
+    std::vector<std::string> args = argv;
+    std::vector<char*> av = c_argv(args);
+    execvp(args[0].c_str(), av.data());
+    return -1;   // errno says why, and it is the caller's message
+}
+
+}  // namespace moengine::platform

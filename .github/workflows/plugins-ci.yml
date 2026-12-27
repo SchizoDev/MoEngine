@@ -1,0 +1,45 @@
+name: Plugins CI (Non-Blocking)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: plugins-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  plugins-cpu-lane:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: One-way plugin header wall check
+        run: tools/check_plugin_layering.sh
+
+      - name: Build and test gguf, basalt, and exl3 quarantine plugins
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/plugin-lane
+          g++ -std=c++20 -O2 -Wall -Wextra -Iinclude plugins/gguf/gguf_plugin.cpp plugins/gguf/gguf_plugin_test.cpp -o /tmp/plugin-lane/plugin_gguf_test
+          /tmp/plugin-lane/plugin_gguf_test
+
+          g++ -std=c++20 -O2 -Wall -Wextra -Iinclude plugins/basalt/basalt_plugin.cpp plugins/basalt/basalt_plugin_test.cpp -o /tmp/plugin-lane/plugin_basalt_test
+          /tmp/plugin-lane/plugin_basalt_test
+
+          g++ -std=c++20 -O2 -Wall -Wextra -Iinclude plugins/exl3/exl3_plugin.cpp plugins/exl3/exl3_plugin_test.cpp -o /tmp/plugin-lane/plugin_exl3_test
+          /tmp/plugin-lane/plugin_exl3_test
+
+          g++ -std=c++20 -O2 -Wall -Wextra -Iinclude \
+            -DMOENGINE_PLUGIN_GGUF=1 -DMOENGINE_PLUGIN_BASALT=1 -DMOENGINE_PLUGIN_EXL3=1 \
+            src/plugins/registry.cpp src/plugins/builtin_plugins.cpp \
+            plugins/gguf/gguf_plugin.cpp plugins/basalt/basalt_plugin.cpp plugins/exl3/exl3_plugin.cpp \
+            tests/plugins/format_plugin_test.cpp -o /tmp/plugin-lane/format_plugin_test
+          /tmp/plugin-lane/format_plugin_test
