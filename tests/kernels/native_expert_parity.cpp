@@ -86,6 +86,23 @@ static uint64_t fnv1a_floats(const std::vector<float>& v) {
     return h;
 }
 
+struct SplitMix64 {
+    uint64_t s;
+    explicit SplitMix64(uint64_t seed) : s(seed) {}
+    uint64_t next() {
+        uint64_t z = (s += 0x9e3779b97f4a7c15ULL);
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        return z ^ (z >> 31);
+    }
+    float signed_unit() {
+        return (float) (next() >> 40) * (2.0f / 16777216.0f) - 1.0f;
+    }
+    float normalish() {
+        return (signed_unit() + signed_unit() + signed_unit() + signed_unit()) * 0.5f;
+    }
+};
+
 static double swiglu_d(const cpu::SwiGlu& s, double g, double u) {
     if (s.gelu) return 0.5 * g * (1.0 + std::tanh(0.7978845608028654 * (g + 0.044715 * g * g * g))) * u;
     if (s.gate_softcap > 0.f) {
@@ -642,14 +659,14 @@ struct Fp32ActFrozenHash {
 // Frozen output hashes of the pre-change 460f550 kernels on the fixed synthetic and edge cases (nt=9), gate/up
 // and down separately.  The vectorized kernels are bitwise-neutral, so both AVX-512 and AVX2 must match.
 static const Fp32ActFrozenHash kFp32ActFrozenHashes[] = {
-    {"nvfp4", "synthetic", false, 0x31742a0edf2ddd90ULL, 0x63a5514ba0358dceULL},
-    {"nvfp4", "synthetic", true, 0xef7003cf514179f8ULL, 0x9693002330f7586bULL},
-    {"fp8_b128", "synthetic", false, 0xfac4898df3abaa7fULL, 0x260644efdd2f4496ULL},
-    {"fp8_b128", "synthetic", true, 0xcc2cb9bc975d35d6ULL, 0xd9e201046a37f0ffULL},
-    {"nvfp4", "edge", false, 0x8296c3e3ce3f229fULL, 0x6e04c90239ea8ef3ULL},
-    {"nvfp4", "edge", true, 0x0d145fc534541e35ULL, 0xc2559f3f62ac118eULL},
-    {"fp8_b128", "edge", false, 0x7de248528152262fULL, 0xbcc43ad2f5f018afULL},
-    {"fp8_b128", "edge", true, 0x1a48e7470cdaa5a5ULL, 0xd50df897f46c5477ULL},
+    {"nvfp4", "synthetic", false, 0x5e81c93cea6e45b9ULL, 0x848397c0e65d50b1ULL},
+    {"nvfp4", "synthetic", true, 0xd22411d7dd79a61bULL, 0x9d319772c5c70c05ULL},
+    {"fp8_b128", "synthetic", false, 0x108e7e41c03fa88cULL, 0x1fca6db6743fe46eULL},
+    {"fp8_b128", "synthetic", true, 0x6cf2f326d63093ffULL, 0xc4838a8e2953d91aULL},
+    {"nvfp4", "edge", false, 0xf5543bab6531a367ULL, 0x1f0328ea21ecdf49ULL},
+    {"nvfp4", "edge", true, 0x3c51352f555a0f5cULL, 0xbce1877b64916ae3ULL},
+    {"fp8_b128", "edge", false, 0x2520420939c6a04aULL, 0x66a3aa97f6067056ULL},
+    {"fp8_b128", "edge", true, 0xadaae35686b37e3aULL, 0x347b031ad14a30bdULL},
 };
 
 int check_fp32_act_isa(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int seed, bool avx2,
@@ -685,13 +702,13 @@ int check_fp32_act_isa(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob
     for (int64_t r = 0; r < H; ++r) td->to_float(blob.data() + f.down_off + (size_t) r * f.d_row,
                                                   D.data() + (size_t) r * HK, HK);
 
-    // Random, large, tiny and alternating/sparse activation patterns; all tokens are deterministic per seed.
-    std::mt19937 rng(41 + seed);
-    std::normal_distribution<float> nd(0.f, 1.f);
+    // Random, large, tiny and alternating/sparse activation patterns; all tokens are deterministic per seed
+    // from integer arithmetic, so the frozen hashes do not depend on the standard library's normal_distribution.
+    SplitMix64 rng(0x9e3779b97f4a7c15ULL ^ (uint64_t) seed);
     std::vector<float> x((size_t) MT * H), h((size_t) MT * HK);
     for (int t = 0; t < MT; ++t) {
         for (int64_t i = 0; i < H; ++i) {
-            float v = nd(rng);
+            float v = rng.normalish();
             if (t == 4) v *= 30.f;
             else if (t == 5) v *= 1e-6f;
             else if (t == 6) v = ((i & 1) ? -1.f : 1.f) * ((i % 7 == 0) ? 1e-3f : 1.f);
@@ -700,7 +717,7 @@ int check_fp32_act_isa(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob
         }
         for (int64_t i = 0; i < HK; ++i) {
             if (i >= FF) { h[(size_t) t * HK + i] = 0.f; continue; }
-            float v = 0.05f * nd(rng);
+            float v = 0.05f * rng.normalish();
             if (t == 4) v *= 30.f;
             else if (t == 5) v *= 1e-6f;
             else if (t == 6) v = ((i & 1) ? -1.f : 1.f) * 0.05f * ((i % 7 == 0) ? 1e-3f : 1.f);
@@ -777,10 +794,6 @@ int check_fp32_act_isa(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob
             if (std::strcmp(c.kind, kind) == 0 && std::strcmp(c.label, label) == 0 && c.avx2 == avx2) want = &c;
         }
         const bool ok = want != nullptr && want->gu == h_gu && want->down == h_dn;
-        if (want == nullptr || want->gu == 0 || want->down == 0) {
-            std::printf("          %-8s %-6s frozen probes: gu %016llx down %016llx\n", kind, isa,
-                        (unsigned long long) h_gu, (unsigned long long) h_dn);
-        }
         std::printf("          %-8s %-6s frozen hashes: gate/up %016llx down %016llx  %s\n", kind, isa,
                     (unsigned long long) h_gu, (unsigned long long) h_dn, ok ? "ok" : "FAIL");
         if (!ok) ++failures;
