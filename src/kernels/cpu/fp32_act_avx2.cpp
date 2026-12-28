@@ -1,5 +1,6 @@
 // src/kernels/cpu/fp32_act_avx2.cpp - AVX2+FMA direct FP32-activation expert kernels for NVFP4 (40) & FP8_B128 (47).
 #include "moengine/kernels/cpu/fp32_act_cpu.hpp"
+#include "fp32_act_common.hpp"
 
 #include <cstring>
 
@@ -9,22 +10,6 @@
 
 namespace moengine::kernels::cpu {
 namespace {
-
-constexpr float kFp4Lut[16] = {
-    0.0f,  1.0f,  2.0f,  3.0f,  4.0f,  6.0f,  8.0f,  12.0f,
-    0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f,
-};
-
-inline float nvfp4_scale_host(uint8_t x) noexcept {
-    const uint32_t v = x & 0x7Fu;
-    if (v == 0x7Fu) return 0.0f;
-    const uint32_t e = v >> 3, m = v & 7u;
-    if (e == 0u) return (float) m * (1.0f / 1024.0f);
-    const uint32_t bits = ((e + 119u) << 23) | (m << 20);
-    float f = 0.0f;
-    std::memcpy(&f, &bits, 4);
-    return f;
-}
 
 inline const float* e4m3_lut() noexcept {
     static const struct Table {
@@ -49,6 +34,9 @@ inline const float* e4m3_lut() noexcept {
 }
 
 #if !defined(__aarch64__)
+alignas(32) constexpr float kFp4LutLo[8] = {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f};
+alignas(32) constexpr float kFp4LutHi[8] = {0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f};
+
 inline float hsum256(__m256 v) noexcept {
     const __m128 lo = _mm256_castps256_ps128(v);
     const __m128 hi = _mm256_extractf128_ps(v, 1);
@@ -56,6 +44,29 @@ inline float hsum256(__m256 v) noexcept {
     s = _mm_add_ps(s, _mm_movehl_ps(s, s));
     s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
     return _mm_cvtss_f32(s);
+}
+
+// Decode eight packed nibble bytes to low- and high-nibble FP32 weight vectors
+// scaled by d. Two 8-entry permutes plus a sign-select blend keep +0 for nibble 8.
+inline void fp4_quant16_avx2(const uint8_t* q8, float d, __m256& wlo, __m256& whi) noexcept {
+    const __m128i qb = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(q8));
+    const __m128i mask = _mm_set1_epi8(0x0F);
+    const __m128i lo = _mm_and_si128(qb, mask);
+    const __m128i hi = _mm_and_si128(_mm_srli_epi16(qb, 4), mask);
+    const __m256i ilo = _mm256_cvtepu8_epi32(lo);
+    const __m256i ihi = _mm256_cvtepu8_epi32(hi);
+    const __m256 lut0 = _mm256_load_ps(kFp4LutLo);
+    const __m256 lut1 = _mm256_load_ps(kFp4LutHi);
+    const __m256i seven = _mm256_set1_epi32(7);
+    const __m256 vd = _mm256_set1_ps(d);
+    auto sel = [&](const __m256i idx) -> __m256 {
+        const __m256 a = _mm256_permutevar8x32_ps(lut0, idx);
+        const __m256 b = _mm256_permutevar8x32_ps(lut1, idx);
+        const __m256 m = _mm256_castsi256_ps(_mm256_cmpgt_epi32(idx, seven));
+        return _mm256_mul_ps(_mm256_blendv_ps(a, b, m), vd);
+    };
+    wlo = sel(ilo);
+    whi = sel(ihi);
 }
 
 inline void nvfp4_row_dots_avx2(const uint8_t* row, int n, const float* const* act, int m, float* out) noexcept {
@@ -67,15 +78,8 @@ inline void nvfp4_row_dots_avx2(const uint8_t* row, int n, const float* const* a
         const uint8_t* blk = row + (size_t) b * 36;
         const uint8_t* qs = blk + 4;
         for (int sb = 0; sb < 4; ++sb) {
-            const float d = nvfp4_scale_host(blk[sb]);
-            const uint8_t* q = qs + sb * 8;
-            alignas(32) float wlo[8], whi[8];
-            for (int j = 0; j < 8; ++j) {
-                wlo[j] = kFp4Lut[q[j] & 0xFu] * d;
-                whi[j] = kFp4Lut[q[j] >> 4] * d;
-            }
-            const __m256 vw0 = _mm256_load_ps(wlo);
-            const __m256 vw1 = _mm256_load_ps(whi);
+            __m256 vw0, vw1;
+            fp4_quant16_avx2(qs + sb * 8, fp32_act_detail::nvfp4_scale_host(blk[sb]), vw0, vw1);
             const int off = b * 64 + sb * 16;
             for (int t = 0; t < m; ++t) {
                 const float* xp = act[t] + off;
@@ -85,6 +89,38 @@ inline void nvfp4_row_dots_avx2(const uint8_t* row, int n, const float* const* a
         }
     }
     for (int t = 0; t < m; ++t) out[t] = hsum256(acc[t]);
+}
+
+// Gate and up share the same activation; accumulate both in one pass so the activation
+// loads are reused while keeping each row's exact FMA order.
+inline void nvfp4_gu_row_dots_avx2(const uint8_t* grow, const uint8_t* urow, int n,
+                                   const float* const* act, int m, float* gov, float* uov) noexcept {
+    constexpr int kMaxT = 8;
+    const int nb = n / 64;
+    __m256 ga[kMaxT], ua[kMaxT];
+    for (int t = 0; t < m; ++t) { ga[t] = _mm256_setzero_ps(); ua[t] = _mm256_setzero_ps(); }
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* gb = grow + (size_t) b * 36;
+        const uint8_t* ub = urow + (size_t) b * 36;
+        const uint8_t* gq = gb + 4;
+        const uint8_t* uq = ub + 4;
+        for (int sb = 0; sb < 4; ++sb) {
+            __m256 wg0, wg1, wu0, wu1;
+            fp4_quant16_avx2(gq + sb * 8, fp32_act_detail::nvfp4_scale_host(gb[sb]), wg0, wg1);
+            fp4_quant16_avx2(uq + sb * 8, fp32_act_detail::nvfp4_scale_host(ub[sb]), wu0, wu1);
+            const int off = b * 64 + sb * 16;
+            for (int t = 0; t < m; ++t) {
+                const float* xp = act[t] + off;
+                const __m256 xl = _mm256_loadu_ps(xp);
+                const __m256 xh = _mm256_loadu_ps(xp + 8);
+                ga[t] = _mm256_fmadd_ps(wg0, xl, ga[t]);
+                ga[t] = _mm256_fmadd_ps(wg1, xh, ga[t]);
+                ua[t] = _mm256_fmadd_ps(wu0, xl, ua[t]);
+                ua[t] = _mm256_fmadd_ps(wu1, xh, ua[t]);
+            }
+        }
+    }
+    for (int t = 0; t < m; ++t) { gov[t] = hsum256(ga[t]); uov[t] = hsum256(ua[t]); }
 }
 
 inline void fp8_b128_row_dots_avx2(const uint8_t* row, int n, const float* const* act, int m, float* out) noexcept {
@@ -122,8 +158,8 @@ void fp32_nvfp4_gu_rows_avx2(const uint8_t* blob, size_t gu_row, size_t up_off, 
         const int m = nt - t0 < kTok ? nt - t0 : kTok;
         float gv[kTok], uv[kTok];
         for (int r = r0; r < r1; ++r) {
-            nvfp4_row_dots_avx2(blob + (size_t) r * gu_row, n, act + t0, m, gv);
-            nvfp4_row_dots_avx2(blob + up_off + (size_t) r * gu_row, n, act + t0, m, uv);
+            nvfp4_gu_row_dots_avx2(blob + (size_t) r * gu_row, blob + up_off + (size_t) r * gu_row,
+                                   n, act + t0, m, gv, uv);
             for (int t = 0; t < m; ++t) ff[t0 + t][r] = swiglu(glu, gv[t] * sg, uv[t] * su);
         }
     }
