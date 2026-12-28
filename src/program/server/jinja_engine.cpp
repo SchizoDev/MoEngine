@@ -306,7 +306,7 @@ void name_tool_messages_for_atem(OJson& msgs) {
     }
 }
 
-// Normalize tool_calls arguments to JSON objects (required by OpensourceXml and many Jinja templates).
+// Normalize tool_calls arguments to JSON objects (required by HF/vLLM Jinja templates).
 void normalize_tool_call_args_to_objects(OJson& msgs) {
     for (auto& m : msgs) {
         if (!m.is_object()) continue;
@@ -329,6 +329,8 @@ void normalize_tool_call_args_to_objects(OJson& msgs) {
                             holder["arguments"] = OJson::object();
                         }
                     }
+                } else if (!holder["arguments"].is_object()) {
+                    holder["arguments"] = OJson::object();
                 }
             };
             if (tc.contains("function") && tc["function"].is_object()) fix(tc["function"]);
@@ -769,6 +771,7 @@ bool render_chat_prompt_exact(DialectKind dialect, const TemplateContext& ctx, c
 
     OJson msgs = to_nlohmann(clean_msgs);
     reorder_tool_results_inplace(msgs);
+    normalize_tool_call_args_to_objects(msgs);
 
     OJson tools_json = nullptr;
     if (opts.tools && opts.tools->is_array() && !opts.tools->items.empty() && !tool_choice_is_none(opts.tool_choice)) {
@@ -806,7 +809,6 @@ bool render_chat_prompt_exact(DialectKind dialect, const TemplateContext& ctx, c
         ctx_obj["current_date"] = today_iso_date();
         if (!ctx_obj.contains("bos_token")) ctx_obj["bos_token"] = "<|begin_of_text|>";
     } else if (dialect == DialectKind::OpensourceXml) {
-        normalize_tool_call_args_to_objects(msgs);
         ctx_obj["reasoning_effort"] = thinking_off ? "no_think" : "high";
         ctx_obj["preserved_thinking"] = true;
     } else {

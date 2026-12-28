@@ -31,13 +31,15 @@ void check(bool cond, const char* msg) {
 }
 
 void test_minja_jinja_templates() {
-    // 1. AddressedAtem (Muse-style) Jinja2 template with reasoning_effort, cutoff_date, tool naming, and <|patch|> wrap
+    // 1. AddressedAtem (Muse-style) Jinja2 template with reasoning_effort, cutoff_date, tool naming,
+    //    mapping-typed tool_call.function.arguments, and <|patch|> wrap
     TemplateContext mctx;
     mctx.chat_template =
         "{{ bos_token }}"
         "<|start|>system<|message|>Cutoff: {{ cutoff_date }}; effort={{ reasoning_effort }}<|eot|>"
         "{% for m in messages %}"
         "{% if m.role == 'user' %}<|start|>user<|message|>{% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}{% if p.type == 'image' %}<|patch|>{% else %}{{ p.text }}{% endif %}{% endfor %}{% endif %}<|eot|>{% endif %}"
+        "{% if m.role == 'assistant' and m.tool_calls %}{% for tc in m.tool_calls %}{% set args = tc.function.arguments %}{% if args is not mapping %}{{ raise_exception('arguments must be a mapping') }}{% endif %}<|start|>assistant to={{ tc.function.name }}<|message|><atem:invoke name=\"{{ tc.function.name }}\">{% for k, v in args.items() %}<atem:parameter name=\"{{ k }}\">{{ v }}</atem:parameter>{% endfor %}</atem:invoke><|eot|>{% endfor %}{% endif %}"
         "{% if m.role == 'tool' %}<|start|>tool {{ m.name }}<|message|>{{ m.content }}<|eot|>{% endif %}"
         "{% endfor %}"
         "<|start|>assistant";
@@ -47,7 +49,7 @@ void test_minja_jinja_templates() {
     check(moengine::parse_json(
               R"([
                 {"role":"user","content":[{"type":"text","text":"Describe: "},{"type":"image"}]},
-                {"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},
+                {"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"lookup","arguments":"{\"key\":\"abc\",\"limit\":5}"}}]},
                 {"role":"tool","tool_call_id":"c1","content":"42"}
               ])",
               msgs, jerr),
@@ -63,6 +65,8 @@ void test_minja_jinja_templates() {
     check(prompt.find("<|begin_of_text|>") == 0, "AddressedAtem default bos_token injected");
     check(prompt.find("Cutoff: 2026-02-28; effort=high") != std::string::npos, "AddressedAtem cutoff_date + effort");
     check(prompt.find("<|image_start|><|patch|><|image_end|>") != std::string::npos, "AddressedAtem wraps <|patch|>");
+    check(prompt.find("<atem:invoke name=\"lookup\"><atem:parameter name=\"key\">abc</atem:parameter><atem:parameter name=\"limit\">5</atem:parameter></atem:invoke>") != std::string::npos,
+          "AddressedAtem normalizes string tool arguments to mapping");
     check(prompt.find("<|start|>tool lookup<|message|>42<|eot|>") != std::string::npos,
           "AddressedAtem infers tool name from preceding assistant tool_calls");
 
