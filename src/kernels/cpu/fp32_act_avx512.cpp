@@ -31,11 +31,10 @@ inline __m512 fp4_quant16_avx512(const uint8_t* q8, float d) noexcept {
     const __m512 w = _mm512_permutexvar_ps(idx, lut);
     return _mm512_mul_ps(w, _mm512_set1_ps(d));
 }
-#endif
 
-#if !defined(__aarch64__)
 // Decode E4M3FN bytes to FP32: normal = sign | ((e + 120) << 23) | (m << 20),
-// subnormal = sign | (m * 2^-9), NaN (e=15,m=7) = signed zero; matches moengine::e4m3_to_fp32().
+// subnormal = sign | (m * 2^-9), NaN (e=15,m=7) = signed zero (0x7F -> +0, 0xFF -> -0);
+// matches the scalar E4M3 LUT.
 inline __m512 e4m3x16_to_ps_avx512(const __m128i qb) noexcept {
     const __m512i b = _mm512_cvtepu8_epi32(qb);
     const __m512i sign = _mm512_slli_epi32(_mm512_and_si512(b, _mm512_set1_epi32(0x80)), 24);

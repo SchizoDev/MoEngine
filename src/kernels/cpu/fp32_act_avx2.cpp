@@ -48,7 +48,8 @@ inline void fp4_quant16_avx2(const uint8_t* q8, float d, __m256& wlo, __m256& wh
 }
 
 // Decode E4M3FN bytes to FP32: normal = sign | ((e + 120) << 23) | (m << 20),
-// subnormal = sign | (m * 2^-9), NaN (e=15,m=7) = signed zero; matches moengine::e4m3_to_fp32().
+// subnormal = sign | (m * 2^-9), NaN (e=15,m=7) = signed zero (0x7F -> +0, 0xFF -> -0);
+// matches the scalar E4M3 LUT.
 inline __m256 e4m3x8_to_ps_avx2(const uint8_t* q) noexcept {
     const __m128i qb = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(q));
     const __m256i b = _mm256_cvtepu8_epi32(qb);
