@@ -11,28 +11,6 @@
 namespace moengine::kernels::cpu {
 namespace {
 
-inline const float* e4m3_lut() noexcept {
-    static const struct Table {
-        float v[256];
-        Table() {
-            for (int i = 0; i < 256; ++i) {
-                const int s = (i >> 7) & 1;
-                const int e = (i >> 3) & 15;
-                const int m = i & 7;
-                float val = 0.0f;
-                if (e == 15 && m == 7) val = 0.0f;
-                else if (e == 0) val = (float) m * (1.0f / 512.0f);
-                else {
-                    const uint32_t bits = ((uint32_t) (e + 120) << 23) | ((uint32_t) m << 20);
-                    std::memcpy(&val, &bits, 4);
-                }
-                v[i] = s ? -val : val;
-            }
-        }
-    } kTab;
-    return kTab.v;
-}
-
 #if !defined(__aarch64__)
 alignas(32) constexpr float kFp4LutLo[8] = {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f};
 alignas(32) constexpr float kFp4LutHi[8] = {0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f};
@@ -67,6 +45,28 @@ inline void fp4_quant16_avx2(const uint8_t* q8, float d, __m256& wlo, __m256& wh
     };
     wlo = sel(ilo);
     whi = sel(ihi);
+}
+
+// Decode E4M3FN bytes to FP32: normal = sign | ((e + 120) << 23) | (m << 20),
+// subnormal = sign | (m * 2^-9), NaN (e=15,m=7) = signed zero; matches moengine::e4m3_to_fp32().
+inline __m256 e4m3x8_to_ps_avx2(const uint8_t* q) noexcept {
+    const __m128i qb = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(q));
+    const __m256i b = _mm256_cvtepu8_epi32(qb);
+    const __m256i sign = _mm256_slli_epi32(_mm256_and_si256(b, _mm256_set1_epi32(0x80)), 24);
+    const __m256i e = _mm256_srli_epi32(_mm256_and_si256(b, _mm256_set1_epi32(0x78)), 3);
+    const __m256i m = _mm256_and_si256(b, _mm256_set1_epi32(7));
+    const __m256i norm = _mm256_or_si256(sign,
+        _mm256_or_si256(_mm256_slli_epi32(_mm256_add_epi32(e, _mm256_set1_epi32(120)), 23),
+                        _mm256_slli_epi32(m, 20)));
+    const __m256 mf = _mm256_cvtepi32_ps(m);
+    const __m256i sub = _mm256_or_si256(
+        _mm256_castps_si256(_mm256_mul_ps(mf, _mm256_set1_ps(1.0f / 512.0f))), sign);
+    const __m256i is_sub = _mm256_cmpeq_epi32(e, _mm256_setzero_si256());
+    __m256i bits = _mm256_blendv_epi8(norm, sub, is_sub);
+    const __m256i mag = _mm256_and_si256(b, _mm256_set1_epi32(0x7f));
+    const __m256i nan = _mm256_cmpeq_epi32(mag, _mm256_set1_epi32(0x7f));
+    bits = _mm256_blendv_epi8(bits, sign, nan);
+    return _mm256_castsi256_ps(bits);
 }
 
 inline void nvfp4_row_dots_avx2(const uint8_t* row, int n, const float* const* act, int m, float* out) noexcept {
@@ -125,7 +125,6 @@ inline void nvfp4_gu_row_dots_avx2(const uint8_t* grow, const uint8_t* urow, int
 
 inline void fp8_b128_row_dots_avx2(const uint8_t* row, int n, const float* const* act, int m, float* out) noexcept {
     constexpr int kMaxT = 8;
-    const float* lut = e4m3_lut();
     const int nb = n / 128;
     __m256 acc[kMaxT];
     for (int t = 0; t < m; ++t) acc[t] = _mm256_setzero_ps();
@@ -136,15 +135,39 @@ inline void fp8_b128_row_dots_avx2(const uint8_t* row, int n, const float* const
         const __m256 vd = _mm256_set1_ps(d);
         const uint8_t* qs = blk + 4;
         for (int g = 0; g < 16; ++g) {
-            const uint8_t* q = qs + g * 8;
-            const __m256 vw = _mm256_mul_ps(
-                _mm256_setr_ps(lut[q[0]], lut[q[1]], lut[q[2]], lut[q[3]], lut[q[4]], lut[q[5]], lut[q[6]], lut[q[7]]),
-                vd);
+            const __m256 vw = _mm256_mul_ps(e4m3x8_to_ps_avx2(qs + g * 8), vd);
             const int off = b * 128 + g * 8;
             for (int t = 0; t < m; ++t) acc[t] = _mm256_fmadd_ps(vw, _mm256_loadu_ps(act[t] + off), acc[t]);
         }
     }
     for (int t = 0; t < m; ++t) out[t] = hsum256(acc[t]);
+}
+
+inline void fp8_b128_gu_row_dots_avx2(const uint8_t* grow, const uint8_t* urow, int n,
+                                      const float* const* act, int m, float* gov, float* uov) noexcept {
+    constexpr int kMaxT = 8;
+    const int nb = n / 128;
+    __m256 ga[kMaxT], ua[kMaxT];
+    for (int t = 0; t < m; ++t) { ga[t] = _mm256_setzero_ps(); ua[t] = _mm256_setzero_ps(); }
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* gb = grow + (size_t) b * 132;
+        const uint8_t* ub = urow + (size_t) b * 132;
+        float gd = 0.0f, ud = 0.0f;
+        std::memcpy(&gd, gb, 4);
+        std::memcpy(&ud, ub, 4);
+        const __m256 vgd = _mm256_set1_ps(gd), vud = _mm256_set1_ps(ud);
+        for (int g = 0; g < 16; ++g) {
+            const __m256 wg = _mm256_mul_ps(e4m3x8_to_ps_avx2(gb + 4 + g * 8), vgd);
+            const __m256 wu = _mm256_mul_ps(e4m3x8_to_ps_avx2(ub + 4 + g * 8), vud);
+            const int off = b * 128 + g * 8;
+            for (int t = 0; t < m; ++t) {
+                const __m256 x = _mm256_loadu_ps(act[t] + off);
+                ga[t] = _mm256_fmadd_ps(wg, x, ga[t]);
+                ua[t] = _mm256_fmadd_ps(wu, x, ua[t]);
+            }
+        }
+    }
+    for (int t = 0; t < m; ++t) { gov[t] = hsum256(ga[t]); uov[t] = hsum256(ua[t]); }
 }
 #endif
 
@@ -194,8 +217,8 @@ void fp32_fp8_b128_gu_rows_avx2(const uint8_t* blob, size_t gu_row, size_t up_of
         const int m = nt - t0 < kTok ? nt - t0 : kTok;
         float gv[kTok], uv[kTok];
         for (int r = r0; r < r1; ++r) {
-            fp8_b128_row_dots_avx2(blob + (size_t) r * gu_row, n, act + t0, m, gv);
-            fp8_b128_row_dots_avx2(blob + up_off + (size_t) r * gu_row, n, act + t0, m, uv);
+            fp8_b128_gu_row_dots_avx2(blob + (size_t) r * gu_row, blob + up_off + (size_t) r * gu_row,
+                                      n, act + t0, m, gv, uv);
             for (int t = 0; t < m; ++t) ff[t0 + t][r] = swiglu(glu, gv[t], uv[t]);
         }
     }
