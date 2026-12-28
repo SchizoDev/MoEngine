@@ -988,21 +988,20 @@ __device__ __forceinline__ bool dm_wait_ge(const DmWatch& w, const DmShared* sm,
 // counted in done[g] when finished, then down items (group, kDmSpan rows) the same way, a group's first down item
 // on a block waiting until done[g] holds all of its gate/up items.  A block never waits during its gate/up items, so
 // with a co-resident grid every wait ends.  The rows are native_expert_grouped's, bit for bit.
-template<int TG, int TD, bool Q2 = false, int TU = TG>
-__device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, const NativeExpertLayout& L, float* gate,
-                           float* up, float* out, unsigned int* done, int b, int nb, bool gu2 = false,
-                           const DmWatch* watch = nullptr) {
+template<int TG, bool Q2 = false, int TU = TG>
+__device__ __noinline__ int dm_experts_gu(DmShared* sm, const block_q8_1* __restrict__ xq, NativeExpertLayout L,
+                                          float* gate, float* up, unsigned int* done, int b, int nb, bool gu2) {
     const int tid = threadIdx.x;
-    if (tid == 0) sm.stop = 0;
+    if (tid == 0) sm->stop = 0;
     constexpr bool SG = kStageIqGrid<TG>;
     // gu2: gate/up items of GU2_ROWS rows, two a warp (native_gu2_kernel's rows, the same bits); Q2: Q2_0's too
     constexpr bool K2 = Q2 ? kGu2Q2<TG> : kGu2<TG>;
     const bool g2 = K2 && gu2 && gu2_usable(L);
     const uint32_t* s_grid;
-    if constexpr (K2) s_grid = g2 ? gu2::stage_grid<TG>(sm.grid, tid) : stage_iq_grid<TG, SG>(sm.grid, tid, kDmThreads);
-    else s_grid = stage_iq_grid<TG, SG>(sm.grid, tid, kDmThreads);
+    if constexpr (K2) s_grid = g2 ? gu2::stage_grid<TG>(sm->grid, tid) : stage_iq_grid<TG, SG>(sm->grid, tid, kDmThreads);
+    else s_grid = stage_iq_grid<TG, SG>(sm->grid, tid, kDmThreads);
     const int warp = tid >> 5, lane = tid & 31;
-    const int ng = sm.ng;
+    const int ng = sm->ng;
     const int ir = g2 ? GU2_ROWS : GU_ROWS;
     const int nrb = (int) ((2 * L.n_ff + ir - 1) / ir);
     for (int it = b; it < ng * nrb; it += nb) {
@@ -1011,45 +1010,53 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
             const int row = rb * GU2_ROWS + 2 * warp;
             if (g2) {
                 if (row < 2 * L.n_ff)
-                    gu2::pair_gu<TG, TU>((const uint8_t*) sm.gptr[g], row, sm.start[g], sm.start[g + 1], sm.tok, xq, L,
+                    gu2::pair_gu<TG, TU>((const uint8_t*) sm->gptr[g], row, sm->start[g], sm->start[g + 1], sm->tok, xq, L,
                                          gate, up, s_grid, lane);
             } else {
-                dm_gu_item<TG, SG, TU>((const uint8_t*) sm.gptr[g], sm.start[g], sm.start[g + 1], sm.tok, xq, L, rb,
+                dm_gu_item<TG, SG, TU>((const uint8_t*) sm->gptr[g], sm->start[g], sm->start[g + 1], sm->tok, xq, L, rb,
                                        gate, up, s_grid, warp, lane);
             }
         } else {
-            dm_gu_item<TG, SG, TU>((const uint8_t*) sm.gptr[g], sm.start[g], sm.start[g + 1], sm.tok, xq, L, rb, gate,
+            dm_gu_item<TG, SG, TU>((const uint8_t*) sm->gptr[g], sm->start[g], sm->start[g + 1], sm->tok, xq, L, rb, gate,
                                    up, s_grid, warp, lane);
         }
         __threadfence();
         __syncthreads();
         if (tid == 0) atomicAdd(done + g, 1u);
     }
+    return nrb;
+}
+
+template<int TD>
+__device__ __noinline__ void dm_experts_down(DmShared* sm, NativeExpertLayout L, float* gate, float* up, float* out,
+                                             unsigned int* done, int b, int nb, int nrb, const DmWatch* watch) {
+    const int tid = threadIdx.x;
+    const int ng = sm->ng;
     constexpr int R = dm_down_rows<TD>(), SUB = kDmSpan / R;
     const int nsp = (int) ((L.n_embd + kDmSpan - 1) / kDmSpan);
     int g_staged = -1;
     for (int it = b; it < ng * nsp; it += nb) {
         const int g = it / nsp, sp = it - g * nsp;
-        const int e0 = sm.start[g], e1 = sm.start[g + 1];
+        const int e0 = sm->start[g], e1 = sm->start[g + 1];
         __syncthreads();                         // the previous item's reads of hq and out are done
         if (g != g_staged) {
             if (tid == 0) {
                 if (watch == nullptr) {
                     while (*(volatile unsigned int*) (done + g) < (unsigned int) nrb) __nanosleep(20);
                     __threadfence();
-                } else if (!dm_wait_ge(*watch, &sm, done + g, (unsigned int) nrb, 1u, g, true)) {
-                    sm.stop = 1;   // the window is aborted: its rows are not needed
+                } else if (!dm_wait_ge(*watch, sm, done + g, (unsigned int) nrb, 1u, g, true)) {
+                    sm->stop = 1;   // the window is aborted: its rows are not needed
                 }
             }
             __syncthreads();
-            if (sm.stop) return;
-            dm_swiglu_q8(gate, up, e0, e1, (int) L.n_ff, sm.hq, tid);
+            if (sm->stop) return;
+            dm_swiglu_q8(gate, up, e0, e1, (int) L.n_ff, sm->hq, tid);
             g_staged = g;
             __syncthreads();
         }
         for (int sb = 0; sb < SUB; ++sb)
-            dm_down_item<TD>((const uint8_t*) sm.gptr[g] + L.down_off + (size_t) ((sp * SUB + sb) * R) * L.d_row, e0, e1,
-                             sm.hq, L, sp * SUB + sb, sm.out + sb * R, tid, kDmSpan, sm.gptr[g]);
+            dm_down_item<TD>((const uint8_t*) sm->gptr[g] + L.down_off + (size_t) ((sp * SUB + sb) * R) * L.d_row, e0, e1,
+                             sm->hq, L, sp * SUB + sb, sm->out + sb * R, tid, kDmSpan, sm->gptr[g]);
         __syncthreads();
         constexpr int q = kDmSpan / 4;           // kDmSpan floats per entry, 16 bytes per thread
         const int nq = (e1 - e0) * q;
@@ -1057,9 +1064,19 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
             const int e = i / q, c = i - e * q;
             const int r0 = sp * kDmSpan + c * 4;
             if (r0 < L.n_embd)
-                *(float4*) (out + (size_t) sm.dst[e0 + e] * L.n_embd + r0) = *(const float4*) &sm.out[e * kDmSpan + c * 4];
+                *(float4*) (out + (size_t) sm->dst[e0 + e] * L.n_embd + r0) = *(const float4*) &sm->out[e * kDmSpan + c * 4];
         }
     }
+}
+
+// Keep the phases in separate no-inline device functions so each format path gets its own compiler CFG. The layout is
+// passed by value across those boundaries: a reference to a kernel parameter is not valid for a non-inlined CUDA call.
+template<int TG, int TD, bool Q2 = false, int TU = TG>
+__device__ __forceinline__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, const NativeExpertLayout& L,
+                                           float* gate, float* up, float* out, unsigned int* done, int b, int nb,
+                                           bool gu2 = false, const DmWatch* watch = nullptr) {
+    const int nrb = dm_experts_gu<TG, Q2, TU>(&sm, xq, L, gate, up, done, b, nb, gu2);
+    dm_experts_down<TD>(&sm, L, gate, up, out, done, b, nb, nrb, watch);
 }
 
 #define DM_GU_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(23) X(29) X(42) X(40) X(46) X(47) X(12) X(13) X(14) X(8)
