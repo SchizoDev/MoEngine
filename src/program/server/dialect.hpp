@@ -19,6 +19,7 @@ enum class DialectKind {
     InstBracket,
     AddressedAtem,
     OpensourceXml,
+    MessageBlock,
 };
 
 const char* dialect_name(DialectKind kind);
@@ -69,8 +70,8 @@ struct StreamEvent {
 /// in reasoning state synchronized with the actual rendered prompt.
 bool prompt_ends_in_thinking(DialectKind dialect, std::string_view prompt);
 
-/// Stateful incremental output parser extracting reasoning, content, and parallel tool calls across all 4 built-in
-/// formats (`ChatML`, `InstBracket`, `AddressedAtem`, `OpensourceXml`) with marker-prefix lookahead buffering so
+/// Stateful incremental output parser extracting reasoning, content, and parallel tool calls across all 5 built-in
+/// formats (`ChatML`, `InstBracket`, `AddressedAtem`, `OpensourceXml`, `MessageBlock`) with marker-prefix lookahead buffering so
 /// control tags never leak into SSE deltas even when split across token boundaries.
 class StreamParser {
 public:
@@ -94,6 +95,7 @@ private:
     void step_inst_bracket(bool eof, std::vector<StreamEvent>& out);
     void step_addressed_atem(bool eof, std::vector<StreamEvent>& out);
     void step_opensource_xml(bool eof, std::vector<StreamEvent>& out);
+    void step_message_block(bool eof, std::vector<StreamEvent>& out);
 
     DialectKind dialect_;
     bool allow_thinking_ = true;

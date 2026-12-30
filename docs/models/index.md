@@ -8,6 +8,7 @@ MoEngine serves official Hugging Face `.safetensors` checkpoints directly, targe
 | NemoChonk | `nemochonk` | Up to 1M | Direct `.safetensors`, MTP drafting (`--spec 4`) / DFlash2 with `--dflash2-dir` (`--spec 16`), Pixtral vision through config `"vision": "dynamic"` or `"dynamic-ssd"` | [NemoChonk Nano](nemochonk.md), [performance](nemochonk-perf.md) |
 | Muse Glimmer | `muse_glimmer` | Up to 1M | Direct `.safetensors` NVFP4, DFlash2 drafting with `--dflash2-dir`, vision through config `"vision": "dynamic"` | [Muse Glimmer 1.5 30B NVFP4](muse-glimmer.md) |
 | Hy4.1-flash | `hy4flash` | Up to 1M (config; ~500K practical on 24 GiB) | Direct `.safetensors` NVFP4 experts, 4-layer SSD Engram, BF16-only KV, direct SigLIP2 vision through config `"vision": "dynamic"`, DFly2.1 `--spec 8`, `:opensource` reasoning + tool-call dialect | [Hy4.1-flash NVFP4](hy4-flash.md) |
+| Inkling 2 Mini | `inkling2` | Up to 1M | Direct `.safetensors` 24L→48-visit looped MoE (NVFP4 L0–19 + MXFP8 L20–23, AttnRes, SConv, rel-bias + sinks), BF16 KV default (opt-in FP8), native `MessageBlock` dialect | [Inkling 2 Mini](inkling2.md) |
 
 These are the built-in architectures in `cmake/models.cmake`. [catalog.json](catalog.json) catalogs the public model names
 reported by their adapters. See the model guides for checkpoint layout, context sizing, memory budgets, and serving flags.

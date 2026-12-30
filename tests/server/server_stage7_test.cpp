@@ -97,6 +97,93 @@ void test_minja_jinja_templates() {
     check(prompt.find("<think:opensource></think:opensource>") != std::string::npos,
           "OpensourceXml maps enable_thinking=false to no_think");
 
+    // 2b. MessageBlock Jinja2 template (matching official Inkling-2-Mini chat_template.jinja) vs built-in fallback
+    {
+        TemplateContext mbctx;
+        mbctx.chat_template =
+            "{%- set effort_map = {\"none\": 0.0, \"minimal\": 0.1, \"low\": 0.2, \"medium\": 0.7, \"high\": 0.9, \"xhigh\": 0.99, \"max\": 0.99} -%}"
+            "{%- set role_token = {\"user\": \"<|message_user|>\", \"assistant\": \"<|message_model|>\", \"system\": \"<|message_system|>\", \"tool\": \"<|message_tool|>\"} -%}"
+            "{%- macro emit_thinking_effort() -%}"
+            "{%- set eff = reasoning_effort if reasoning_effort is defined and reasoning_effort is not none else 0.9 -%}"
+            "{%- if eff is string -%}{%- set num = effort_map[eff | trim] -%}{%- else -%}{%- set num = eff | float -%}{%- endif -%}"
+            "{{- \"<|message_system|><|content_text|>Thinking effort level: \" -}}"
+            "{%- if num == 0.0 -%}0{%- else -%}{{ num }}{%- endif -%}"
+            "{{- \"<|end_message|>\" -}}"
+            "{%- endmacro -%}"
+            "{%- if tools -%}"
+            "{%- set tool_state = namespace(specs=[]) -%}"
+            "{%- for tool in tools -%}"
+            "{%- set fn = tool.function if tool.function is defined else tool -%}"
+            "{%- set spec = {\"description\": (fn.description if fn.description is defined and fn.description else \"\"), \"name\": fn.name, \"parameters\": (fn.parameters if fn.parameters is defined and fn.parameters else {}), \"type\": (tool.type if tool.type is defined and tool.type else \"function\")} -%}"
+            "{%- set tool_state.specs = tool_state.specs + [spec] -%}"
+            "{%- endfor -%}"
+            "{{- \"<|message_system|>tool_declare<|content_xml|>\" ~ (tool_state.specs | tojson(sort_keys=true, separators=(\",\", \":\"))) ~ \"<|end_message|>\" -}}"
+            "{%- endif -%}"
+            "{%- set state = namespace(effort_emitted=false) -%}"
+            "{%- for message in messages -%}"
+            "{%- if not state.effort_emitted and message.role != \"system\" -%}{{- emit_thinking_effort() -}}{%- set state.effort_emitted = true -%}{%- endif -%}"
+            "{%- set rtok = role_token[message.role] ~ (message.name if message.role == \"tool\" and message.name is defined and message.name else \"\") -%}"
+            "{%- if message.role == \"assistant\" and message.reasoning_content is defined and message.reasoning_content -%}"
+            "{{- rtok ~ \"<|content_thinking|>\" ~ message.reasoning_content ~ \"<|end_message|>\" -}}"
+            "{%- endif -%}"
+            "{%- if message.content is string and (message.content or not (message.role == \"assistant\" and (message.tool_calls or message.reasoning_content))) -%}"
+            "{{- rtok ~ \"<|content_text|>\" ~ message.content ~ \"<|end_message|>\" -}}"
+            "{%- endif -%}"
+            "{%- if message.role == \"assistant\" and message.tool_calls -%}"
+            "{%- for tc in message.tool_calls -%}"
+            "{%- set fn = tc.function -%}"
+            "{{- \"<|message_model|>\" ~ fn.name ~ \"<|content_invoke_tool_json|>{\"name\":" ~ (fn.name | tojson(sort_keys=true, separators=(\",\", \":\"))) ~ ",\"args\":{" -}}"
+            "{%- for key, value in fn.arguments | dictsort(case_sensitive=true) -%}"
+            "{{- (key | tojson) ~ \":\" ~ (value | tojson(separators=(\",\", \":\"))) -}}{%- if not loop.last -%},{%- endif -%}"
+            "{%- endfor -%}"
+            "{{- \"}}<|end_message|>\" -}}"
+            "{%- endfor -%}"
+            "{%- endif -%}"
+            "{%- if message.role == \"assistant\" -%}{{- \"<|content_model_end_sampling|>\" -}}{%- endif -%}"
+            "{%- endfor -%}"
+            "{%- if not state.effort_emitted -%}{{- emit_thinking_effort() -}}{%- endif -%}";
+
+        moengine::Json mbmsgs, mbtools;
+        check(moengine::parse_json(
+                  R"([
+                    {"role":"developer","content":"Be concise."},
+                    {"role":"user","content":"weather in SF?"},
+                    {"role":"assistant","content":"","reasoning_content":"check weather","tool_calls":[{"id":"c1","type":"function","function":{"name":"get_wx","arguments":"{\"unit\":\"c\",\"city\":\"SF\"}"}}]},
+                    {"role":"tool","tool_call_id":"c1","name":"get_wx","content":"18C"}
+                  ])",
+                  mbmsgs, jerr),
+              "parse MessageBlock test messages");
+        check(moengine::parse_json(
+                  R"([{"type":"function","function":{"name":"get_wx","description":"weather","parameters":{"type":"object"}}}])",
+                  mbtools, jerr),
+              "parse MessageBlock test tools");
+
+        ChatPromptOptions mbopts;
+        mbopts.tools = &mbtools;
+        mbopts.reasoning_effort = "low";
+        std::string exact_p, fallback_p;
+        std::vector<std::string> exact_s, fallback_s;
+        check(render_chat_prompt_exact(DialectKind::MessageBlock, mbctx, mbmsgs, mbopts, used, exact_p, exact_s, err) && used,
+              "minja renders MessageBlock Jinja2 template");
+        check(render_chat_prompt(DialectKind::MessageBlock, mbmsgs, mbopts, fallback_p, fallback_s, err),
+              "built-in MessageBlock prompt renderer succeeds");
+        check(exact_p == fallback_p, "MessageBlock exact Jinja matches built-in fallback byte-for-byte");
+        check(exact_p.find("Thinking effort level: 0.2<|end_message|>") != std::string::npos,
+              "MessageBlock reasoning_effort=low -> 0.2");
+        check(exact_p.find("\"args\":{\"city\":\"SF\",\"unit\":\"c\"}") != std::string::npos,
+              "MessageBlock dictsort orders tool args alphabetically");
+        check(exact_s.size() == 1 && exact_s[0] == "<|content_model_end_sampling|>",
+              "MessageBlock stop token");
+
+        ChatPromptOptions off_opts;
+        off_opts.has_enable_thinking = true;
+        off_opts.enable_thinking = false;
+        check(render_chat_prompt_exact(DialectKind::MessageBlock, mbctx, mbmsgs, off_opts, used, exact_p, exact_s, err) && used,
+              "MessageBlock enable_thinking=false renders");
+        check(exact_p.find("Thinking effort level: 0<|end_message|>") != std::string::npos,
+              "MessageBlock enable_thinking=false -> 0");
+    }
+
     // 3. Jinja2 binary tests (`is sameas false`, `is not sameas false`, `is sameas(false)`) used by Muse-Glimmer-1.5 chat_template.jinja
     TemplateContext sctx;
     sctx.chat_template =

@@ -3,7 +3,7 @@
 # `if(MOENGINE_MODEL_<ARCH>)`. A model left out is not compiled, not linked and not registered.
 
 # Every model that ships: the architecture ids, as `general.architecture` names them.
-set(MOENGINE_BUILTIN_MODELS qwen4exp nemochonk muse_glimmer hy4flash)
+set(MOENGINE_BUILTIN_MODELS qwen4exp nemochonk muse_glimmer hy4flash inkling2)
 
 # MOENGINE_MODELS defaults to "all", so a plain `cmake -B build` builds every built-in family. "all" follows
 # MOENGINE_BUILTIN_MODELS, so a build folder picks up a model added later. The cache keeps the word, not the list: a list

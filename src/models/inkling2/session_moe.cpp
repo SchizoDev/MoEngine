@@ -1,0 +1,316 @@
+// src/models/inkling2/session_moe.cpp - InklingSession verbatim BF16 projections and hybrid GPU/CPU NVFP4+MXFP8 MoE.
+// Authored by Gemini (Antigravity); faithful to official vLLM Inkling2MoE (SiTU softcaps 4.0 / 25.0).
+#include "models/inkling2/session_internal.hpp"
+
+namespace moengine::models::inkling2 {
+namespace {
+
+inline void check_cu(cudaError_t e, const char* what, std::string& err) {
+    if (e != cudaSuccess && err.empty()) {
+        err = std::string("inkling2: ") + what + " failed: " + cudaGetErrorString(e);
+    }
+}
+
+inline void check_cb(cublasStatus_t st, const char* what, std::string& err) {
+    if (st != CUBLAS_STATUS_SUCCESS && err.empty()) {
+        err = std::string("inkling2: ") + what + " failed (cublasStatus=" + std::to_string(static_cast<int>(st)) + ")";
+    }
+}
+
+}  // namespace
+
+void InklingSession::bf16_linear(const float* x, const Bf16Matrix& w, float* y, int T) {
+    if (T <= 0) return;
+    // Decode & small batches: width-invariant BF16 MMVF (T=1 bit-identical to T=kMaxBatchRows).
+    if (T <= kMaxBatchRows && (w.cols % 2) == 0) {
+        moengine::kernels::bf16_gemv_fp32_mmvf_multi(x, w.cols, w.data, y, w.rows, w.cols, w.rows, T, stream_);
+        return;
+    }
+    if (T > kSubChunk) {
+        for (int off = 0; off < T; off += kSubChunk) {
+            const int tn = std::min(kSubChunk, T - off);
+            bf16_linear(x + static_cast<size_t>(off) * static_cast<size_t>(w.cols), w,
+                        y + static_cast<size_t>(off) * static_cast<size_t>(w.rows), tn);
+        }
+        return;
+    }
+    // Prefill: Blackwell BF16->FP32 Tensor Core GEMM via cuBLAS.
+    kernels::f32_to_bf16(x, d_gemm_act_bf16_, static_cast<int64_t>(T) * w.cols, stream_);
+    const float alpha = 1.0f, beta = 0.0f;
+    check_cb(cublasGemmEx(static_cast<cublasHandle_t>(cublas_), CUBLAS_OP_T, CUBLAS_OP_N,
+                          w.rows, T, w.cols, &alpha,
+                          w.data, CUDA_R_16BF, w.cols,
+                          d_gemm_act_bf16_, CUDA_R_16BF, w.cols,
+                          &beta, y, CUDA_R_32F, w.rows,
+                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+             "cublasGemmEx", cuda_err_);
+}
+
+void InklingSession::run_moe_layer(const LayerWeights& lw, const float* x_f32, float* out_f32, int T, bool is_prefill) {
+    if (T <= 0) return;
+    const Inkling2Meta& m = model_.meta();
+    const int E = m.n_routed_experts;
+    const int K = m.num_experts_per_tok;
+    const int H = m.hidden_size;
+    const int F = m.intermediate_size;
+    const int pairs = T * K;
+    cudaStream_t cu = static_cast<cudaStream_t>(stream_);
+
+    // 1. Official Inkling-2 sigmoid router with bias + top-8 + unbiased normalized weights * route_scale (8.0).
+    moengine::kernels::RouterArgs rargs;
+    rargs.n_expert = E;
+    rargs.n_embd = H;
+    rargs.k = K;
+    rargs.weight_scale = m.route_scale;
+    rargs.gate = moengine::kernels::RouterGate::Sigmoid;
+
+    if (T <= kMaxBatchRows) {
+        moengine::kernels::router_bf16(x_f32, lw.router_gate.data, lw.router_bias, T, rargs,
+                                       moe_->d_router_logits, moe_->d_ids, moe_->d_weights, stream_);
+    } else {
+        bf16_linear(x_f32, lw.router_gate, moe_->d_router_logits, T);
+        moengine::kernels::router_select(moe_->d_router_logits, lw.router_bias, T, rargs,
+                                         moe_->d_ids, moe_->d_weights, stream_);
+    }
+
+    core::ElasticExpertCache& cache = lw.is_mxfp8 ? model_.mxfp8_cache() : model_.nvfp4_cache();
+    const uint8_t* host_arena = lw.is_mxfp8 ? model_.mxfp8_host_arena() : model_.nvfp4_host_arena();
+    const uint64_t blob_bytes = lw.is_mxfp8 ? model_.mxfp8_blob_bytes() : model_.nvfp4_blob_bytes();
+    const uint64_t layer_bytes = lw.is_mxfp8 ? model_.mxfp8_layer_bytes() : model_.nvfp4_layer_bytes();
+    const bool all_res = cache.all_resident();
+
+    const unsigned long long* d_layer_blobs =
+        reinterpret_cast<const unsigned long long*>(cache.d_expert_table()) + static_cast<size_t>(lw.sub_idx) * E;
+
+    // 2. Fast prefill path on Blackwell Tensor Cores (FP4 / MXFP8) when T > kMaxBatchRows.
+    if (is_prefill && T > kMaxBatchRows) {
+        const unsigned long long* prefill_blobs = d_layer_blobs;
+        if (!all_res) {
+            // Stage spilled experts for this layer into transient device buffer (zero-copy for VRAM-resident experts).
+            const size_t need_stage = static_cast<size_t>(E) * blob_bytes;
+            if (moe_->d_stage_bytes < need_stage) {
+                if (moe_->d_stage_blobs) cudaFree(moe_->d_stage_blobs);
+                moe_->d_stage_blobs = nullptr;
+                moe_->d_stage_bytes = 0;
+                if (cudaMalloc(&moe_->d_stage_blobs, need_stage) == cudaSuccess) {
+                    moe_->d_stage_bytes = need_stage;
+                }
+            }
+            if (moe_->d_stage_blobs) {
+                std::vector<unsigned long long> h_tbl(static_cast<size_t>(E), 0ull);
+                for (int e = 0; e < E; ++e) {
+                    const uint8_t* vptr = cache.peek_raw(lw.sub_idx, e);
+                    if (vptr) {
+                        h_tbl[static_cast<size_t>(e)] = reinterpret_cast<unsigned long long>(vptr);
+                    } else {
+                        uint8_t* dst = moe_->d_stage_blobs + static_cast<size_t>(e) * blob_bytes;
+                        const uint8_t* src = host_arena + static_cast<uint64_t>(lw.sub_idx) * layer_bytes +
+                                             static_cast<uint64_t>(e) * blob_bytes;
+                        check_cu(cudaMemcpyAsync(dst, src, blob_bytes, cudaMemcpyHostToDevice, cu),
+                                 "prefill expert stage H2D", cuda_err_);
+                        h_tbl[static_cast<size_t>(e)] = reinterpret_cast<unsigned long long>(dst);
+                    }
+                }
+                check_cu(cudaMemcpyAsync(moe_->d_stage_table, h_tbl.data(),
+                                         static_cast<size_t>(E) * sizeof(unsigned long long),
+                                         cudaMemcpyHostToDevice, cu),
+                         "prefill stage table H2D", cuda_err_);
+                prefill_blobs = moe_->d_stage_table;
+            }
+        }
+
+        moengine::kernels::moe_sort(moe_->d_ids, T, K, E, moe_->d_sort_scratch, moe_->d_bounds,
+                                    moe_->d_sorted_tok, moe_->d_sorted_dst, moe_->d_sorted_exp, stream_);
+
+        if (!lw.is_mxfp8) {
+            namespace fp4 = moengine::prefill::fp4;
+            fp4::plan_blocks(moe_->d_bounds, E, moe_->d_tile_off, moe_->d_blk_off, stream_);
+            fp4::quantize_tokens(x_f32, T, H, H, moe_->d_fp4_a4x, moe_->d_fp4_gsx, stream_, /*two=*/true);
+
+            const int64_t n_blocks = fp4::max_blocks(pairs, E);
+            const size_t down_off = static_cast<size_t>(2 * F) * moengine::safetensors::nvfp4_row_bytes(H);
+            const size_t tail_off = static_cast<size_t>(direct_nvfp4_tail_offset(m));
+
+            fp4::Product p_gu;
+            p_gu.blobs = prefill_blobs;
+            p_gu.w_off = 0;
+            p_gu.w_rows = 2 * F;
+            p_gu.w_cols = H;
+            p_gu.n = E;
+            p_gu.a4 = moe_->d_fp4_a4x;
+            p_gu.gs = moe_->d_fp4_gsx;
+            p_gu.bounds = moe_->d_bounds;
+            p_gu.blk_off = moe_->d_blk_off;
+            p_gu.blocks = n_blocks;
+            p_gu.ids = moe_->d_sorted_tok;
+            p_gu.tokens = T;
+            p_gu.dst_f16 = moe_->d_h_f16;
+            p_gu.ld_dst = F;
+            p_gu.swiglu = true;
+            p_gu.tail_off = tail_off;
+            p_gu.gate_softcap = m.mlp_gate_softcap;
+            p_gu.up_softcap = m.mlp_up_softcap;
+            p_gu.down_tail = true;
+            p_gu.two = true;
+            fp4::run(p_gu, stream_);
+
+            fp4::quantize_f16(moe_->d_h_f16, moe_->d_bounds, moe_->d_tile_off, E,
+                              moe_->d_fp4_a4h, moe_->d_fp4_gsh, F, F, pairs, stream_);
+
+            fp4::Product p_dn;
+            p_dn.blobs = prefill_blobs;
+            p_dn.w_off = down_off;
+            p_dn.w_rows = H;
+            p_dn.w_cols = F;
+            p_dn.n = E;
+            p_dn.a4 = moe_->d_fp4_a4h;
+            p_dn.gs = moe_->d_fp4_gsh;
+            p_dn.bounds = moe_->d_bounds;
+            p_dn.tile_off = moe_->d_tile_off;
+            p_dn.blk_off = moe_->d_blk_off;
+            p_dn.blocks = n_blocks;
+            p_dn.dst = moe_->d_expert_y;
+            p_dn.dst_ids = moe_->d_sorted_dst;
+            p_dn.ld_dst = H;
+            p_dn.tail_off = tail_off;
+            p_dn.down_tail = true;
+            p_dn.two = true;
+            fp4::run(p_dn, stream_);
+        } else {
+            namespace mx8 = moengine::prefill::mxfp8;
+            mx8::plan_blocks(moe_->d_bounds, E, moe_->d_blk_off, stream_);
+            mx8::quantize_tokens(x_f32, T, H, H, moe_->d_mx8_act_x, stream_);
+
+            const int64_t n_blocks = mx8::max_blocks(pairs, E);
+            const size_t down_off = static_cast<size_t>(2 * F) * moengine::safetensors::mxfp8_row_bytes(H);
+
+            mx8::Product p_gu;
+            p_gu.blobs = prefill_blobs;
+            p_gu.w_off = 0;
+            p_gu.w_rows = 2 * F;
+            p_gu.w_cols = H;
+            p_gu.n = E;
+            p_gu.act = moe_->d_mx8_act_x;
+            p_gu.act_rows = T;
+            p_gu.bounds = moe_->d_bounds;
+            p_gu.blk_off = moe_->d_blk_off;
+            p_gu.blocks = n_blocks;
+            p_gu.ids = moe_->d_sorted_tok;
+            p_gu.dst_f16 = moe_->d_h_f16;
+            p_gu.ld_dst = F;
+            p_gu.swiglu = true;
+            p_gu.gate_softcap = m.mlp_gate_softcap;
+            p_gu.up_softcap = m.mlp_up_softcap;
+            mx8::run(p_gu, stream_);
+
+            mx8::quantize_f16(moe_->d_h_f16, pairs, F, F, moe_->d_mx8_act_h, stream_);
+
+            mx8::Product p_dn;
+            p_dn.blobs = prefill_blobs;
+            p_dn.w_off = down_off;
+            p_dn.w_rows = H;
+            p_dn.w_cols = F;
+            p_dn.n = E;
+            p_dn.act = moe_->d_mx8_act_h;
+            p_dn.act_rows = pairs;
+            p_dn.bounds = moe_->d_bounds;
+            p_dn.blk_off = moe_->d_blk_off;
+            p_dn.blocks = n_blocks;
+            p_dn.dst = moe_->d_expert_y;
+            p_dn.dst_ids = moe_->d_sorted_dst;
+            p_dn.ld_dst = H;
+            mx8::run(p_dn, stream_);
+        }
+
+        kernels::moe_combine_f32(moe_->d_expert_y, moe_->d_weights, T, K, H, out_f32, stream_);
+        return;
+    }
+
+    // 3. Decode / small-batch path (T <= kMaxBatchRows): width-invariant grouped GPU MMVQ + CPU fallback on misses.
+    moengine::kernels::quantize_q8_1_rows(x_f32, T, H, moe_->d_x_q8_1, stream_);
+    moengine::kernels::moe_plan(moe_->d_ids, T, K, E, d_layer_blobs, moe_->d_grp_ptr, moe_->d_grp_start,
+                                moe_->d_n_groups, moe_->d_ent_dst, moe_->d_ent_tok, stream_);
+
+    const moengine::kernels::NativeExpertLayout& layout =
+        lw.is_mxfp8 ? model_.gpu_mxfp8_layout() : model_.gpu_nvfp4_layout();
+    moengine::kernels::native_expert_grouped(layout, moe_->d_grp_ptr, moe_->d_grp_start, moe_->d_n_groups,
+                                             moe_->d_ent_dst, moe_->d_ent_tok, pairs, pairs,
+                                             moe_->d_x_q8_1, moe_->d_grouped_scratch, moe_->d_expert_y, stream_);
+
+    if (!all_res) {
+        // Hybrid CPU fallback for spilled experts (overlapped with GPU via d2h_ev_).
+        check_cu(cudaMemcpyAsync(moe_->h_ids, moe_->d_ids, static_cast<size_t>(pairs) * sizeof(int32_t),
+                                 cudaMemcpyDeviceToHost, cu),
+                 "moe ids D2H", cuda_err_);
+        check_cu(cudaMemcpyAsync(moe_->h_x, x_f32, static_cast<size_t>(T) * H * sizeof(float),
+                                 cudaMemcpyDeviceToHost, cu),
+                 "moe x D2H", cuda_err_);
+        cudaEventRecord(static_cast<cudaEvent_t>(d2h_ev_), cu);
+        cudaEventSynchronize(static_cast<cudaEvent_t>(d2h_ev_));
+
+        std::vector<int> miss_pairs;
+        miss_pairs.reserve(static_cast<size_t>(pairs));
+        for (int p = 0; p < pairs; ++p) {
+            const int e = moe_->h_ids[p];
+            if (e < 0 || e >= E) continue;
+            if (cache.peek(lw.sub_idx, e, /*count_stats=*/true) == nullptr) {
+                cache.note_miss(lw.sub_idx, e);
+                miss_pairs.push_back(p);
+            }
+        }
+
+        if (!miss_pairs.empty()) {
+            const moengine::kernels::cpu::NativeFmt& fmt =
+                lw.is_mxfp8 ? model_.cpu_mxfp8_fmt() : model_.cpu_nvfp4_fmt();
+            const size_t act_stride = std::max<size_t>(fmt.act_bytes, 64u);
+            moe_->cpu_act_buf.resize(static_cast<size_t>(T) * act_stride);
+            for (int t = 0; t < T; ++t) {
+                moengine::kernels::cpu::native_quant_act(
+                    fmt, moe_->h_x + static_cast<size_t>(t) * H,
+                    moe_->cpu_act_buf.data() + static_cast<size_t>(t) * act_stride);
+            }
+
+            // Compute missed pairs on CPU thread pool (host participates directly).
+            const int n_miss = static_cast<int>(miss_pairs.size());
+            moe_->cpu_ff_buf.resize(static_cast<size_t>(n_miss) * F);
+            const size_t h_stride = std::max<size_t>(fmt.h_bytes, 64u);
+            moe_->cpu_hq_buf.resize(static_cast<size_t>(n_miss) * h_stride);
+
+            auto run_one = [&](int mi) {
+                const int p = miss_pairs[static_cast<size_t>(mi)];
+                const int t = p / K;
+                const int e = moe_->h_ids[p];
+                const uint8_t* blob = host_arena + static_cast<uint64_t>(lw.sub_idx) * layer_bytes +
+                                      static_cast<uint64_t>(e) * blob_bytes;
+                const void* act_ptrs[1] = {moe_->cpu_act_buf.data() + static_cast<size_t>(t) * act_stride};
+                float* ff_ptrs[1] = {moe_->cpu_ff_buf.data() + static_cast<size_t>(mi) * F};
+                moengine::kernels::cpu::native_gu_rows(fmt, blob, act_ptrs, 1, ff_ptrs, 0, F);
+
+                uint8_t* hq = moe_->cpu_hq_buf.data() + static_cast<size_t>(mi) * h_stride;
+                moengine::kernels::cpu::native_quant_h(fmt, ff_ptrs[0], hq);
+                const void* hq_ptrs[1] = {hq};
+                float* out_ptrs[1] = {moe_->h_cpu_y + static_cast<size_t>(p) * H};
+                moengine::kernels::cpu::native_down_rows(fmt, blob, hq_ptrs, 1, out_ptrs, 0, H);
+            };
+
+            if (cpu_pool_ && n_miss > 1) {
+                cpu_pool_->run(n_miss, [&](int, int idx) { run_one(idx); });
+            } else {
+                for (int mi = 0; mi < n_miss; ++mi) run_one(mi);
+            }
+
+            // Upload computed miss pair rows into d_expert_y.
+            for (int p : miss_pairs) {
+                check_cu(cudaMemcpyAsync(moe_->d_expert_y + static_cast<size_t>(p) * H,
+                                         moe_->h_cpu_y + static_cast<size_t>(p) * H,
+                                         static_cast<size_t>(H) * sizeof(float),
+                                         cudaMemcpyHostToDevice, cu),
+                         "moe cpu miss H2D", cuda_err_);
+            }
+        }
+    }
+
+    kernels::moe_combine_f32(moe_->d_expert_y, moe_->d_weights, T, K, H, out_f32, stream_);
+}
+
+}  // namespace moengine::models::inkling2

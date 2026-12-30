@@ -8,6 +8,7 @@ std::string dialect_image_pad_token(DialectKind dialect) {
         case DialectKind::InstBracket: return "[IMG]";
         case DialectKind::AddressedAtem: return "<|patch|>";
         case DialectKind::OpensourceXml: return "<｜hy_image▁pad:opensource｜>";
+        case DialectKind::MessageBlock: return "<|unused_200054|>";
         case DialectKind::ChatML:
         default: return "<|image_pad|>";
     }
@@ -55,6 +56,7 @@ const char* dialect_name(DialectKind kind) {
         case DialectKind::InstBracket: return "inst_bracket";
         case DialectKind::AddressedAtem: return "addressed_atem";
         case DialectKind::OpensourceXml: return "opensource_xml";
+        case DialectKind::MessageBlock: return "message_block";
         case DialectKind::ChatML:
         default: return "chatml";
     }
@@ -63,6 +65,11 @@ const char* dialect_name(DialectKind kind) {
 DialectKind detect_dialect(const std::string& chat_template) {
     if (chat_template.find(":opensource") != std::string::npos) {
         return DialectKind::OpensourceXml;
+    }
+    if (chat_template.find("<|message_user|>") != std::string::npos &&
+        chat_template.find("<|content_text|>") != std::string::npos &&
+        chat_template.find("<|end_message|>") != std::string::npos) {
+        return DialectKind::MessageBlock;
     }
     if (chat_template.find("<|start|>") != std::string::npos &&
         chat_template.find("<|message|>") != std::string::npos) {
@@ -295,6 +302,244 @@ bool render_chat_prompt(DialectKind dialect, const moengine::Json& messages_arr,
         if (thinking_off) out_prompt += "<think:opensource></think:opensource>";
         else out_prompt += "<think:opensource>";
         out_stops.push_back(kE);
+        return true;
+    }
+
+    if (dialect == DialectKind::MessageBlock) {
+        static const std::string kMsgUser = "<|message_user|>";
+        static const std::string kMsgModel = "<|message_model|>";
+        static const std::string kMsgSystem = "<|message_system|>";
+        static const std::string kMsgTool = "<|message_tool|>";
+        static const std::string kContentText = "<|content_text|>";
+        static const std::string kContentThinking = "<|content_thinking|>";
+        static const std::string kContentImage = "<|content_image|>";
+        static const std::string kContentXml = "<|content_xml|>";
+        static const std::string kContentToolJson = "<|content_invoke_tool_json|>";
+        static const std::string kImagePad = "<|unused_200054|>";
+        static const std::string kEndMsg = "<|end_message|>";
+        static const std::string kEndSamp = "<|content_model_end_sampling|>";
+
+        std::function<std::string(const moengine::Json&, bool)> dump_compact =
+            [&](const moengine::Json& v, bool sort_keys) -> std::string {
+            if (v.is_object()) {
+                std::vector<std::string> keys;
+                keys.reserve(v.members.size());
+                for (const auto& [k, _] : v.members) keys.push_back(k);
+                if (sort_keys) std::sort(keys.begin(), keys.end());
+                std::string out = "{";
+                for (size_t i = 0; i < keys.size(); ++i) {
+                    if (i > 0) out.push_back(',');
+                    out += dump_json(moengine::Json::make_string(keys[i]));
+                    out.push_back(':');
+                    const moengine::Json* child = v.get(keys[i]);
+                    out += child ? dump_compact(*child, sort_keys) : "null";
+                }
+                out.push_back('}');
+                return out;
+            }
+            if (v.is_array()) {
+                std::string out = "[";
+                for (size_t i = 0; i < v.items.size(); ++i) {
+                    if (i > 0) out.push_back(',');
+                    out += dump_compact(v.items[i], sort_keys);
+                }
+                out.push_back(']');
+                return out;
+            }
+            return dump_json(v);
+        };
+
+        auto emit_thinking_effort = [&](std::string& dst) -> bool {
+            double num = 0.9;
+            bool has_num = false;
+            std::string eff_raw = trim_copy(opts.reasoning_effort);
+            if (eff_raw.empty() && opts.chat_template_kwargs && opts.chat_template_kwargs->is_object()) {
+                if (const moengine::Json* kre = opts.chat_template_kwargs->get("reasoning_effort")) {
+                    if (kre->is_number()) {
+                        num = kre->as_double();
+                        has_num = true;
+                    } else if (kre->is_string()) {
+                        eff_raw = trim_copy(kre->s);
+                    }
+                }
+            }
+            bool et_off = (opts.has_enable_thinking && !opts.enable_thinking);
+            if (!opts.has_enable_thinking && opts.chat_template_kwargs && opts.chat_template_kwargs->is_object()) {
+                if (const moengine::Json* ket = opts.chat_template_kwargs->get("enable_thinking"); ket && ket->is_bool()) {
+                    et_off = !ket->b;
+                }
+            }
+            if (!has_num) {
+                const std::string key = to_lower_copy(eff_raw);
+                if (et_off && key.empty()) {
+                    num = 0.0;
+                } else if (key.empty()) {
+                    num = 0.9;
+                } else if (key == "none" || key == "no_think" || key == "off" || key == "disabled" || key == "false") {
+                    num = 0.0;
+                } else if (key == "minimal") {
+                    num = 0.1;
+                } else if (key == "low") {
+                    num = 0.2;
+                } else if (key == "medium") {
+                    num = 0.7;
+                } else if (key == "high") {
+                    num = 0.9;
+                } else if (key == "xhigh" || key == "max") {
+                    num = 0.99;
+                } else {
+                    char* ep = nullptr;
+                    const double parsed = std::strtod(key.c_str(), &ep);
+                    if (ep != key.c_str() && *ep == '\0' && std::isfinite(parsed)) {
+                        num = parsed;
+                    } else {
+                        out_err = "Unknown reasoning_effort: " + eff_raw;
+                        return false;
+                    }
+                }
+            }
+            if (!std::isfinite(num) || num < 0.0 || num > 0.99) {
+                out_err = "reasoning_effort must be in [0.0, 0.99]";
+                return false;
+            }
+            char nbuf[32];
+            if (num == 0.0) {
+                std::snprintf(nbuf, sizeof(nbuf), "0");
+            } else {
+                std::snprintf(nbuf, sizeof(nbuf), "%g", num);
+            }
+            dst += kMsgSystem + kContentText + "Thinking effort level: " + nbuf + kEndMsg;
+            return true;
+        };
+
+        if (tools_active) {
+            moengine::Json specs = moengine::Json::make_array();
+            for (const auto& t : opts.tools->items) {
+                const moengine::Json norm = normalize_tool_obj(t);
+                const moengine::Json* fn = norm.get("function");
+                const moengine::Json* nm = fn ? fn->get("name") : nullptr;
+                const moengine::Json* desc = fn ? fn->get("description") : nullptr;
+                const moengine::Json* params = fn ? fn->get("parameters") : nullptr;
+                const moengine::Json* tt = norm.get("type");
+                specs.items.push_back(moengine::Json::make_object({
+                    {"description", moengine::Json::make_string(desc && desc->is_string() ? desc->s : "")},
+                    {"name", moengine::Json::make_string(nm && nm->is_string() ? nm->s : "")},
+                    {"parameters", params && params->is_object() ? *params : moengine::Json::make_object()},
+                    {"type", moengine::Json::make_string(tt && tt->is_string() ? tt->s : "function")},
+                }));
+            }
+            out_prompt += kMsgSystem + "tool_declare" + kContentXml + dump_compact(specs, true) + kEndMsg;
+        }
+
+        // Map tool_call_id -> function name for tool messages missing explicit `name`.
+        std::vector<std::pair<std::string, std::string>> call_id_to_name;
+        for (const auto& m : msgs) {
+            if (m.role == "assistant" && m.tool_calls) {
+                for (const moengine::Json& tc : m.tool_calls->items) {
+                    const moengine::Json* id = tc.get("id");
+                    const moengine::Json* fn = (tc.get("function") && tc.get("function")->is_object()) ? tc.get("function") : &tc;
+                    const moengine::Json* fn_name = fn ? fn->get("name") : nullptr;
+                    if (id && id->is_string() && fn_name && fn_name->is_string()) {
+                        call_id_to_name.emplace_back(id->s, fn_name->s);
+                    }
+                }
+            }
+        }
+
+        bool effort_emitted = false;
+        for (size_t mi = 0; mi < msgs.size(); ++mi) {
+            const auto& m = msgs[mi];
+            const std::string role = (m.role == "developer") ? "system" : m.role;
+            std::string rtok;
+            if (role == "user") rtok = kMsgUser;
+            else if (role == "assistant") rtok = kMsgModel;
+            else if (role == "system") rtok = kMsgSystem;
+            else if (role == "tool") rtok = kMsgTool;
+            else {
+                out_err = "Unknown message role: " + m.role;
+                return false;
+            }
+            if (!effort_emitted && role != "system") {
+                if (!emit_thinking_effort(out_prompt)) return false;
+                effort_emitted = true;
+            }
+            if (role == "tool") {
+                std::string tname = m.name;
+                if (tname.empty() && !m.tool_call_id.empty()) {
+                    for (const auto& [cid, fnm] : call_id_to_name) {
+                        if (cid == m.tool_call_id) tname = fnm;
+                    }
+                }
+                rtok += tname;
+            } else if (role == "assistant" && !m.name.empty()) {
+                rtok += m.name;
+            }
+
+            if (role == "assistant" && !m.reasoning.empty()) {
+                out_prompt += rtok + kContentThinking + m.reasoning + kEndMsg;
+            }
+
+            const moengine::Json* raw_content = messages_arr.items[mi].get("content");
+            if (raw_content && raw_content->is_array()) {
+                // Split into per-part blocks (text vs image) matching the message-block wire format.
+                const std::string img_ph = dialect_image_placeholder(DialectKind::MessageBlock);
+                size_t p = 0;
+                while (p < m.content.size()) {
+                    const size_t hit = m.content.find(img_ph, p);
+                    if (hit == std::string::npos) {
+                        out_prompt += rtok + kContentText + m.content.substr(p) + kEndMsg;
+                        break;
+                    }
+                    if (hit > p) {
+                        out_prompt += rtok + kContentText + m.content.substr(p, hit - p) + kEndMsg;
+                    }
+                    if (role != "user" && role != "tool") {
+                        out_err = "Image content is only supported for user and tool messages";
+                        return false;
+                    }
+                    out_prompt += rtok + kContentImage + kImagePad + kEndMsg;
+                    p = hit + img_ph.size();
+                }
+            } else if (!m.content.empty() || !(role == "assistant" && (m.tool_calls || !m.reasoning.empty()))) {
+                out_prompt += rtok + kContentText + m.content + kEndMsg;
+            }
+
+            if (role == "assistant" && m.tool_calls) {
+                for (const moengine::Json& c : m.tool_calls->items) {
+                    const moengine::Json* fn = (c.get("function") && c.get("function")->is_object()) ? c.get("function") : &c;
+                    const moengine::Json* fn_name = fn ? fn->get("name") : nullptr;
+                    if (!fn_name || !fn_name->is_string()) continue;
+                    moengine::Json args_v;
+                    std::string jerr;
+                    const std::string ajson = normalize_args_json(fn->get("arguments"));
+                    if (!moengine::parse_json(ajson, args_v, jerr) || !args_v.is_object()) {
+                        args_v = moengine::Json::make_object();
+                    }
+                    // Top-level args sorted (case-sensitive), nested values compact.
+                    std::vector<std::string> akeys;
+                    akeys.reserve(args_v.members.size());
+                    for (const auto& [k, _] : args_v.members) akeys.push_back(k);
+                    std::sort(akeys.begin(), akeys.end());
+                    std::string args_str = "{";
+                    for (size_t i = 0; i < akeys.size(); ++i) {
+                        if (i > 0) args_str.push_back(',');
+                        args_str += dump_json(moengine::Json::make_string(akeys[i])) + ":" +
+                                    dump_compact(*args_v.get(akeys[i]), false);
+                    }
+                    args_str.push_back('}');
+                    out_prompt += kMsgModel + fn_name->s + kContentToolJson +
+                                  "{\"name\":" + dump_json(moengine::Json::make_string(fn_name->s)) +
+                                  ",\"args\":" + args_str + "}" + kEndMsg;
+                }
+            }
+            if (role == "assistant") {
+                out_prompt += kEndSamp;
+            }
+        }
+        if (!effort_emitted) {
+            if (!emit_thinking_effort(out_prompt)) return false;
+        }
+        out_stops.push_back(kEndSamp);
         return true;
     }
 

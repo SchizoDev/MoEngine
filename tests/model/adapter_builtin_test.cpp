@@ -20,14 +20,15 @@ int main() {
     };
     models::register_builtin_models();
     models::register_builtin_models();
-    // MOENGINE_MODELS decides which adapters exist: the current Core build holds qwen4exp, nemochonk, muse_glimmer and hy4flash.
+    // MOENGINE_MODELS decides which adapters exist: the current Core build holds qwen4exp, nemochonk, muse_glimmer, hy4flash and inkling2.
     check(model::find_adapter("qwen4exp") != nullptr, "qwen4exp is registered");
     check(model::find_adapter("nemochonk") != nullptr, "nemochonk is registered");
     check(model::find_adapter("muse_glimmer") != nullptr, "muse_glimmer is registered");
     check(model::find_adapter("hy4flash") != nullptr, "hy4flash is registered");
+    check(model::find_adapter("inkling2") != nullptr, "inkling2 is registered");
     check(model::find_adapter("deepseek41") == nullptr, "out-of-scope deepseek41 is not registered");
     check(model::find_adapter("glm5next") == nullptr, "out-of-scope glm5next is not registered");
-    check(model::adapter_names().size() == 4, "registering twice keeps one adapter per built model");
+    check(model::adapter_names().size() == 5, "registering twice keeps one adapter per built model");
 
     // Unsupported flags are refused through the model's own parser.
     const auto parse_code = [](const model::ModelAdapter& a, std::vector<std::string> words) {

@@ -135,6 +135,23 @@ bool parse_chatml_tool_call(const std::string& inner, ParsedToolCall& out, std::
 }
 
 
+bool parse_message_block_tool_call(const std::string& inner, ParsedToolCall& out, std::function<std::string()> make_id) {
+    const std::string trimmed = trim_copy(inner);
+    if (trimmed.empty()) return false;
+    moengine::Json j;
+    std::string jerr;
+    if (!moengine::parse_json(trimmed, j, jerr) || !j.is_object()) return false;
+    const moengine::Json* nm = j.get("name");
+    if (!nm || !nm->is_string() || nm->s.empty()) return false;
+    const moengine::Json* args = j.get("args");
+    if (!args) args = j.get("arguments");
+    if (!args) args = j.get("parameters");
+    out.id = make_id();
+    out.name = nm->s;
+    out.arguments_json = normalize_args_json(args);
+    return true;
+}
+
 }  // namespace
 
 bool prompt_ends_in_thinking(DialectKind dialect, std::string_view prompt) {
@@ -151,6 +168,8 @@ bool prompt_ends_in_thinking(DialectKind dialect, std::string_view prompt) {
             return ends_with("[THINK]");
         case DialectKind::AddressedAtem:
             return ends_with("to=self<|message|>");
+        case DialectKind::MessageBlock:
+            return ends_with("<|content_thinking|>");
         case DialectKind::ChatML:
         default:
             return ends_with("<think>");
@@ -184,6 +203,7 @@ void StreamParser::feed(const std::string& piece, std::vector<StreamEvent>& out)
         case DialectKind::InstBracket: step_inst_bracket(false, out); break;
         case DialectKind::AddressedAtem: step_addressed_atem(false, out); break;
         case DialectKind::OpensourceXml: step_opensource_xml(false, out); break;
+        case DialectKind::MessageBlock: step_message_block(false, out); break;
         case DialectKind::ChatML:
         default: step_chatml(false, out); break;
     }
@@ -194,6 +214,7 @@ void StreamParser::finish(std::vector<StreamEvent>& out) {
         case DialectKind::InstBracket: step_inst_bracket(true, out); break;
         case DialectKind::AddressedAtem: step_addressed_atem(true, out); break;
         case DialectKind::OpensourceXml: step_opensource_xml(true, out); break;
+        case DialectKind::MessageBlock: step_message_block(true, out); break;
         case DialectKind::ChatML:
         default: step_chatml(true, out); break;
     }
@@ -820,9 +841,234 @@ void StreamParser::step_opensource_xml(bool eof, std::vector<StreamEvent>& out) 
     }
 }
 
+void StreamParser::step_message_block(bool eof, std::vector<StreamEvent>& out) {
+    // state_: 0 = Content / between blocks, 1 = Reasoning (<|content_thinking|>),
+    //         2 = ToolCall (<|content_invoke_tool_json|>), 3 = Message header (after <|message_model|>)
+    if (ended_) {
+        buf_.clear();
+        return;
+    }
+    static const std::string kMsgModel = "<|message_model|>";
+    static const std::string kThink = "<|content_thinking|>";
+    static const std::string kText = "<|content_text|>";
+    static const std::string kToolJson = "<|content_invoke_tool_json|>";
+    static const std::string kToolText = "<|content_invoke_tool_text|>";
+    static const std::string kToolErr = "<|content_tool_error|>";
+    static const std::string kEndMsg = "<|end_message|>";
+    static const std::string kEndSamp = "<|content_model_end_sampling|>";
+
+    auto emit = [&](StreamEvent::Kind k, const std::string& s) {
+        if (!s.empty()) out.push_back(StreamEvent{k, s, {}});
+    };
+
+    for (;;) {
+        if (ended_) {
+            buf_.clear();
+            return;
+        }
+        if (state_ == 0) {
+            const size_t p_mod = buf_.find(kMsgModel);
+            const size_t p_thk = buf_.find(kThink);
+            const size_t p_txt = buf_.find(kText);
+            const size_t p_tjs = buf_.find(kToolJson);
+            const size_t p_ttx = buf_.find(kToolText);
+            const size_t p_ter = buf_.find(kToolErr);
+            const size_t p_end = buf_.find(kEndMsg);
+            const size_t p_eos = buf_.find(kEndSamp);
+            const size_t pos = std::min({p_mod, p_thk, p_txt, p_tjs, p_ttx, p_ter, p_end, p_eos});
+            if (pos != std::string::npos) {
+                emit(StreamEvent::Kind::Content, buf_.substr(0, pos));
+                if (pos == p_eos) {
+                    buf_.clear();
+                    ended_ = true;
+                    return;
+                }
+                if (pos == p_mod) {
+                    buf_.erase(0, pos + kMsgModel.size());
+                    state_ = 3;
+                } else if (pos == p_thk) {
+                    buf_.erase(0, pos + kThink.size());
+                    state_ = 1;
+                    reasoning_started_ = true;
+                } else if (pos == p_txt) {
+                    buf_.erase(0, pos + kText.size());
+                } else if (pos == p_tjs) {
+                    buf_.erase(0, pos + kToolJson.size());
+                    state_ = allow_tools_ ? 2 : 0;
+                } else if (pos == p_ttx) {
+                    buf_.erase(0, pos + kToolText.size());
+                } else if (pos == p_ter) {
+                    buf_.erase(0, pos + kToolErr.size());
+                } else {
+                    buf_.erase(0, pos + kEndMsg.size());
+                }
+                continue;
+            }
+            if (eof) {
+                emit(StreamEvent::Kind::Content, buf_);
+                buf_.clear();
+                return;
+            }
+            const size_t keep = partial_marker_tail(
+                buf_, {kMsgModel, kThink, kText, kToolJson, kToolText, kToolErr, kEndMsg, kEndSamp});
+            if (buf_.size() > keep) {
+                emit(StreamEvent::Kind::Content, buf_.substr(0, buf_.size() - keep));
+                buf_.erase(0, buf_.size() - keep);
+            }
+            return;
+        }
+        if (state_ == 1) {
+            const size_t p_end = buf_.find(kEndMsg);
+            const size_t p_eos = buf_.find(kEndSamp);
+            const size_t p_tjs = buf_.find(kToolJson);
+            const size_t p_txt = buf_.find(kText);
+            const size_t p_thk = buf_.find(kThink);
+            const size_t pos = std::min({p_end, p_eos, p_tjs, p_txt, p_thk});
+            if (pos != std::string::npos) {
+                emit(StreamEvent::Kind::Reasoning, buf_.substr(0, pos));
+                if (pos == p_eos) {
+                    buf_.clear();
+                    ended_ = true;
+                    state_ = 0;
+                    return;
+                }
+                if (pos == p_end) {
+                    buf_.erase(0, pos + kEndMsg.size());
+                    state_ = 0;
+                } else if (pos == p_tjs) {
+                    buf_.erase(0, pos + kToolJson.size());
+                    state_ = allow_tools_ ? 2 : 0;
+                } else if (pos == p_txt) {
+                    buf_.erase(0, pos + kText.size());
+                    state_ = 0;
+                } else {
+                    buf_.erase(0, pos + kThink.size());
+                }
+                continue;
+            }
+            if (eof) {
+                emit(StreamEvent::Kind::Reasoning, buf_);
+                buf_.clear();
+                state_ = 0;
+                return;
+            }
+            const size_t keep = partial_marker_tail(buf_, {kEndMsg, kEndSamp, kToolJson, kText, kThink});
+            if (buf_.size() > keep) {
+                emit(StreamEvent::Kind::Reasoning, buf_.substr(0, buf_.size() - keep));
+                buf_.erase(0, buf_.size() - keep);
+            }
+            return;
+        }
+        if (state_ == 2) {
+            // Inside <|content_invoke_tool_json|>...<|end_message|>
+            const size_t p_end = buf_.find(kEndMsg);
+            const size_t p_eos = buf_.find(kEndSamp);
+            const size_t pos = std::min(p_end, p_eos);
+            if (pos != std::string::npos) {
+                const std::string inner = buf_.substr(0, pos);
+                const bool is_eos = (pos == p_eos);
+                buf_.erase(0, pos + (is_eos ? kEndSamp.size() : kEndMsg.size()));
+                ParsedToolCall tc;
+                if (parse_message_block_tool_call(inner, tc, [this] { return next_call_id(); })) {
+                    out.push_back(StreamEvent{StreamEvent::Kind::ToolCall, {}, std::move(tc)});
+                } else if (!inner.empty()) {
+                    emit(StreamEvent::Kind::Content, inner);
+                }
+                state_ = 0;
+                if (is_eos) {
+                    ended_ = true;
+                    buf_.clear();
+                    return;
+                }
+                continue;
+            }
+            if (eof) {
+                ParsedToolCall tc;
+                if (parse_message_block_tool_call(buf_, tc, [this] { return next_call_id(); })) {
+                    out.push_back(StreamEvent{StreamEvent::Kind::ToolCall, {}, std::move(tc)});
+                } else if (!buf_.empty()) {
+                    emit(StreamEvent::Kind::Content, buf_);
+                }
+                buf_.clear();
+                state_ = 0;
+                return;
+            }
+            return;
+        }
+        // state_ == 3: message header after <|message_model|> (optional tool/author name metadata)
+        const size_t p_mod = buf_.find(kMsgModel);
+        const size_t p_thk = buf_.find(kThink);
+        const size_t p_txt = buf_.find(kText);
+        const size_t p_tjs = buf_.find(kToolJson);
+        const size_t p_ttx = buf_.find(kToolText);
+        const size_t p_ter = buf_.find(kToolErr);
+        const size_t p_end = buf_.find(kEndMsg);
+        const size_t p_eos = buf_.find(kEndSamp);
+        const size_t pos = std::min({p_mod, p_thk, p_txt, p_tjs, p_ttx, p_ter, p_end, p_eos});
+        if (pos != std::string::npos) {
+            if (pos == p_end || pos == p_eos) {
+                // Header closed without content opener: flush text defensively.
+                emit(StreamEvent::Kind::Content, buf_.substr(0, pos));
+                if (pos == p_eos) {
+                    buf_.clear();
+                    ended_ = true;
+                    state_ = 0;
+                    return;
+                }
+                buf_.erase(0, pos + kEndMsg.size());
+                state_ = 0;
+                continue;
+            }
+            if (pos == p_mod) {
+                buf_.erase(0, pos + kMsgModel.size());
+            } else if (pos == p_thk) {
+                buf_.erase(0, pos + kThink.size());
+                state_ = 1;
+                reasoning_started_ = true;
+            } else if (pos == p_txt) {
+                buf_.erase(0, pos + kText.size());
+                state_ = 0;
+            } else if (pos == p_tjs) {
+                buf_.erase(0, pos + kToolJson.size());
+                state_ = allow_tools_ ? 2 : 0;
+            } else if (pos == p_ttx) {
+                buf_.erase(0, pos + kToolText.size());
+                state_ = 0;
+            } else {
+                buf_.erase(0, pos + kToolErr.size());
+                state_ = 0;
+            }
+            continue;
+        }
+        if (eof) {
+            emit(StreamEvent::Kind::Content, buf_);
+            buf_.clear();
+            state_ = 0;
+        }
+        return;
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Grammar / Guided / Logit-Bias Builders
 // -----------------------------------------------------------------------------
 
+
+bool parse_message_block_tool_call(const std::string& inner, ParsedToolCall& out, std::function<std::string()> make_id) {
+    const std::string trimmed = trim_copy(inner);
+    if (trimmed.empty()) return false;
+    moengine::Json j;
+    std::string jerr;
+    if (!moengine::parse_json(trimmed, j, jerr) || !j.is_object()) return false;
+    const moengine::Json* nm = j.get("name");
+    if (!nm || !nm->is_string() || nm->s.empty()) return false;
+    const moengine::Json* args = j.get("args");
+    if (!args) args = j.get("arguments");
+    if (!args) args = j.get("parameters");
+    out.id = make_id();
+    out.name = nm->s;
+    out.arguments_json = normalize_args_json(args);
+    return true;
+}
 
 }  // namespace moengine::program::serve_cpp

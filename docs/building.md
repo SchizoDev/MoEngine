@@ -29,8 +29,9 @@ model-selection flag is needed for a normal build.
 | Qwen4 Exp | `qwen4exp` | Built-in `.safetensors` |
 | Muse Glimmer | `muse_glimmer` | Built-in `.safetensors` |
 | Hy4.1-flash | `hy4flash` | Built-in `.safetensors` |
+| Inkling 2 Mini | `inkling2` | Built-in `.safetensors` |
 
-All four are built-in `.safetensors` model families; `-DMOENGINE_MODELS=all` selects every built-in model.
+All five are built-in `.safetensors` model families; `-DMOENGINE_MODELS=all` selects every built-in model.
 
 ```sh
 cmake -B build

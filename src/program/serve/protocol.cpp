@@ -481,6 +481,8 @@ int Runtime::announce() {
             dialect = "opensource_xml";
         } else if (tf.call_open == "[TOOL_CALLS]" || rf.think_open == "[THINK]") {
             dialect = "inst_bracket";
+        } else if (rf.header == "<|message_model|>" || rf.think_open == "<|content_thinking|>") {
+            dialect = "message_block";
         }
         std::printf("INFO dialect=%s\n", dialect);
     }

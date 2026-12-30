@@ -100,6 +100,8 @@ inline std::string dialect_image_placeholder(DialectKind dialect) {
         case DialectKind::AddressedAtem: return "<|image_start|><|patch|><|image_end|>";
         case DialectKind::OpensourceXml:
             return "<｜hy_image▁start:opensource｜><｜hy_image▁pad:opensource｜><｜hy_image▁end:opensource｜>";
+        case DialectKind::MessageBlock:
+            return "<|content_image|><|unused_200054|><|end_message|>";
         case DialectKind::ChatML:
         default: return "<|vision_start|><|image_pad|><|vision_end|>";
     }

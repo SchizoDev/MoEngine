@@ -11,6 +11,7 @@ OFFICIAL_BY_ARCH = {
     "nemochonk": {"NemoChonk-Nano-95B-A7B", "NemoChonk-Flash-422B-A24B"},
     "muse_glimmer": {"Muse-Glimmer-1.5-30B-NVFP4"},
     "hy4flash": {"Hy4.1-flash"},
+    "inkling2": {"Inkling-2-Mini"},
 }
 OFFICIAL_MODEL_NAMES = {name for names in OFFICIAL_BY_ARCH.values() for name in names}
 

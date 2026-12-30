@@ -402,6 +402,8 @@ std::vector<std::string> default_stops_for(DialectKind dialect, const TemplateCo
             return {"<|eot|>", "<|end_of_text|>"};
         case DialectKind::OpensourceXml:
             return {"<｜hy_end:opensource｜>"};
+        case DialectKind::MessageBlock:
+            return {"<|content_model_end_sampling|>"};
         case DialectKind::ChatML:
         default: {
             std::vector<std::string> s = {"<|im_end|>", "<|endoftext|>"};
@@ -876,6 +878,32 @@ bool render_chat_prompt_exact(DialectKind dialect, const TemplateContext& ctx, c
     } else if (dialect == DialectKind::OpensourceXml) {
         ctx_obj["reasoning_effort"] = thinking_off ? "no_think" : "high";
         ctx_obj["preserved_thinking"] = true;
+    } else if (dialect == DialectKind::MessageBlock) {
+        for (auto& m : msgs) {
+            if (m.is_object() && m.contains("role") && m["role"].is_string() && m["role"] == "developer") {
+                m["role"] = "system";
+            }
+        }
+        bool set_numeric = false;
+        if (effort_lo.empty() && opts.chat_template_kwargs && opts.chat_template_kwargs->is_object()) {
+            if (const moengine::Json* kre = opts.chat_template_kwargs->get("reasoning_effort"); kre && kre->is_number()) {
+                ctx_obj["reasoning_effort"] = kre->as_double();
+                set_numeric = true;
+            }
+        }
+        if (!set_numeric) {
+            if (thinking_off) {
+                ctx_obj["reasoning_effort"] = "none";
+            } else if (!effort_lo.empty()) {
+                char* ep = nullptr;
+                const double parsed = std::strtod(effort_lo.c_str(), &ep);
+                if (ep != effort_lo.c_str() && *ep == '\0' && std::isfinite(parsed)) {
+                    ctx_obj["reasoning_effort"] = parsed;
+                } else {
+                    ctx_obj["reasoning_effort"] = effort_lo;
+                }
+            }
+        }
     } else {
         if (has_et) ctx_obj["enable_thinking"] = et_val;
         if (!effort_lo.empty()) ctx_obj["reasoning_effort"] = effort_lo;

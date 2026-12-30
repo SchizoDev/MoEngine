@@ -1,6 +1,6 @@
 # Adding a model
 
-> **Current scope:** The built-in architectures are `qwen4exp`, `nemochonk`, `muse_glimmer`, and `hy4flash`.
+> **Current scope:** The built-in architectures are `qwen4exp`, `nemochonk`, `muse_glimmer`, `hy4flash`, and `inkling2`.
 
 A model lives in `src/models/<arch>/` and `include/moengine/models/<arch>/`. Shared code never names it
 (`tools/check_model_layering.sh` checks this).

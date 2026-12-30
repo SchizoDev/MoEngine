@@ -693,6 +693,32 @@ void test_stage3_dialects_tools_reasoning_guided() {
         CHECK(c == "Hi!", "chatml content: '%s'", c.c_str());
         CHECK(t.size() == 1 && t[0].name == "search", "chatml tool");
     }
+    {
+        std::string r, c;
+        std::vector<ParsedToolCall> t;
+        run_1byte(DialectKind::MessageBlock,
+                  "<|message_model|><|content_thinking|>plan step<|end_message|>"
+                  "<|message_model|>get_weather<|content_invoke_tool_json|>"
+                  "{\"name\":\"get_weather\",\"args\":{\"city\":\"SF\",\"unit\":\"c\"}}<|end_message|>"
+                  "<|message_model|>ping<|content_invoke_tool_json|>"
+                  "{\"name\":\"ping\",\"args\":{}}<|end_message|>"
+                  "<|message_model|><|content_text|>Checking SF.<|end_message|>"
+                  "<|content_model_end_sampling|>",
+                  r, c, t);
+        CHECK(r == "plan step", "message_block reasoning: '%s'", r.c_str());
+        CHECK(c == "Checking SF.", "message_block content: '%s'", c.c_str());
+        CHECK(t.size() == 2 && t[0].name == "get_weather" && t[1].name == "ping", "message_block tool count=%zu", t.size());
+        CHECK(t[0].arguments_json.find("\"city\"") != std::string::npos &&
+                  t[0].arguments_json.find("\"name\"") == std::string::npos,
+              "message_block carved args: '%s'", t[0].arguments_json.c_str());
+        CHECK(detect_dialect("<|message_user|><|content_text|>hi<|end_message|>") == DialectKind::MessageBlock,
+              "detect_dialect message_block");
+        CHECK(dialect_image_pad_token(DialectKind::MessageBlock) == "<|unused_200054|>", "message_block image pad");
+        CHECK(prompt_ends_in_thinking(DialectKind::MessageBlock, "<|message_model|><|content_thinking|>"),
+              "message_block prompt_ends_in_thinking true");
+        CHECK(!prompt_ends_in_thinking(DialectKind::MessageBlock, "<|message_user|><|content_text|>hi<|end_message|>"),
+              "message_block prompt_ends_in_thinking false");
+    }
 
     // 2. Grammar, guided_choice, guided_regex, and logit_bias encoding checks
     {

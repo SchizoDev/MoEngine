@@ -239,7 +239,8 @@ void EngineClient::load_tokenizer_if_dir(const std::string& model_path) {
     }
     const bool has_tekken = std::filesystem::is_regular_file(model_path + "/tekken.json", ec);
     const bool want_ignore_merges = has_tekken || dialect_ == DialectKind::AddressedAtem ||
-                                    dialect_ == DialectKind::InstBracket || template_ctx_.chat_protocol == "qwen4";
+                                    dialect_ == DialectKind::InstBracket || dialect_ == DialectKind::MessageBlock ||
+                                    template_ctx_.chat_protocol == "qwen4";
 
     moengine::program::Tokenizer tok;
     tok.set_sentencepiece(spec.byte_fallback);
@@ -263,6 +264,7 @@ void EngineClient::load_tokenizer_if_dir(const std::string& model_path) {
         // Fallback for checkpoints without a Jinja template (e.g. tekken.json): detect dialect from special tokens.
         bool has_inst = false, has_think_br = false, has_im_start = false;
         bool has_start = false, has_msg = false, has_os_think = false;
+        bool has_msg_user = false, has_content_text = false, has_end_msg = false;
         const size_t vsz = tok.vocab_size();
         for (size_t id = 0; id < vsz; ++id) {
             if (!tok.is_special(static_cast<int32_t>(id))) continue;
@@ -273,13 +275,17 @@ void EngineClient::load_tokenizer_if_dir(const std::string& model_path) {
             else if (tb == "<|start|>") has_start = true;
             else if (tb == "<|message|>") has_msg = true;
             else if (tb == "<think:opensource>") has_os_think = true;
+            else if (tb == "<|message_user|>") has_msg_user = true;
+            else if (tb == "<|content_text|>") has_content_text = true;
+            else if (tb == "<|end_message|>") has_end_msg = true;
         }
         if (has_os_think) dialect_ = DialectKind::OpensourceXml;
+        else if (has_msg_user && has_content_text && has_end_msg) dialect_ = DialectKind::MessageBlock;
         else if (has_start && has_msg) dialect_ = DialectKind::AddressedAtem;
         else if (has_inst && has_think_br && !has_im_start) dialect_ = DialectKind::InstBracket;
         else dialect_ = DialectKind::ChatML;
     }
-    if (dialect_ == DialectKind::AddressedAtem) {
+    if (dialect_ == DialectKind::AddressedAtem || dialect_ == DialectKind::MessageBlock) {
         tok.set_pretokenize(pretok_addressed_atem);
     } else if (dialect_ == DialectKind::InstBracket) {
         tok.set_pretokenize(pretok_inst_bracket);
@@ -1401,6 +1407,7 @@ void EngineClient::handle_stdout_line(const std::string& line) {
                 if (v == "inst_bracket") dialect_ = DialectKind::InstBracket;
                 else if (v == "addressed_atem") dialect_ = DialectKind::AddressedAtem;
                 else if (v == "opensource_xml") dialect_ = DialectKind::OpensourceXml;
+                else if (v == "message_block") dialect_ = DialectKind::MessageBlock;
                 else if (v == "chatml") dialect_ = DialectKind::ChatML;
                 inst_template_ = (dialect_ == DialectKind::InstBracket);
             }
