@@ -57,8 +57,15 @@ Flow Request::parse() {
         std::printf("ERR expected: GEN <max_new> <id,id,...>, GENI <max_new> <file> <id,id,...> or GENT <max_new> <nbytes> + text\n");
         return Flow::next;
     }
+    const char* mn_start = runtime_.line.c_str() + (geni ? 5 : 4);
+    while (*mn_start == ' ') ++mn_start;
+    errno = 0;
     endp = nullptr;
-    max_new = std::strtoll(runtime_.line.c_str() + (geni ? 5 : 4), &endp, 10);
+    max_new = std::strtoll(mn_start, &endp, 10);
+    if (errno == ERANGE || endp == mn_start || (*endp != ' ' && *endp != '\0') || max_new < 1) {
+        std::printf("ERR bad request: max_new\n");
+        return Flow::next;
+    }
     // optional sampling keys between max_new and the ids: temperature=F, top_p=F, top_k=N, min_p=F,
     // penalty_last_n=N, penalty_repeat=F, penalty_freq=F, penalty_present=F, seed=N (text requests
     // only).  Absent keys keep today's behavior: greedy, no penalties.
@@ -155,7 +162,9 @@ Flow Request::parse() {
             else if (key == "ppl_t") { if (!parse_i32_strict(val, req_ppl_t)) return bad_num(); }
             else if (key == "score") { if (!parse_i64_strict(val, req_score)) return bad_num(); }
             else if (key == "score_top") { if (!parse_i32_strict(val, req_score_top)) return bad_num(); }
-            // unknown keys are skipped: the ids start at the first token without '='
+            else {
+                moengine::log::warn("moengine serve", "ignoring unknown request option: %s", key.c_str());
+            }
         }
     }
 
@@ -199,6 +208,9 @@ Flow Request::parse() {
         if (req_top_k <= 0 || req_top_k > moengine::kernels::kSamplerNarrowMax)
             bad = "dyna_lo/dyna_hi, sm_f: the dynamic temperature needs top_k 1..64";
     }
+    else if (req_dyna_low > req_dyna_high) bad = "dyna_lo/dyna_hi: dyna_lo must be <= dyna_hi";
+    else if (req_ppl_t < 0) bad = "ppl_t: an integer >= 0";
+    else if (req_score_top < 0) bad = "score_top: an integer >= 0";
     else if (req_logprobs < -1 || req_logprobs > kMaxTopLogprobs) bad = "logprobs: 0 to 20 alternatives";
     if (bad != nullptr) {
         std::printf("ERR sampling %s\n", bad);
@@ -260,29 +272,48 @@ Flow Request::parse() {
     if (endp != nullptr) {
         while (*endp == ' ') ++endp;
         if (*endp == '@') {
-            std::lock_guard<std::mutex> lk(runtime_.gent_mu);
-            const auto it = runtime_.gent_ids.find(std::strtoull(endp + 1, nullptr, 10));
-            if (it != runtime_.gent_ids.end()) {
-                ids.assign(it->second.begin(), it->second.end());
-                runtime_.gent_ids.erase(runtime_.gent_ids.begin(), std::next(it));
-                ids_ok = from_text = true;
+            errno = 0;
+            char* after = nullptr;
+            const unsigned long long seq = std::strtoull(endp + 1, &after, 10);
+            if (errno != 0 || after == endp + 1 || (*after != '\0' && *after != ' ')) {
+                pe = "bad tokenized prompt handle";
             } else {
-                pe = "the tokenized prompt is gone";
+                std::lock_guard<std::mutex> lk(runtime_.gent_mu);
+                const auto it = runtime_.gent_ids.find((uint64_t) seq);
+                if (it != runtime_.gent_ids.end()) {
+                    ids.assign(it->second.begin(), it->second.end());
+                    runtime_.gent_ids.erase(it);
+                    ids_ok = from_text = true;
+                } else {
+                    pe = "the tokenized prompt is gone";
+                }
             }
         } else if (*endp == '#') {   // a prompt held by handle, then the ids this request adds after it
+            errno = 0;
             char* after = nullptr;
-            std::lock_guard<std::mutex> lk(runtime_.gent_mu);
-            const auto it = runtime_.prompts.find(std::strtoull(endp + 1, &after, 10));
-            if (it == runtime_.prompts.end()) {
-                pe = "the held prompt is gone";
+            const unsigned long long h = std::strtoull(endp + 1, &after, 10);
+            if (errno != 0 || after == endp + 1 || (*after != '\0' && *after != '+')) {
+                pe = "bad held prompt handle";
             } else {
-                ids.assign(it->second.ids.begin(), it->second.ids.end());
-                std::vector<int64_t> more;
-                ids_ok = *after != '+' || cli::parse_i64_list(after + 1, more, pe);
-                // what follows the held prompt is the reply so far, unless reply=N says it began earlier (the held
-                // prompt of a pass after a thinking budget holds the reply before the pass)
-                if (!more.empty() && req_reply < 0) req_reply = (int64_t) it->second.ids.size();
-                ids.insert(ids.end(), more.begin(), more.end());
+                bool leased = false;
+                {
+                    std::lock_guard<std::mutex> lk(runtime_.gent_mu);
+                    const auto it = runtime_.prompts.find((uint64_t) h);
+                    if (it == runtime_.prompts.end()) {
+                        pe = "the held prompt is gone";
+                    } else {
+                        ++it->second.refs;
+                        leased = true;
+                        ids.assign(it->second.ids.begin(), it->second.ids.end());
+                        std::vector<int64_t> more;
+                        ids_ok = *after != '+' || cli::parse_i64_list(after + 1, more, pe);
+                        // what follows the held prompt is the reply so far, unless reply=N says it began earlier (the held
+                        // prompt of a pass after a thinking budget holds the reply before the pass)
+                        if (!more.empty() && req_reply < 0) req_reply = (int64_t) it->second.ids.size();
+                        ids.insert(ids.end(), more.begin(), more.end());
+                    }
+                }
+                if (leased) runtime_.release_prompt((uint64_t) h);
             }
         } else {
             ids_ok = cli::parse_i64_list(endp, ids, pe);
@@ -301,7 +332,18 @@ Flow Request::parse() {
         const size_t gp = req_gprompt > 0 && (size_t) req_gprompt < ids.size() ? (size_t) req_gprompt : ids.size();
         if (!gguard->begin(req_grammar_text, ids.data(), gp, gerr)) gguard.reset();
         else if (gp < ids.size() && gguard->on()) {
-            const std::vector<int32_t> done(ids.begin() + (std::ptrdiff_t) gp, ids.end());
+            std::vector<int32_t> done;
+            done.reserve(ids.size() - gp);
+            bool oor = false;
+            for (size_t i = gp; i < ids.size(); ++i) {
+                if (ids[i] < 0 || ids[i] >= runtime_.n_vocab) { oor = true; break; }
+                done.push_back((int32_t) ids[i]);
+            }
+            if (oor) {
+                std::printf("ERR a token id is outside the vocabulary\n");
+                runtime_.admit_slot = -1;
+                return Flow::next;
+            }
             constexpr int kScanChunk = 4096;
             bool bad = false;
             for (int off = 0; off < (int) done.size(); off += kScanChunk) {

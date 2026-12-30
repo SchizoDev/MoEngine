@@ -820,7 +820,13 @@ struct SchemaConverter::Impl {
         }
 
         out << "[\"] ( ";
-        std::function<void(size_t, bool, int)> walk = [&](size_t idx, bool after_bs, int hex_rem) {
+        constexpr int kMaxWalkDepth = 256;
+        std::function<void(size_t, bool, int, int)> walk = [&](size_t idx, bool after_bs, int hex_rem, int depth) {
+            if (depth > kMaxWalkDepth) {
+                errors.push_back("not_strings recursion depth limit exceeded");
+                out << char_rule << "*";
+                return;
+            }
             const auto& node = trie.nodes[idx];
             std::string rejects;
             bool has_backslash_child = false;
@@ -838,19 +844,19 @@ struct SchemaConverter::Impl {
                 out << "[" << c << "]";
                 if (!after_bs && hex_rem == 0 && cp == '\\') {
                     out << " (";
-                    walk(child, true, 0);
+                    walk(child, true, 0, depth + 1);
                     out << ")";
                 } else if (after_bs && cp == 'u') {
                     out << " (";
-                    walk(child, false, 4);
+                    walk(child, false, 4, depth + 1);
                     out << ")";
                 } else if (hex_rem > 1) {
                     out << " (";
-                    walk(child, false, hex_rem - 1);
+                    walk(child, false, hex_rem - 1, depth + 1);
                     out << ")";
                 } else if (!trie.nodes[child].children.empty()) {
                     out << " (";
-                    walk(child, false, 0);
+                    walk(child, false, 0, depth + 1);
                     out << ")";
                     if (trie.nodes[child].pattern < 0) out << "?";
                 } else {
@@ -889,7 +895,7 @@ struct SchemaConverter::Impl {
                 }
             }
         };
-        walk(0, false, 0);
+        walk(0, false, 0, 0);
 
         out << " )";
         if (trie.nodes[0].pattern < 0) out << "?";
@@ -961,7 +967,7 @@ struct SchemaConverter::Impl {
                                          : prim("value");
 
             auto key_rule = prop_names.empty() ? prim("string") : add_rule(sub_name + "-k", not_strings(prop_names));
-            std::string kv_rule = add_rule(sub_name + "-kv", key_rule + " \":\" space " + value_rule);
+            std::string kv_rule = add_rule(sub_name + "-kv", key_rule + " space \":\" space " + value_rule);
             optional_props.push_back({"*", kv_rule, true});
         }
 
@@ -1048,26 +1054,23 @@ struct SchemaConverter::Impl {
             rule += " (";
             if (!required_kv_rules.empty()) rule += " \",\" space ( ";
 
-            std::function<std::string(size_t, bool)> get_recursive_refs = [&](size_t idx, bool first_is_optional) {
-                std::string res;
-                if (idx >= optional_props.size()) return res;
+            const size_t n_opt = optional_props.size();
+            std::vector<std::string> rest_rules(n_opt);
+            for (size_t idx = n_opt; idx-- > 0;) {
                 const OptProp& p = optional_props[idx];
-                std::string comma_ref = "( \",\" space " + p.kv_rule + " )";
-                if (first_is_optional) {
-                    res = comma_ref + (p.is_additional ? "*" : "?");
-                } else {
-                    res = p.kv_rule + (p.is_additional ? " " + comma_ref + "*" : "");
+                const std::string comma_ref = "( \",\" space " + p.kv_rule + " )";
+                std::string body = comma_ref + (p.is_additional ? "*" : "?");
+                if (idx + 1 < n_opt) {
+                    body += " " + rest_rules[idx + 1];
                 }
-                if (idx + 1 < optional_props.size()) {
-                    res += " " + add_rule(name + (name.empty() ? "" : "-") + p.name + "-rest",
-                                          get_recursive_refs(idx + 1, true));
-                }
-                return res;
-            };
-
-            for (size_t i = 0; i < optional_props.size(); i++) {
+                rest_rules[idx] = add_rule(name + (name.empty() ? "" : "-") + p.name + "-rest", body);
+            }
+            for (size_t i = 0; i < n_opt; i++) {
                 if (i > 0) rule += " | ";
-                rule += get_recursive_refs(i, false);
+                const OptProp& p = optional_props[i];
+                const std::string comma_ref = "( \",\" space " + p.kv_rule + " )";
+                rule += p.kv_rule + (p.is_additional ? " " + comma_ref + "*" : "");
+                if (i + 1 < n_opt) rule += " " + rest_rules[i + 1];
             }
             if (!required_kv_rules.empty()) rule += " )";
             rule += " )?";
@@ -1205,7 +1208,60 @@ struct SchemaConverter::Impl {
             return visit(*other_branches[0], name);
         }
         for (const SchemaNode* b : other_branches) {
-            if (b->kind == SchemaNode::Const) return visit(*b, name);
+            if (b->kind == SchemaNode::Const) {
+                if (b->values.empty()) {
+                    errors.push_back("allOf const branch has no value");
+                    return "";
+                }
+                const std::string dumped = b->values.at(0).dump(true, true);
+                const bool is_null = dumped == "null";
+                const bool is_bool = dumped == "true" || dumped == "false";
+                const bool is_str = !dumped.empty() && dumped.front() == '"';
+                const bool is_arr = !dumped.empty() && dumped.front() == '[';
+                const bool is_obj = !dumped.empty() && dumped.front() == '{';
+                const bool is_num = !is_null && !is_bool && !is_str && !is_arr && !is_obj;
+                const bool is_int = is_num && dumped.find_first_of(".eE") == std::string::npos;
+                for (const SchemaNode* o : other_branches) {
+                    if (o == b) continue;
+                    if (o->kind == SchemaNode::Const) {
+                        if (o->values.empty() || o->values.at(0).dump(true, true) != dumped) {
+                            errors.push_back("allOf has conflicting const values");
+                            return "";
+                        }
+                    } else if (o->kind == SchemaNode::Null && !is_null) {
+                        errors.push_back("allOf const value does not match null branch");
+                        return "";
+                    } else if (o->kind == SchemaNode::Boolean && !is_bool) {
+                        errors.push_back("allOf const value does not match boolean branch");
+                        return "";
+                    } else if (o->kind == SchemaNode::String && !is_str) {
+                        errors.push_back("allOf const value does not match string branch");
+                        return "";
+                    } else if (o->kind == SchemaNode::Integer && !is_int) {
+                        errors.push_back("allOf const value does not match integer branch");
+                        return "";
+                    } else if (o->kind == SchemaNode::Number && !is_num) {
+                        errors.push_back("allOf const value does not match number branch");
+                        return "";
+                    } else if (o->kind == SchemaNode::Array && !is_arr) {
+                        errors.push_back("allOf const value does not match array branch");
+                        return "";
+                    } else if (o->kind == SchemaNode::Object && !is_obj) {
+                        errors.push_back("allOf const value does not match object branch");
+                        return "";
+                    } else if (o->kind == SchemaNode::Enum) {
+                        bool matched = false;
+                        for (const JsonValue& ev : o->values) {
+                            if (ev.dump(true, true) == dumped) { matched = true; break; }
+                        }
+                        if (!matched) {
+                            errors.push_back("allOf const value is not in enum branch");
+                            return "";
+                        }
+                    }
+                }
+                return visit(*b, name);
+            }
         }
         // integer and number branches intersect to an integer under the tightest bounds
         bool numeric = true, any_int = false;
@@ -1329,10 +1385,10 @@ struct SchemaConverter::Impl {
                     errors.push_back("minItems exceeds maxItems");
                     return "";
                 }
-                if (schema.items->kind == SchemaNode::Any && schema.min_items == 0 && schema.max_items < 0) {
-                    return visit_primitive(rule_name, "array");
+                if (!schema.items || (schema.items->kind == SchemaNode::Any && schema.min_items == 0 && schema.max_items < 0)) {
+                    if (schema.min_items == 0 && schema.max_items < 0) return visit_primitive(rule_name, "array");
                 }
-                std::string item_rule_name = visit(*schema.items, sub_name + "item");
+                std::string item_rule_name = schema.items ? visit(*schema.items, sub_name + "item") : prim("value");
                 int max_items = schema.max_items < 0 ? (std::numeric_limits<int>::max)() : schema.max_items;
                 return add_rule(rule_name, "\"[\" space " + build_repetition(item_rule_name, schema.min_items, max_items, "\",\" space") + " space \"]\"");
             }

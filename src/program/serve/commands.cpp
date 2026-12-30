@@ -41,13 +41,23 @@ struct BusyScope {
 // if a rejected SGEN/BGEN line carried a GENT `@<seq>` token handle, drop it so gent_ids never leaks
 void drop_gent_ref(Runtime& rt, const char* tail) {
     if (tail == nullptr) return;
-    const char* at = std::strrchr(tail, '@');
-    if (at == nullptr) return;
-    char* end = nullptr;
-    const unsigned long long seq = std::strtoull(at + 1, &end, 10);
-    if (end == at + 1) return;
-    std::lock_guard<std::mutex> lk(rt.gent_mu);
-    rt.gent_ids.erase((uint64_t) seq);
+    const char* p = tail;
+    while (*p != '\0') {
+        while (*p == ' ') ++p;
+        if (*p == '\0') break;
+        const char* tok = p;
+        while (*p != '\0' && *p != ' ') ++p;
+        if (*tok == '@' && p > tok + 1) {
+            errno = 0;
+            char* end = nullptr;
+            const unsigned long long seq = std::strtoull(tok + 1, &end, 10);
+            if (errno == 0 && end == p) {
+                std::lock_guard<std::mutex> lk(rt.gent_mu);
+                rt.gent_ids.erase((uint64_t) seq);
+                return;
+            }
+        }
+    }
 }
 }  // namespace
 
@@ -66,6 +76,7 @@ std::vector<ImgKey> Runtime::imgs_below(const std::vector<ImgKey>& all, int64_t 
 bool Runtime::batch_on() { for (const BSlot& b : bs) if (b.active) return true; return false; }
 
 void Runtime::gaps_flush() {
+    flush_prompt_replies();
     trace_reply(false);   // a TRACE whose dump ended between the windows is answered here
     for (const std::string& l : gaps.take_lines()) moengine::log::raw_text(l);
     const Clock::time_point now = Clock::now();
@@ -188,6 +199,7 @@ Flow Runtime::dispatch() {
         }
         if (!drain_split_pipeline()) return Flow::error;
     } else {
+        flush_prompt_replies();
         if (trace_state_.load() != 0) trace_reply(true);   // a TRACE taken while slots decoded, its dump not
                                                            // finished then: idle now, so wait for it here
         round_end_ = {};   // idle: the gap from here to a later first round is not command work
@@ -219,8 +231,17 @@ Flow Runtime::dispatch() {
     // the slots: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
     // request's prompt and first token as a GEN 1, then continues it in that slot
     if (line.rfind("BSTOP ", 0) == 0) {
-        const int b = std::atoi(line.c_str() + 6);
-        if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
+        const char* s = line.c_str() + 6;
+        while (*s == ' ') ++s;
+        errno = 0;
+        char* end = nullptr;
+        const long b = std::strtol(s, &end, 10);
+        if (errno != 0 || end == s || *end != '\0' || b < 0 || b >= (long) bs.size()) {
+            std::printf("ERR BSTOP: bad slot\n");
+            std::fflush(stdout);
+            return Flow::next;
+        }
+        bs[(size_t) b].stop = true;
         return Flow::next;
     }
     if (line.rfind("BYIELD", 0) == 0) return Flow::next;   // for a prompt read that has ended meanwhile
@@ -359,7 +380,11 @@ Flow Runtime::dispatch() {
             }
         }
         if (verr.empty()) {
-            if (batch_on()) {
+            if (down && asleep_) {
+                verr = "SLEEP: engine is already asleep";
+            } else if (!down && !asleep_) {
+                verr = "WAKE: engine is already awake";
+            } else if (batch_on()) {
                 verr = std::string(down ? "SLEEP" : "WAKE") + ": not while batch slots are decoding";
             } else {
                 const BusyScope busy_scope(down ? "sleep" : "wake");
@@ -425,22 +450,40 @@ Flow Runtime::dispatch() {
     }
     if (line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0) {
         const bool bimg = line.rfind("BGENI ", 0) == 0;
+        const char* start = line.c_str() + (bimg ? 6 : 5);
+        while (*start == ' ') ++start;
+        errno = 0;
         char* e1 = nullptr;
-        const long b = std::strtol(line.c_str() + (bimg ? 6 : 5), &e1, 10);
+        const long b = std::strtol(start, &e1, 10);
+        const bool b_ok = (errno == 0 && e1 != start && *e1 == ' ');
+        errno = 0;
         char* e2 = nullptr;
-        const long long mn = std::strtoll(e1, &e2, 10);
-        if (bs.empty() || b < 0 || b >= (long) bs.size() || bs[(size_t) b].active || mn < 1 || e2 == e1) {
-            drop_gent_ref(*this, e2);
+        const long long mn = b_ok ? std::strtoll(e1, &e2, 10) : 0;
+        const bool mn_ok = (b_ok && errno == 0 && e2 != e1 && (*e2 == ' ' || *e2 == '\0'));
+        if (!mn_ok || bs.empty() || b < 0 || b >= (long) bs.size() || bs[(size_t) b].active || mn < 1) {
+            drop_gent_ref(*this, mn_ok ? e2 : start);
             std::printf("ERR BGEN: no such free slot (%d slots) or a bad max_new\n", o.batch);
             std::fflush(stdout);
             return Flow::next;
         }
         admit_slot = (int) b;
         admit_max_new = mn;
-        std::string rest(e2);
-        const size_t more = rest.find(" more=1");
-        admit_hold = more != std::string::npos;
-        if (admit_hold) rest.erase(more, 7);
+        admit_hold = false;
+        std::string rest;
+        const char* q = e2;
+        while (*q != '\0') {
+            while (*q == ' ') ++q;
+            if (*q == '\0') break;
+            const char* tok = q;
+            while (*q != '\0' && *q != ' ') ++q;
+            const std::string_view sv(tok, (size_t) (q - tok));
+            if (!admit_hold && sv == "more=1") {
+                admit_hold = true;
+                continue;
+            }
+            rest.push_back(' ');
+            rest.append(sv.data(), sv.size());
+        }
         line = std::string(bimg ? "GENI 1" : "GEN 1") + rest;
     }
     if (asleep_) {

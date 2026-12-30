@@ -310,7 +310,7 @@ std::vector<GpuCard> visible_gpus(bool& known) {
         known = nv.ok;
         return nv.cards;
     }
-    known = true;
+    known = nv.ok;
     std::vector<GpuCard> out;
     // CUDA reads the list up to the first entry it cannot use; "-1" or an empty list hides every card
     for (const std::string& w : split_commas(env)) {

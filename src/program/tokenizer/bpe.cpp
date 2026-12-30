@@ -92,6 +92,7 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
                 if (!sc.integer(t)) { err = "token_type.json: bad entry"; return false; }
                 types.push_back((int8_t) t);
             } while (sc.eat(','));
+            if (!sc.eat(']')) { err = "token_type.json: unterminated"; return false; }
         }
     }
 
@@ -106,6 +107,7 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
             do {
                 int64_t id = 0;
                 if (!sc.str(key) || !sc.eat(':') || !sc.integer(id)) { err = "vocab.json: bad entry"; return false; }
+                if (id < 0) { err = "vocab.json: negative token id"; return false; }
                 entries.emplace_back(key, id);
                 max_id = std::max(max_id, id);
             } while (sc.eat(','));
@@ -113,6 +115,8 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
         }
     }
     if (max_id < 0) { err = "vocab.json: empty"; return false; }
+    constexpr int64_t kMaxVocabId = 1LL << 22;
+    if (max_id > kMaxVocabId) { err = "vocab.json: token id exceeds limit"; return false; }
     raw_.assign((size_t) max_id + 1, std::string());
     special_.assign((size_t) max_id + 1, 0);
     std::vector<uint8_t> have((size_t) max_id + 1, 0);   // 1: an entry outside the byte alphabet, 2: a pure one
@@ -184,33 +188,37 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
     merge_mask_ = cap - 1;
     std::string l, r;
     uint32_t rank = 0;
-    for (size_t pos = 0; pos < merges_txt.size(); ++rank) {
+    size_t line_no = 0;
+    for (size_t pos = 0; pos < merges_txt.size();) {
         size_t nl = merges_txt.find('\n', pos);
         if (nl == std::string_view::npos) nl = merges_txt.size();
         std::string_view line = merges_txt.substr(pos, nl - pos);
         pos = nl + 1;
+        ++line_no;
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        if (line.empty() || line.front() == '#') continue;
         const size_t sp = line.find(' ');
         if (sp == std::string_view::npos || line.find(' ', sp + 1) != std::string_view::npos) {
-            err = "merges.txt: line " + std::to_string(rank) + " is not a pair";
+            err = "merges.txt: line " + std::to_string(line_no) + " is not a pair";
             return false;
         }
         unspell(line.substr(0, sp), l);
         unspell(line.substr(sp + 1), r);
         auto li = by_bytes.find(l), ri = by_bytes.find(r);
         if (li == by_bytes.end() || ri == by_bytes.end()) {
-            err = "merges.txt: merge " + std::to_string(rank) + " names a token outside the vocabulary";
+            err = "merges.txt: line " + std::to_string(line_no) + " (merge " + std::to_string(rank) + ") names a token outside the vocabulary";
             return false;
         }
         l += r;
         auto mi = by_bytes.find(l);
         if (mi == by_bytes.end()) {
-            err = "merges.txt: merge " + std::to_string(rank) + " makes a token outside the vocabulary";
+            err = "merges.txt: line " + std::to_string(line_no) + " (merge " + std::to_string(rank) + ") makes a token outside the vocabulary";
             return false;
         }
         const uint64_t key = pair_key(li->second, ri->second);
         size_t s = pair_slot(key, merge_mask_);
         while (merges_[s].key != ~0ull && merges_[s].key != key) s = (s + 1) & merge_mask_;
-        merges_[s] = {key, rank, mi->second};
+        merges_[s] = {key, rank++, mi->second};
     }
 
     // special-token literals: type 4 always, type 3 with parse_special
@@ -464,10 +472,16 @@ bool Tokenizer::encode(std::string_view text, bool parse_special, const std::vec
         }
         if (hit == nullptr) break;
         const size_t end = at + hit->text.size();
+        size_t skip_to = end;
         bool inside = false;
-        for (const Span& s : plain) inside = inside || (s.begin <= at && at < s.end);
+        for (const Span& s : plain) {
+            if (at < s.end && end > s.begin) {
+                inside = true;
+                skip_to = std::min(skip_to, s.end > at ? s.end : at + 1);
+            }
+        }
+        if (inside) { scan = skip_to; continue; }
         scan = end;
-        if (inside) continue;
         if (at > pos && !encode_plain(text.substr(pos, at - pos), out, err)) return false;
         out.push_back(hit->id);
         pos = end;

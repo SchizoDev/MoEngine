@@ -1548,7 +1548,7 @@ private:
     Flow read_to(int64_t to) override;
     Flow read_windows(int64_t to, int fw);
     moengine::model::Result read_beside(moengine::model::PrefillRequest& pr, bool& failed);
-    bool yield_admission();
+    bool yield_admission(int64_t chunk_rows = 0);
     Flow slot_bind() override { rt_.set_active(slot_b); return Flow::proceed; }
     // a slot's prompt lookup history: the conversation, then the token its first window feeds
     void slot_init(BSlot& sl) override {
@@ -1743,6 +1743,10 @@ bool SessionRuntime::swap_in(int b) {
     // idle conversations leave VRAM for it first (pool_back), as for any running slot
     if (pool_back(b, want, true).status == moengine::model::Status::Refused) return false;
     moengine::model::Result r = s.swap_in_vram_only(sl.swap, sl.p);
+    if (r.status == moengine::model::Status::Refused) {
+        moengine::log::info("moengine serve", "KV pool: slot %d swap_in deferred (%s)", b, r.message.c_str());
+        return false;
+    }
     moengine::core::RunningState rs;
     if (r.ok()) r = s.running_state(sl.p, false, rs);
     if (r.ok() && rs.bytes() != sl.swap_state.size()) r = {moengine::model::Status::Error, "the running state's size"};
@@ -1750,7 +1754,16 @@ bool SessionRuntime::swap_in(int b) {
     if (r.ok()) r = s.running_restored(sl.p, sl.swap_state.data());
     if (r.ok() && (int64_t) sl.ids.size() >= sl.p) r = s.set_history(sl.ids.data(), sl.p);
     if (!r.ok()) {
-        moengine::log::warn("moengine serve", "KV pool: slot %d could not resume (%s)", b, r.message.c_str());
+        if (r.status == moengine::model::Status::Refused) {
+            moengine::log::info("moengine serve", "KV pool: slot %d swap_in deferred (%s)", b, r.message.c_str());
+            return false;
+        }
+        moengine::log::warn("moengine serve", "KV pool: slot %d could not resume (%s); ending slot", b, r.message.c_str());
+        s.end_prompt();
+        sl.swap.clear();
+        sl.swap_state.clear();
+        sl.swapped = false;
+        end_slot(b, "error");
         return false;
     }
     sl.swap.clear();
@@ -1808,7 +1821,7 @@ bool SessionRuntime::next_batch_window() {
             end_slot(b, "cancel");
             continue;
         }
-        if (!swap_in(b)) break;
+        if (!swap_in(b) && sl.active && sl.swapped) break;
     }
     std::vector<uint8_t> was = std::move(pool_ready_);
     pool_ready_.assign(bs.size(), 1);
@@ -2128,7 +2141,7 @@ Flow SessionRequest::read_to(int64_t to) {
                 at = end;
                 resumed_chunk = 0;
                 // a shorter request waits (BYIELD): the read gives way at this chunk's end, its part kept in its slot
-                if (r.ok() && grid > 0 && at < text_end && yield_admission()) return Flow::quit;
+                if (r.ok() && grid > 0 && at < text_end && yield_admission(grid)) return Flow::quit;
                 if (r.ok() && at < text_end && !beside) {
                     int active_decode = 0;
                     for (const auto& s : rt_.bs)
@@ -2228,7 +2241,7 @@ moengine::model::Result SessionRequest::read_beside(moengine::model::PrefillRequ
 // A batch admission's read gives way to a shorter waiting request when the server asks (BYIELD <slot>): the slot keeps the
 // prompt read so far (cells and running state at `at`, a chunk boundary of the canonical grid), marked partial, and the
 // same request goes on from there when it is admitted again (request_restore.cpp), reading the same chunks it would have.
-bool SessionRequest::yield_admission() {
+bool SessionRequest::yield_admission(int64_t chunk_rows) {
     const int b = runtime_.admit_slot;
     if (b <= 0 || ppl != nullptr) return false;   // slot 0 is the solo session's
     {
@@ -2239,6 +2252,7 @@ bool SessionRequest::yield_admission() {
         runtime_.in_lines.erase(it);
     }
     BSlot& sb = runtime_.bs[(size_t) b];
+    if (sb.radix_pin != moengine::core::RadixKvTree::kNoPin) runtime_.radix_unpin(sb.radix_pin);
     auto sfx = std::move(sb.sfx);
     sb = BSlot{};
     sb.sfx = std::move(sfx);
@@ -2248,6 +2262,9 @@ bool SessionRequest::yield_admission() {
     sb.cached = true;
     sb.partial = true;
     sb.partial_from0 = read_from == 0 || resumed_from0;
+    sb.partial_chunk = chunk_rows;
+    sb.partial_prompt = ids32;
+    sb.partial_imgs = runtime_.req_imgs;
     sb.checks = runtime_.checks;
     sb.idle_busy = runtime_.busy_now();
     yielded_at = at;

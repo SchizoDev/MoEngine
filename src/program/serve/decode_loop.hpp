@@ -27,7 +27,9 @@ Flow Request::decode_loop(B& b) {
     const size_t win_cap = (size_t) std::max<int64_t>(row_cap, n - fold_p0);
     window = std::vector<int32_t>(win_cap);
     outv = std::vector<int32_t>(win_cap);
-    consumed.reserve((size_t) (n + max_new + row_cap));
+    const int64_t ctx_cap = std::max<int64_t>(0, runtime_.o.max_context);
+    const int64_t want_cap = n < ctx_cap ? std::min<int64_t>(ctx_cap, n + std::min<int64_t>(max_new, ctx_cap - n)) : n;
+    consumed.reserve((size_t) std::min<int64_t>(want_cap + std::max<int64_t>(0, row_cap), ctx_cap + std::max<int64_t>(0, row_cap)));
     for (int64_t i = 0; i < fold_p0; ++i) consumed.push_back((int32_t) ids[(size_t) i]);
     finish = "length";
     b.decode_state_begin();

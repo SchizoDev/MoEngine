@@ -1362,7 +1362,6 @@ bool GrammarState::accept(std::string_view bytes, int32_t token_id) {
             size_t p = patterns_->find(i, tail_, lo);
             if (p != std::string::npos) {
                 from = (std::min)(from, p);
-                break;
             }
         }
     }
@@ -1558,7 +1557,6 @@ const uint8_t* GrammarState::fill_mask_view(const Vocab& vocab, std::vector<uint
                     const size_t p = patterns_->find(i, buf, lo);
                     if (p != std::string::npos) {
                         from = (std::min)(from, p);
-                        break;
                     }
                 }
             }

@@ -65,6 +65,7 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
                 if (id < n_vocab) types[id] = (int8_t) t;
                 ++id;
             } while (sc.eat(','));
+            if (!sc.eat(']')) { err = "token_type.json: unterminated"; return false; }
         }
     }
     std::vector<uint8_t> is_end_id(n_vocab, 0);
@@ -280,7 +281,6 @@ bool Guard::feed(int32_t token) {
         GrammarState cs = st_.clone();
         if (cs.accept(pv_.vocab->bytes(pv_.block_header), pv_.block_header) && cs.accept(b, token)) {
             st_ = std::move(cs);
-            blocks_ = false;
             header_starts_call_ = false;
             phase_ = Phase::answer;
             return accept_ok();

@@ -373,7 +373,8 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
         if (flatten_union(params, flat)) params = &flat;
         const JsonValue* props = params && params->is(Type::Object) ? params->get("properties") : nullptr;
         std::set<std::string> required;
-        if (const JsonValue* r = params && params->is(Type::Object) ? params->get("required") : nullptr) {
+        if (const JsonValue* r = params && params->is(Type::Object) ? params->get("required") : nullptr;
+            r != nullptr && r->is(Type::Array)) {
             for (const JsonValue& n : r->items) if (n.is(Type::String)) required.insert(n.s);
         }
         std::string fn_id = "fn" + std::to_string(ti);

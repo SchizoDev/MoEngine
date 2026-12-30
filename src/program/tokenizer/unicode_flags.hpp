@@ -60,7 +60,7 @@ inline uint32_t decode_cp(const uint8_t* s, size_t n, size_t i, size_t& len) {
         if (i + 2 < n && (((uint32_t) (s[i + 1] ^ 0x80) | (uint32_t) (s[i + 2] ^ 0x80)) < 0x40u)) {
             const uint32_t v = ((uint32_t) (c & 0x0F) << 12) | ((uint32_t) (s[i + 1] & 0x3F) << 6) |
                                (uint32_t) (s[i + 2] & 0x3F);
-            if (v >= 0x800u) {
+            if (v >= 0x800u && !(v >= 0xD800u && v <= 0xDFFFu)) {
                 len = 3;
                 return v;
             }

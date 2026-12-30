@@ -424,6 +424,8 @@ public:
     struct HeldPrompt {
         std::vector<int32_t> ids;
         bool media = false;   ///< its pictures are placed by the request that reads it: a held conversation meets it only as an exact prefix
+        uint32_t refs = 0;    ///< in-flight lease count so eviction/PFREE never drops an active handle
+        bool pending_free = false;   ///< PFREE arrived while refs > 0; erase once last ref releases
     };
     std::map<uint64_t, HeldPrompt> prompts{};
     /// Prompts held at once at most: past it the oldest goes (a request that never freed its prompt). Every slot's request
@@ -438,6 +440,13 @@ public:
     std::vector<SlotMeet> slot_meets(const std::vector<int32_t>& prompt, bool media) const;
     /// Holds a prompt and returns its handle.
     uint64_t hold_prompt(HeldPrompt&& p);
+    /// Releases an in-flight lease on a held prompt handle, freeing it if PFREE was deferred.
+    void release_prompt(uint64_t handle);
+    /// Enqueues a PROMPT / PROMPT ERR reply line from the stdin reader thread for emission on the command thread (guarded by in_mu).
+    void enqueue_prompt_reply(std::string line);
+    /// Emits any queued PROMPT / PROMPT ERR reply lines. Command thread only.
+    void flush_prompt_replies();
+    std::deque<std::string> pending_prompt_replies_{};
     /// PROMPTI [img] <id,id,...>, from the input thread: held and answered.
     void take_prompt_ids(const std::string& line);
     /// PMATCH <handle> | PFREE <handle>, from the main loop.
