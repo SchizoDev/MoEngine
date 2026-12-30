@@ -1,6 +1,7 @@
 // src/models/inkling2/model.cpp - Inkling 2 Mini direct .safetensors VRAM backbone loader and dual elastic VMM expert caches.
 // Authored by Gemini (Antigravity); faithful to official vLLM Inkling2LoopModel.
 #include "models/inkling2/model.hpp"
+#include "models/inkling2/dspark.hpp"
 
 #include "moengine/core/diag.hpp"
 #include "moengine/log.hpp"
@@ -299,6 +300,7 @@ InklingModel::~InklingModel() {
         cudaFree(dev_weights_);
         dev_weights_ = nullptr;
     }
+    dspark_.reset();
 }
 
 uint64_t InklingModel::host_arena_bytes() const {
@@ -657,6 +659,18 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                         static_cast<double>(embed_bytes_) / static_cast<double>(1ull << 30),
                         meta_.num_hidden_layers, meta_.num_visits(), fp8_kv_ ? "fp8" : "bf16",
                         static_cast<long long>(max_ctx_));
+
+    // 4. Optional DSpark drafter (mtp.safetensors) when --spec >= 2.
+    spec_window_ = 1;
+    if (req.spec >= 2 && meta_.mtp.present) {
+        auto ds = std::make_unique<DsparkWeights>();
+        std::string derr;
+        if (!ds->load(req.path, meta_, lm_head_, derr)) {
+            return {model::Status::Error, derr};
+        }
+        spec_window_ = std::min(req.spec, ds->block_size);
+        dspark_ = std::move(ds);
+    }
     return {};
 }
 

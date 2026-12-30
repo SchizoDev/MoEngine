@@ -27,6 +27,10 @@ InklingSession::~InklingSession() {
     if (h_sample_out_) cudaFreeHost(h_sample_out_);
     if (swa_kv_arena_) cudaFree(swa_kv_arena_);
     if (conv_ring_arena_) cudaFree(conv_ring_arena_);
+    if (dspark_swa_arena_) cudaFree(dspark_swa_arena_);
+    if (d_dspark_frnn_) cudaFree(d_dspark_frnn_);
+    dspark_full_k_.clear();
+    dspark_full_v_.clear();
     full_k_.clear();
     full_v_.clear();
     if (d2h_ev_) cudaEventDestroy(static_cast<cudaEvent_t>(d2h_ev_));
@@ -105,9 +109,53 @@ bool InklingSession::alloc_shared_scratch(int T) {
     const size_t o_pswa_v = res(prefill_swa_bytes);
     const size_t o_araw = res(static_cast<size_t>(T) * q_dim * sizeof(float));
     const size_t o_pout = res(static_cast<size_t>(T) * H * sizeof(float));
-    const size_t max_k = static_cast<size_t>(std::max({q_dim, 2 * H}));
+    size_t max_k = static_cast<size_t>(std::max({q_dim, 2 * H}));
+    if (model_.dspark_enabled()) {
+        max_k = std::max(max_k, static_cast<size_t>(model_.dspark().intermediate_size));
+    }
     const size_t o_gact = res(static_cast<size_t>(T) * max_k * sizeof(uint16_t));
     const size_t o_logits = res(static_cast<size_t>(kMaxBatchRows) * m.unpadded_vocab_size * sizeof(float));
+
+    // Shared DSpark buffers (allocated only when DSpark drafter is loaded).
+    size_t o_ds_taps[4] = {};
+    size_t o_ds_res = 0, o_ds_h = 0, o_ds_qkv = 0, o_ds_q = 0, o_ds_k = 0, o_ds_v = 0;
+    size_t o_ds_attn = 0, o_ds_mlp_gu = 0, o_ds_mlp_h = 0, o_ds_ctx_h = 0, o_ds_kv_ctx = 0;
+    size_t o_ds_ctx_pos = 0, o_ds_logits = 0, o_ds_rnn_cat = 0, o_ds_rnn_ctx = 0;
+    size_t o_ds_state[2] = {};
+    size_t o_ds_latent = 0, o_ds_blk_val = 0, o_ds_blk_idx = 0, o_ds_prev = 0, o_ds_drafts = 0;
+    if (model_.dspark_enabled()) {
+        const DsparkWeights& ds = model_.dspark();
+        const int W = ds.block_size;
+        const int Q = ds.num_drafts;
+        const int R = ds.markov_rank;
+        const int dq = ds.num_heads * ds.head_dim;
+        const int dkv = ds.num_kv_heads * ds.head_dim;
+        const int V = m.unpadded_vocab_size;
+        const int nblk = (V + 7) / 8;
+        for (int ti = 0; ti < 4; ++ti) o_ds_taps[ti] = res(static_cast<size_t>(T) * H * sizeof(uint16_t));
+        o_ds_res = res(static_cast<size_t>(W) * H * sizeof(uint16_t));
+        o_ds_h = res(static_cast<size_t>(W) * H * sizeof(float));
+        o_ds_qkv = res(static_cast<size_t>(W) * (dq + 2 * dkv) * sizeof(float));
+        o_ds_q = res(static_cast<size_t>(W) * dq * sizeof(uint16_t));
+        o_ds_k = res(static_cast<size_t>(W) * dkv * sizeof(uint16_t));
+        o_ds_v = res(static_cast<size_t>(W) * dkv * sizeof(uint16_t));
+        o_ds_attn = res(static_cast<size_t>(W) * dq * sizeof(float));
+        o_ds_mlp_gu = res(static_cast<size_t>(W) * (2 * ds.intermediate_size) * sizeof(float));
+        o_ds_mlp_h = res(static_cast<size_t>(W) * ds.intermediate_size * sizeof(float));
+        o_ds_ctx_h = res(static_cast<size_t>(kDsparkCtxChunk) * H * sizeof(float));
+        o_ds_kv_ctx = res(static_cast<size_t>(kDsparkCtxChunk) * (2 * dkv) * sizeof(float));
+        o_ds_ctx_pos = res(static_cast<size_t>(kDsparkCtxChunk) * sizeof(int32_t));
+        o_ds_logits = res(static_cast<size_t>(Q) * V * sizeof(float));
+        o_ds_rnn_cat = res(static_cast<size_t>(Q) * (2 * H) * sizeof(float));
+        o_ds_rnn_ctx = res(static_cast<size_t>(Q) * (3 * R) * sizeof(float));
+        o_ds_state[0] = res(static_cast<size_t>(R) * sizeof(uint16_t));
+        o_ds_state[1] = res(static_cast<size_t>(R) * sizeof(uint16_t));
+        o_ds_latent = res(static_cast<size_t>(R) * sizeof(float));
+        o_ds_blk_val = res(static_cast<size_t>(nblk) * sizeof(float));
+        o_ds_blk_idx = res(static_cast<size_t>(nblk) * sizeof(int32_t));
+        o_ds_prev = res(sizeof(int32_t));
+        o_ds_drafts = res(static_cast<size_t>(Q) * sizeof(int32_t));
+    }
 
     const size_t total = align_up(cur);
     if (cudaMalloc(&d_scratch_, total) != cudaSuccess) {
@@ -149,6 +197,38 @@ bool InklingSession::alloc_shared_scratch(int T) {
     d_gemm_act_bf16_ = reinterpret_cast<uint16_t*>(ptr(o_gact));
     d_logits_ = reinterpret_cast<float*>(ptr(o_logits));
 
+    if (model_.dspark_enabled()) {
+        for (int ti = 0; ti < 4; ++ti) d_dspark_taps_[ti] = reinterpret_cast<uint16_t*>(ptr(o_ds_taps[ti]));
+        d_dspark_res_ = reinterpret_cast<uint16_t*>(ptr(o_ds_res));
+        d_dspark_h_ = reinterpret_cast<float*>(ptr(o_ds_h));
+        d_dspark_qkv_ = reinterpret_cast<float*>(ptr(o_ds_qkv));
+        d_dspark_q_ = reinterpret_cast<uint16_t*>(ptr(o_ds_q));
+        d_dspark_k_ = reinterpret_cast<uint16_t*>(ptr(o_ds_k));
+        d_dspark_v_ = reinterpret_cast<uint16_t*>(ptr(o_ds_v));
+        d_dspark_attn_ = reinterpret_cast<float*>(ptr(o_ds_attn));
+        d_dspark_mlp_gu_ = reinterpret_cast<float*>(ptr(o_ds_mlp_gu));
+        d_dspark_mlp_h_ = reinterpret_cast<float*>(ptr(o_ds_mlp_h));
+        d_dspark_ctx_h_ = reinterpret_cast<float*>(ptr(o_ds_ctx_h));
+        d_dspark_kv_ctx_ = reinterpret_cast<float*>(ptr(o_ds_kv_ctx));
+        d_dspark_ctx_pos_ = reinterpret_cast<int32_t*>(ptr(o_ds_ctx_pos));
+        d_dspark_logits_ = reinterpret_cast<float*>(ptr(o_ds_logits));
+        d_dspark_rnn_cat_ = reinterpret_cast<float*>(ptr(o_ds_rnn_cat));
+        d_dspark_rnn_ctx_ = reinterpret_cast<float*>(ptr(o_ds_rnn_ctx));
+        d_dspark_state_[0] = reinterpret_cast<uint16_t*>(ptr(o_ds_state[0]));
+        d_dspark_state_[1] = reinterpret_cast<uint16_t*>(ptr(o_ds_state[1]));
+        d_dspark_latent_ = reinterpret_cast<float*>(ptr(o_ds_latent));
+        d_dspark_blk_val_ = reinterpret_cast<float*>(ptr(o_ds_blk_val));
+        d_dspark_blk_idx_ = reinterpret_cast<int32_t*>(ptr(o_ds_blk_idx));
+        d_dspark_prev_tok_ = reinterpret_cast<int32_t*>(ptr(o_ds_prev));
+        d_dspark_drafts_ = reinterpret_cast<int32_t*>(ptr(o_ds_drafts));
+        if (cudaHostAlloc(&h_dspark_ctx_pos_, static_cast<size_t>(kDsparkCtxChunk) * sizeof(int32_t),
+                          cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(&h_dspark_prev_tok_, sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+            free_shared_scratch();
+            return false;
+        }
+    }
+
     if (cudaHostAlloc(&h_tokens_, static_cast<size_t>(T) * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc(&h_pos_, static_cast<size_t>(T) * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
         free_shared_scratch();
@@ -177,6 +257,15 @@ void InklingSession::free_shared_scratch() {
         cudaFreeHost(h_pos_);
         h_pos_ = nullptr;
     }
+    if (h_dspark_ctx_pos_) {
+        cudaFreeHost(h_dspark_ctx_pos_);
+        h_dspark_ctx_pos_ = nullptr;
+    }
+    if (h_dspark_prev_tok_) {
+        cudaFreeHost(h_dspark_prev_tok_);
+        h_dspark_prev_tok_ = nullptr;
+    }
+    for (int ti = 0; ti < 4; ++ti) d_dspark_taps_[ti] = nullptr;
     if (moe_) moe_->release();
     d_scratch_bytes_ = 0;
     scratch_cap_ = 0;
@@ -219,6 +308,31 @@ void InklingSession::propagate_shared_from(const InklingSession* owner) {
     d_proj_out_ = owner->d_proj_out_;
     d_gemm_act_bf16_ = owner->d_gemm_act_bf16_;
     d_logits_ = owner->d_logits_;
+    for (int ti = 0; ti < 4; ++ti) d_dspark_taps_[ti] = owner->d_dspark_taps_[ti];
+    d_dspark_res_ = owner->d_dspark_res_;
+    d_dspark_h_ = owner->d_dspark_h_;
+    d_dspark_qkv_ = owner->d_dspark_qkv_;
+    d_dspark_q_ = owner->d_dspark_q_;
+    d_dspark_k_ = owner->d_dspark_k_;
+    d_dspark_v_ = owner->d_dspark_v_;
+    d_dspark_attn_ = owner->d_dspark_attn_;
+    d_dspark_mlp_gu_ = owner->d_dspark_mlp_gu_;
+    d_dspark_mlp_h_ = owner->d_dspark_mlp_h_;
+    d_dspark_ctx_h_ = owner->d_dspark_ctx_h_;
+    d_dspark_kv_ctx_ = owner->d_dspark_kv_ctx_;
+    d_dspark_ctx_pos_ = owner->d_dspark_ctx_pos_;
+    h_dspark_ctx_pos_ = owner->h_dspark_ctx_pos_;
+    d_dspark_logits_ = owner->d_dspark_logits_;
+    d_dspark_rnn_cat_ = owner->d_dspark_rnn_cat_;
+    d_dspark_rnn_ctx_ = owner->d_dspark_rnn_ctx_;
+    d_dspark_state_[0] = owner->d_dspark_state_[0];
+    d_dspark_state_[1] = owner->d_dspark_state_[1];
+    d_dspark_latent_ = owner->d_dspark_latent_;
+    d_dspark_blk_val_ = owner->d_dspark_blk_val_;
+    d_dspark_blk_idx_ = owner->d_dspark_blk_idx_;
+    d_dspark_prev_tok_ = owner->d_dspark_prev_tok_;
+    h_dspark_prev_tok_ = owner->h_dspark_prev_tok_;
+    d_dspark_drafts_ = owner->d_dspark_drafts_;
     cublas_ = owner->cublas_;
     moe_ = owner->moe_;
     cpu_pool_ = owner->cpu_pool_;
@@ -333,6 +447,43 @@ model::Result InklingSession::init(InklingSession* shared_owner) {
         off += hid_ring_one;
         m_rings_[static_cast<size_t>(i)] = reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(conv_ring_arena_) + off);
         off += hid_ring_one;
+    }
+
+    // Per-session DSpark KV caches & Markov f_rnn state (only when DSpark is enabled).
+    if (model_.dspark_enabled()) {
+        const DsparkWeights& ds = model_.dspark();
+        const int ds_kv_dim = ds.num_kv_heads * ds.head_dim;
+        dspark_swa_ring_size_ = ds.sliding_window + kMaxBatchRows;
+        const size_t ds_swa_one = align_up(static_cast<size_t>(dspark_swa_ring_size_) * ds_kv_dim * sizeof(uint16_t));
+        dspark_swa_bytes_ = static_cast<size_t>(ds.n_local_layers) * 2u * ds_swa_one;
+        if (dspark_swa_bytes_ > 0) {
+            if (cudaMalloc(&dspark_swa_arena_, dspark_swa_bytes_) != cudaSuccess) {
+                return {model::Status::Error, "inkling2: DSpark SWA KV ring alloc failed"};
+            }
+            cudaMemsetAsync(dspark_swa_arena_, 0, dspark_swa_bytes_, cu);
+            dspark_swa_k_.resize(static_cast<size_t>(ds.n_local_layers));
+            dspark_swa_v_.resize(static_cast<size_t>(ds.n_local_layers));
+            for (int i = 0; i < ds.n_local_layers; ++i) {
+                dspark_swa_k_[static_cast<size_t>(i)] =
+                    reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(dspark_swa_arena_) + (2u * i) * ds_swa_one);
+                dspark_swa_v_[static_cast<size_t>(i)] =
+                    reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(dspark_swa_arena_) + (2u * i + 1u) * ds_swa_one);
+            }
+        }
+        dspark_full_k_.resize(static_cast<size_t>(ds.n_full_layers));
+        dspark_full_v_.resize(static_cast<size_t>(ds.n_full_layers));
+        const uint64_t ds_full_va = align_up(static_cast<uint64_t>(max_ctx_) * ds_kv_dim * sizeof(uint16_t), 2ull << 20);
+        for (int i = 0; i < ds.n_full_layers; ++i) {
+            dspark_full_k_[static_cast<size_t>(i)] = std::make_unique<core::ElasticArray>();
+            dspark_full_v_[static_cast<size_t>(i)] = std::make_unique<core::ElasticArray>();
+            if (!dspark_full_k_[static_cast<size_t>(i)]->open(ds_full_va, err) ||
+                !dspark_full_v_[static_cast<size_t>(i)]->open(ds_full_va, err)) {
+                return {model::Status::Error, "inkling2: DSpark full KV VMM open failed: " + err};
+            }
+        }
+        if (cudaMalloc(&d_dspark_frnn_, static_cast<size_t>(ds.hidden_size) * sizeof(float)) != cudaSuccess) {
+            return {model::Status::Error, "inkling2: DSpark f_rnn alloc failed"};
+        }
     }
 
     if (!shared_owner_) {

@@ -89,6 +89,14 @@ void InklingSession::launch_forward_body(const std::vector<SegSpec>& segs, int t
                              d_stack_bf16_[0], nullptr, stream_);
 
     const auto& layers = model_.layers();
+    const bool capture_taps = model_.dspark_enabled() && (d_dspark_taps_[0] != nullptr);
+    int tap_visits[3] = {-1, -1, -1};
+    if (capture_taps) {
+        const auto& tids = model_.dspark().target_layer_ids;
+        for (int ti = 0; ti < 3 && ti < static_cast<int>(tids.size()); ++ti) {
+            tap_visits[ti] = tids[static_cast<size_t>(ti)];
+        }
+    }
     bool have_prelude_dest = false;
     int prelude_blocks = 0;
 
@@ -128,6 +136,18 @@ void InklingSession::launch_forward_body(const std::vector<SegSpec>& segs, int t
                                       lw.attn_res_query, n_q, nullptr, total_T, H,
                                       1e-6f, m.rms_norm_eps, nullptr, d_prelude_dest_f32_, stream_);
                 have_prelude_dest = true;
+            }
+        }
+
+        // Capture DSpark target hidden taps before visits [5, 23, 41] (exact vLLM Inkling2LoopModel.forward).
+        if (capture_taps) {
+            for (int ti = 0; ti < 3; ++ti) {
+                if (step.visit_idx == tap_visits[ti]) {
+                    check_cu(cudaMemcpyAsync(d_dspark_taps_[ti], d_stack_bf16_[nb],
+                                             static_cast<size_t>(total_T) * H * sizeof(uint16_t),
+                                             cudaMemcpyDeviceToDevice, cu),
+                             "dspark tap capture", cuda_err_);
+                }
             }
         }
 
@@ -397,17 +417,26 @@ void InklingSession::launch_forward_body(const std::vector<SegSpec>& segs, int t
     }
 
     // 3. Final AttnRes mix + output norm + verbatim BF16 lm_head + softcap 30.0.
-    if (compute_logits && head_n > 0) {
+    const bool need_final_norm = (compute_logits && head_n > 0) || capture_taps;
+    if (need_final_norm) {
         const int final_nb = m.walk.back().num_blocks_after;
         const uint16_t* final_st[8];
         for (int b = 0; b < final_nb; ++b) final_st[b] = d_stack_bf16_[b];
         kernels::attn_res_mix(final_st, final_nb, d_stack_bf16_[final_nb], nullptr,
                               model_.output_res_query(), 1, model_.output_norm(),
                               total_T, H, 1e-6f, m.rms_norm_eps, d_sub_in_bf16_, d_sub_in_f32_, stream_);
-        bf16_linear(d_sub_in_f32_ + static_cast<size_t>(head_row0) * H, model_.lm_head(), d_logits_, head_n);
-        kernels::logit_softcap_f32(d_logits_, static_cast<int64_t>(head_n) * m.unpadded_vocab_size,
-                                   m.final_logit_softcapping, stream_);
-        last_logits_rows_ = head_n;
+        if (capture_taps) {
+            check_cu(cudaMemcpyAsync(d_dspark_taps_[3], d_sub_in_bf16_,
+                                     static_cast<size_t>(total_T) * H * sizeof(uint16_t),
+                                     cudaMemcpyDeviceToDevice, cu),
+                     "dspark final tap capture", cuda_err_);
+        }
+        if (compute_logits && head_n > 0) {
+            bf16_linear(d_sub_in_f32_ + static_cast<size_t>(head_row0) * H, model_.lm_head(), d_logits_, head_n);
+            kernels::logit_softcap_f32(d_logits_, static_cast<int64_t>(head_n) * m.unpadded_vocab_size,
+                                       m.final_logit_softcapping, stream_);
+            last_logits_rows_ = head_n;
+        }
     }
 }
 
@@ -497,6 +526,10 @@ model::Result InklingSession::decode_window(const model::DecodeRequest& r) {
     std::vector<SegSpec> segs = {SegSpec{this, r.tokens, r.n_tokens, r.pos}};
     model::Result res = run_forward(segs, need_head, head_row0, head_n, /*is_prefill=*/false);
     if (!res.ok()) return res;
+    win_pos_ = r.pos;
+    win_T_ = r.n_tokens;
+    win_row0_ = 0;
+    win_taps_valid_ = model_.dspark_enabled();
 
     logit_row_base_ = 0;
     const int V = model_.meta().unpadded_vocab_size;
@@ -577,6 +610,10 @@ model::Result InklingSession::prefill_chunk(const model::PrefillRequest& r) {
         std::vector<SegSpec> segs = {SegSpec{this, r.tokens + off, tn, r.pos + off}};
         model::Result res = run_forward(segs, /*compute_logits=*/false, 0, 0, /*is_prefill=*/true);
         if (!res.ok()) return res;
+        if (model_.dspark_enabled()) {
+            dspark_commit_taps(0, tn, r.pos + off);
+            if (!cuda_err_.empty()) return {model::Status::Error, cuda_err_};
+        }
     }
     // sync-ok: prefill chunk completion barrier before returning to serve loop
     if (cudaStreamSynchronize(static_cast<cudaStream_t>(stream_)) != cudaSuccess) {
@@ -704,6 +741,10 @@ bool InklingSession::batch_stage(const model::BatchView& v, model::GraphLru<core
     int total_rows = 0;
     for (int i = 0; i < v.n; ++i) {
         auto* ss = static_cast<InklingSession*>(v.ss[i]);
+        ss->win_pos_ = v.reqs[i].pos;
+        ss->win_T_ = v.reqs[i].n_tokens;
+        ss->win_row0_ = total_rows;
+        ss->win_taps_valid_ = model_.dspark_enabled();
         batch_segs_.push_back(SegSpec{ss, v.reqs[i].tokens, v.reqs[i].n_tokens, v.reqs[i].pos});
         total_rows += v.reqs[i].n_tokens;
     }

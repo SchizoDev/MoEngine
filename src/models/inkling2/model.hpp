@@ -77,6 +77,7 @@ struct LayerWeights {
 };
 
 class InklingSession;
+struct DsparkWeights;
 
 class InklingModel final : public model::LoadedModel {
 public:
@@ -103,6 +104,9 @@ public:
     int device_id() const { return device_id_; }
     int pool_workers() const { return pool_workers_; }
     kernels::cpu::PoolAffinity pool_affinity() const { return pool_affinity_; }
+    bool dspark_enabled() const { return dspark_ != nullptr && spec_window_ >= 2; }
+    int spec_window() const { return spec_window_; }
+    const DsparkWeights& dspark() const { return *dspark_; }
 
     const uint8_t* nvfp4_host_arena() const { return nvfp4_host_arena_; }
     uint64_t nvfp4_blob_bytes() const { return nvfp4_blob_bytes_; }
@@ -196,6 +200,8 @@ private:
     core::ElasticExpertCache mxfp8_cache_;
 
     void* dma_stream_ = nullptr;
+    std::unique_ptr<DsparkWeights> dspark_;
+    int spec_window_ = 1;
     model::BatchShared batch_shared_;
     std::mutex cache_mu_;
     std::mutex sessions_mu_;

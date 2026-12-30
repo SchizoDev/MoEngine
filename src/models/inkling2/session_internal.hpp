@@ -3,6 +3,7 @@
 #pragma once
 
 #include "models/inkling2/session.hpp"
+#include "models/inkling2/dspark.hpp"
 
 #include "moengine/core/conversation_cache.hpp"
 #include "moengine/kernels/bf16_gemv.hpp"

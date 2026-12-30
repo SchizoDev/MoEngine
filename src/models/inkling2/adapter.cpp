@@ -133,6 +133,28 @@ public:
         if (!o.turn_token_given) o.turn_token = kTurnId;
         if (!o.image_pad_given) o.image_pad_id = kImagePadId;
 
+        // Bundled DSpark drafter (mtp.safetensors): default verify window to block_size (8 = anchor + 7 drafts)
+        // when present and --spec was not passed explicitly.
+        if (accepts_source(o.model)) {
+            Inkling2Meta probe;
+            std::string perr;
+            const std::filesystem::path mtp_path = std::filesystem::path(o.model) / "mtp.safetensors";
+            if (probe.load(o.model, perr) && probe.mtp.present && std::filesystem::is_regular_file(mtp_path)) {
+                if (!o.spec_given) o.spec = probe.mtp.block_size;
+                if (o.spec >= 2 && o.spec > probe.mtp.block_size) {
+                    moengine::log::error("inkling2",
+                                         "--spec %d exceeds the checkpoint's mtp block_size %d",
+                                         o.spec, probe.mtp.block_size);
+                    return 2;
+                }
+            } else if (o.spec_given && o.spec >= 2) {
+                moengine::log::error("inkling2",
+                                     "--spec %d requires mtp_config and mtp.safetensors in the checkpoint directory",
+                                     o.spec);
+                return 2;
+            }
+        }
+
         // Official vLLM default KV cache dtype is bfloat16 (`auto` -> `bfloat16`); `fp8`/`fp8_e4m3` is opt-in lossy.
         if (o.kv.empty() || o.kv == "auto" || o.kv == "bfloat16") o.kv = "bf16";
         if (o.kv == "fp8_e4m3") o.kv = "fp8";

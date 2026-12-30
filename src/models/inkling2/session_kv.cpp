@@ -27,6 +27,20 @@ model::Result InklingSession::ensure_kv_capacity(int64_t need_tokens) {
         grow += full_v_[static_cast<size_t>(i)]->growth(need_b);
     }
 
+    if (model_.dspark_enabled()) {
+        const DsparkWeights& ds = model_.dspark();
+        const uint64_t ds_need_b =
+            static_cast<uint64_t>(need_tokens) * static_cast<uint64_t>(ds.num_kv_heads * ds.head_dim) * 2ull;
+        for (int i = 0; i < ds.n_full_layers; ++i) {
+            if (dspark_full_k_[static_cast<size_t>(i)]->backed() < ds_need_b ||
+                dspark_full_v_[static_cast<size_t>(i)]->backed() < ds_need_b) {
+                need_any = true;
+            }
+            grow += dspark_full_k_[static_cast<size_t>(i)]->growth(ds_need_b);
+            grow += dspark_full_v_[static_cast<size_t>(i)]->growth(ds_need_b);
+        }
+    }
+
     if (need_any || grow > 0) {
         const uint64_t reserve = model_.vram_reserve();
         size_t free_b = 0, total_b = 0;
@@ -51,6 +65,26 @@ model::Result InklingSession::ensure_kv_capacity(int64_t need_tokens) {
                 }
             }
         }
+        if (model_.dspark_enabled()) {
+            const DsparkWeights& ds = model_.dspark();
+            const uint64_t ds_need_b =
+                static_cast<uint64_t>(need_tokens) * static_cast<uint64_t>(ds.num_kv_heads * ds.head_dim) * 2ull;
+            for (int i = 0; i < ds.n_full_layers; ++i) {
+                for (core::ElasticArray* arr :
+                     {dspark_full_k_[static_cast<size_t>(i)].get(), dspark_full_v_[static_cast<size_t>(i)].get()}) {
+                    if (!arr->ensure(ds_need_b, reserve, err, stream_)) {
+                        if (model_.lend_vram_for_kv(arr->growth(ds_need_b) + (32ull << 20), /*allow_below_min=*/true)) {
+                            err.clear();
+                            if (!arr->ensure(ds_need_b, reserve, err, stream_)) {
+                                return {model::Status::Refused, "inkling2: DSpark KV grow failed: " + err};
+                            }
+                        } else {
+                            return {model::Status::Refused, "inkling2: DSpark KV grow failed: " + err};
+                        }
+                    }
+                }
+            }
+        }
     }
     kv_backed_tokens_ = std::max(kv_backed_tokens_, need_tokens);
     return {};
@@ -67,15 +101,29 @@ void InklingSession::kv_trim(int64_t positions) {
         full_k_[static_cast<size_t>(i)]->trim(keep_b);
         full_v_[static_cast<size_t>(i)]->trim(keep_b);
     }
+    if (model_.dspark_enabled()) {
+        const DsparkWeights& ds = model_.dspark();
+        const uint64_t ds_keep_b =
+            static_cast<uint64_t>(std::max<int64_t>(0, positions)) * static_cast<uint64_t>(ds.num_kv_heads * ds.head_dim) * 2ull;
+        for (int i = 0; i < ds.n_full_layers; ++i) {
+            dspark_full_k_[static_cast<size_t>(i)]->trim(ds_keep_b);
+            dspark_full_v_[static_cast<size_t>(i)]->trim(ds_keep_b);
+        }
+        dspark_ctx_len_ = std::min(dspark_ctx_len_, std::max<int64_t>(0, positions));
+        dspark_have_frnn_ = false;
+        win_taps_valid_ = false;
+    }
     kv_backed_tokens_ = std::max<int64_t>(0, positions);
     if (positions == 0) reset_conv_rings();
     model_.regrow_expert_caches();
 }
 
 int64_t InklingSession::kv_bytes() const {
-    int64_t total = static_cast<int64_t>(swa_kv_bytes_ + conv_ring_bytes_);
+    int64_t total = static_cast<int64_t>(swa_kv_bytes_ + conv_ring_bytes_ + dspark_swa_bytes_);
     for (const auto& a : full_k_) total += static_cast<int64_t>(a->backed());
     for (const auto& a : full_v_) total += static_cast<int64_t>(a->backed());
+    for (const auto& a : dspark_full_k_) total += static_cast<int64_t>(a->backed());
+    for (const auto& a : dspark_full_v_) total += static_cast<int64_t>(a->backed());
     return total;
 }
 
@@ -125,7 +173,10 @@ model::Result InklingSession::running_state(int64_t /*pos*/, bool /*save*/, core
     return {};
 }
 
-model::Result InklingSession::running_restored(int64_t /*pos*/, const uint8_t* /*head*/) {
+model::Result InklingSession::running_restored(int64_t pos, const uint8_t* /*head*/) {
+    dspark_ctx_len_ = pos;
+    dspark_have_frnn_ = false;
+    win_taps_valid_ = false;
     return {};
 }
 

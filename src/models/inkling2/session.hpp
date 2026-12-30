@@ -27,6 +27,7 @@ public:
     static constexpr int kSubChunk = 2048;
     static constexpr int kBaseScratch = 64;
     static constexpr int kTightScratch = kMaxBatchRows;
+    static constexpr int kDsparkCtxChunk = 256;
 
     InklingSession(InklingModel& model, int64_t max_ctx);
     ~InklingSession() override;
@@ -37,10 +38,16 @@ public:
 
     int batch_rows() const override { return kMaxBatchRows; }
     bool batch_ready() const override { return true; }
-    int max_window() const override { return 1; }
+    int max_window() const override { return model_.dspark_enabled() ? model_.spec_window() : 1; }
     bool slot_logit_bias() const override { return true; }
 
     model::Result decode_window(const model::DecodeRequest& r) override;
+    model::Result decode_kept(ModelSession* const* sessions, const int* kept, int n) override;
+    model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
+    model::Result draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
+                              int count) override;
+    void set_draft_launch_hook(const std::function<void()>* hook) override { draft_launch_hook_ = hook; }
+    model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
     model::Result copy_logits(int row, float* out) override;
     model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
@@ -105,6 +112,7 @@ private:
 
     void bf16_linear(const float* x, const Bf16Matrix& w, float* y, int T);
     void run_moe_layer(const LayerWeights& lw, const float* x_f32, float* out_f32, int T, bool is_prefill);
+    void dspark_commit_taps(int row0, int count, int64_t pos0);
     model::Result stage_forward_inputs(const std::vector<SegSpec>& segs, int total_T, int& out_max_splits);
     void launch_forward_body(const std::vector<SegSpec>& segs, int total_T, int max_splits_launch,
                              bool compute_logits, int head_row0, int head_n, bool is_prefill);
@@ -200,6 +208,52 @@ private:
     float* d_proj_out_ = nullptr;          ///< [T, D]
     uint16_t* d_gemm_act_bf16_ = nullptr;  ///< [T, max_k] for cuBLAS BF16 GEMM
     float* d_logits_ = nullptr;            ///< [kMaxBatchRows, unpadded_vocab_size]
+
+    // Shared DSpark working buffers (allocated only when model_.dspark_enabled())
+    uint16_t* d_dspark_taps_[4] = {};      ///< 4 x [scratch_cap_, H] BF16 target taps
+    uint16_t* d_dspark_res_ = nullptr;     ///< [W, H] BF16
+    float* d_dspark_h_ = nullptr;          ///< [W, H] FP32
+    float* d_dspark_qkv_ = nullptr;        ///< [W, q_size + 2*kv_size] FP32
+    uint16_t* d_dspark_q_ = nullptr;       ///< [W, q_size] BF16
+    uint16_t* d_dspark_k_ = nullptr;       ///< [W, kv_size] BF16
+    uint16_t* d_dspark_v_ = nullptr;       ///< [W, kv_size] BF16
+    float* d_dspark_attn_ = nullptr;       ///< [W, q_size] FP32
+    float* d_dspark_mlp_gu_ = nullptr;     ///< [W, 2*F_draft] FP32
+    float* d_dspark_mlp_h_ = nullptr;      ///< [W, F_draft] FP32
+    float* d_dspark_ctx_h_ = nullptr;      ///< [kDsparkCtxChunk, H] FP32
+    float* d_dspark_kv_ctx_ = nullptr;     ///< [kDsparkCtxChunk, 2*kv_size] FP32
+    int32_t* d_dspark_ctx_pos_ = nullptr;  ///< [kDsparkCtxChunk] int32
+    int32_t* h_dspark_ctx_pos_ = nullptr;  ///< [kDsparkCtxChunk] pinned host int32
+    float* d_dspark_logits_ = nullptr;     ///< [num_drafts, V] FP32
+    float* d_dspark_rnn_cat_ = nullptr;    ///< [num_drafts, 2*H] FP32
+    float* d_dspark_rnn_ctx_ = nullptr;    ///< [num_drafts, 3*R] FP32
+    uint16_t* d_dspark_state_[2] = {};     ///< 2 x [R] BF16
+    float* d_dspark_latent_ = nullptr;     ///< [R] FP32
+    float* d_dspark_blk_val_ = nullptr;    ///< [(V+7)/8] FP32
+    int32_t* d_dspark_blk_idx_ = nullptr;  ///< [(V+7)/8] int32
+    int32_t* d_dspark_prev_tok_ = nullptr; ///< [1] int32
+    int32_t* h_dspark_prev_tok_ = nullptr; ///< [1] pinned host int32
+    int32_t* d_dspark_drafts_ = nullptr;   ///< [num_drafts] int32
+
+    // Per-session DSpark KV & Markov state
+    void* dspark_swa_arena_ = nullptr;
+    size_t dspark_swa_bytes_ = 0;
+    int dspark_swa_ring_size_ = 0;
+    std::vector<uint16_t*> dspark_swa_k_;
+    std::vector<uint16_t*> dspark_swa_v_;
+    std::vector<std::unique_ptr<core::ElasticArray>> dspark_full_k_;
+    std::vector<std::unique_ptr<core::ElasticArray>> dspark_full_v_;
+    float* d_dspark_frnn_ = nullptr;       ///< [H] FP32
+    int64_t dspark_ctx_len_ = 0;
+    bool dspark_have_frnn_ = false;
+    int64_t win_pos_ = 0;
+    int win_T_ = 0;
+    int win_row0_ = 0;
+    bool win_taps_valid_ = false;
+    int n_drafts_ = 0;
+    bool draft_cached_ = false;
+    int32_t h_draft_cache_[16] = {};
+    const std::function<void()>* draft_launch_hook_ = nullptr;
 
     std::shared_ptr<InklingMoeScratch> moe_;
     std::shared_ptr<moengine::kernels::cpu::ExpertPool> cpu_pool_;
