@@ -18,6 +18,7 @@ namespace {
 
 constexpr int kMaxSplits = 64;
 constexpr int kSplitChunk = 128;
+constexpr int kSingleWarps = 8;
 
 __device__ __forceinline__ float bf16_to_f32_d(uint16_t bits) {
     __nv_bfloat16 b;
@@ -280,7 +281,11 @@ __global__ void compute_rel_bias_kernel(const float* __restrict__ r_f32,
 // ---- Width-invariant decode attention (warp-per-head, per-row split-K) ----
 
 __device__ __forceinline__ int decode_row_splits(int n_keys, int window_size) {
-    if (n_keys <= 256) return 1;
+    if (n_keys <= 256) {
+        if (n_keys <= 16) return 1;
+        int s = (n_keys + 15) / 16;
+        return (s > kSingleWarps) ? kSingleWarps : s;
+    }
     int s = (n_keys + kSplitChunk - 1) / kSplitChunk;
     if (window_size > 0) {
         const int max_w = (window_size + kSplitChunk - 1) / kSplitChunk;
@@ -308,58 +313,107 @@ __device__ __forceinline__ void load_kv4(const void* cache, int64_t off, bool fp
 }
 
 __global__ void attn_decode_single_kernel(AttnRunArgs a, int T) {
-    // Single-launch width-invariant decode attention for n_keys <= 256 (zero split-K partial writes or merge launch).
-    // Grid: (H, T), block: 32 threads (1 warp per (h, t)).
+    // Single-launch width-invariant decode attention for n_keys <= 256 (kSingleWarps=8 warps per CTA,
+    // computing the exact same contiguous split chunks + merge order as attn_decode_split + merge).
+    // Grid: (H, T), block: 256 threads (8 warps per (h, t)).
     const int h = blockIdx.x;
     const int t = blockIdx.y;
     if (t >= T || h >= a.H) return;
 
-    const int lane = threadIdx.x;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
     const int p = a.pos[t];
     const int k_start = (a.window_size > 0 && p + 1 > a.window_size) ? (p + 1 - a.window_size) : 0;
     const int k_end = p + 1;
+    const int n_keys = k_end - k_start;
+    const int n_splits = decode_row_splits(n_keys, a.window_size);
 
-    const int s = find_seg(a.segs, t);
-    const void* k_cache = a.segs.k_cache[s];
-    const void* v_cache = a.segs.v_cache[s];
-    const int kv_h = h / (a.H / a.H_kv);
+    __shared__ float s_m[kSingleWarps];
+    __shared__ float s_l[kSingleWarps];
+    __shared__ float s_o[kSingleWarps][128];
 
-    const float4 qv = *reinterpret_cast<const float4*>(a.q_f32 + (static_cast<int64_t>(t) * a.H + h) * a.D + lane * 4);
-    const float* rb = a.rel_bias + (static_cast<int64_t>(t) * a.H + h) * a.rel_extent;
+    if (warp < n_splits) {
+        const int per_split = (n_keys + n_splits - 1) / n_splits;
+        const int beg = k_start + warp * per_split;
+        const int end = min(k_end, beg + per_split);
 
-    float m_run = -INFINITY;
-    float l_run = 0.0f;
-    float o4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float m_run = -INFINITY;
+        float l_run = 0.0f;
+        float o4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
-    for (int j = k_start; j < k_end; ++j) {
-        const int64_t slot = (a.window_size > 0) ? (static_cast<int64_t>(j) % a.kv_cap) : static_cast<int64_t>(j);
-        const int64_t kv_off = (slot * a.H_kv + kv_h) * a.D + lane * 4;
-        float k4[4], v4[4];
-        load_kv4(k_cache, kv_off, a.fp8_kv, k4);
-        load_kv4(v_cache, kv_off, a.fp8_kv, v4);
+        if (beg < end) {
+            const int s = find_seg(a.segs, t);
+            const void* k_cache = a.segs.k_cache[s];
+            const void* v_cache = a.segs.v_cache[s];
+            const int kv_h = h / (a.H / a.H_kv);
 
-        const float dot = qv.x * k4[0] + qv.y * k4[1] + qv.z * k4[2] + qv.w * k4[3];
-        float score = warp_all_sum(dot) * a.scale;
-        const int dist = p - j;
-        if (dist >= 0 && dist < a.rel_extent) {
-            score += rb[dist];
+            const float4 qv = *reinterpret_cast<const float4*>(a.q_f32 + (static_cast<int64_t>(t) * a.H + h) * a.D + lane * 4);
+            const float* rb = a.rel_bias + (static_cast<int64_t>(t) * a.H + h) * a.rel_extent;
+
+            for (int j = beg; j < end; ++j) {
+                const int64_t slot = (a.window_size > 0) ? (static_cast<int64_t>(j) % a.kv_cap) : static_cast<int64_t>(j);
+                const int64_t kv_off = (slot * a.H_kv + kv_h) * a.D + lane * 4;
+                float k4[4], v4[4];
+                load_kv4(k_cache, kv_off, a.fp8_kv, k4);
+                load_kv4(v_cache, kv_off, a.fp8_kv, v4);
+
+                const float dot = qv.x * k4[0] + qv.y * k4[1] + qv.z * k4[2] + qv.w * k4[3];
+                float score = warp_all_sum(dot) * a.scale;
+                const int dist = p - j;
+                if (dist >= 0 && dist < a.rel_extent) {
+                    score += rb[dist];
+                }
+
+                const float m_new = fmaxf(m_run, score);
+                const float alpha = (m_run == -INFINITY) ? 0.0f : expf(m_run - m_new);
+                const float w = expf(score - m_new);
+                l_run = l_run * alpha + w;
+                o4[0] = o4[0] * alpha + w * v4[0];
+                o4[1] = o4[1] * alpha + w * v4[1];
+                o4[2] = o4[2] * alpha + w * v4[2];
+                o4[3] = o4[3] * alpha + w * v4[3];
+                m_run = m_new;
+            }
         }
+        float* so = &s_o[warp][lane * 4];
+        so[0] = o4[0];
+        so[1] = o4[1];
+        so[2] = o4[2];
+        so[3] = o4[3];
+        if (lane == 0) {
+            s_m[warp] = m_run;
+            s_l[warp] = l_run;
+        }
+    }
+    __syncthreads();
 
-        const float m_new = fmaxf(m_run, score);
-        const float alpha = (m_run == -INFINITY) ? 0.0f : expf(m_run - m_new);
-        const float w = expf(score - m_new);
-        l_run = l_run * alpha + w;
-        o4[0] = o4[0] * alpha + w * v4[0];
-        o4[1] = o4[1] * alpha + w * v4[1];
-        o4[2] = o4[2] * alpha + w * v4[2];
-        o4[3] = o4[3] * alpha + w * v4[3];
-        m_run = m_new;
+    if (warp != 0) return;
+
+    float m_max = -INFINITY;
+    for (int sp = 0; sp < n_splits; ++sp) {
+        m_max = fmaxf(m_max, s_m[sp]);
+    }
+    float l_tot = 0.0f;
+    float o4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (m_max != -INFINITY) {
+        for (int sp = 0; sp < n_splits; ++sp) {
+            const float pm = s_m[sp];
+            const float pl = s_l[sp];
+            if (pl <= 0.0f || pm == -INFINITY) continue;
+            const float sc = expf(pm - m_max);
+            l_tot += pl * sc;
+            const float* so = &s_o[sp][lane * 4];
+            o4[0] += so[0] * sc;
+            o4[1] += so[1] * sc;
+            o4[2] += so[2] * sc;
+            o4[3] += so[3] * sc;
+        }
     }
 
-    const float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
-    const float lse = (l_run > 0.0f) ? (m_run + logf(l_run)) : -INFINITY;
+    const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+    const float lse = (l_tot > 0.0f) ? (m_max + logf(l_tot)) : -INFINITY;
     const float sink = round_bf16_f32_d(a.yq[static_cast<int64_t>(t) * a.ldq + a.sink_off + h]);
-    const float sink_scale = (l_run > 0.0f) ? sigmoid_d(lse - sink) : 0.0f;
+    const float sink_scale = (l_tot > 0.0f) ? sigmoid_d(lse - sink) : 0.0f;
 
     const float* gate_p = a.yq + static_cast<int64_t>(t) * a.ldq + a.gate_off + h * a.D + lane * 4;
     const int64_t out_off = (static_cast<int64_t>(t) * a.H + h) * a.D + lane * 4;
@@ -539,7 +593,6 @@ __global__ void attn_prefill_tc_kernel(AttnRunArgs a, int T) {
     constexpr int kD = 128;
     constexpr int kLdS = kD + 8;     // 136 uint16 = 272 B (16-byte aligned rows, bank-conflict free)
     constexpr int kLdVt = kBN + 8;   // 72 uint16 = 144 B (transposed V [128, 72] -> bank-conflict-free B loads)
-    constexpr int kLdP = kBN + 8;    // 72 uint16
 
     const int q_tile = blockIdx.x;
     const int h = blockIdx.y;
@@ -555,11 +608,11 @@ __global__ void attn_prefill_tc_kernel(AttnRunArgs a, int T) {
     const void* k_cache = a.segs.k_cache[0];
     const void* v_cache = a.segs.v_cache[0];
 
+    // Alias sK and sVt in the same shared buffer and keep P strictly in MMA A-fragment registers -> 35 KB smem (2x occupancy).
     extern __shared__ uint16_t smem[];
-    uint16_t* sQ = smem;                                       // [64, 136]
-    uint16_t* sK = sQ + kBM * kLdS;                            // [64, 136]
-    uint16_t* sVt = sK + kBN * kLdS;                           // [128, 72] transposed V
-    uint16_t* sP = sVt + kD * kLdVt;                           // [64, 72]
+    uint16_t* sQ = smem;                                       // [64, 136] = 17,408 B
+    uint16_t* sK = sQ + kBM * kLdS;                            // [64, 136] = 17,408 B
+    uint16_t* sVt = sK;                                        // [128, 72] = 18,432 B (reuses sK after Q@K^T)
 
     // Vectorized uint4 (8 BF16) load of Q tile [64, 128] into shared memory.
     const int q_rows = min(kBM, T - q_base);
@@ -609,18 +662,17 @@ __global__ void attn_prefill_tc_kernel(AttnRunArgs a, int T) {
 
     for (int kb = k_min; kb < k_max; kb += kBN) {
         const int kn = min(kBN, k_max - kb);
-        // Vectorized uint4 (8 BF16) load of K -> sK[64, 136] and transposed V -> sVt[128, 72].
+        // 1. Vectorized uint4 (8 BF16) load of K -> sK[64, 136].
         for (int idx = threadIdx.x; idx < kBN * (kD / 8); idx += 128) {
             const int r = idx >> 4;
             const int c8 = (idx & 15) * 8;
-            uint4 kv = {0, 0, 0, 0}, vv = {0, 0, 0, 0};
+            uint4 kv = {0, 0, 0, 0};
             if (r < kn) {
                 const int j = kb + r;
                 const int64_t slot = (a.window_size > 0) ? (static_cast<int64_t>(j) % a.kv_cap) : static_cast<int64_t>(j);
                 const int64_t off = (slot * a.H_kv + kv_h) * kD + c8;
                 if (a.fp8_kv) {
                     const uint2 kp = *reinterpret_cast<const uint2*>(static_cast<const uint8_t*>(k_cache) + off);
-                    const uint2 vp = *reinterpret_cast<const uint2*>(static_cast<const uint8_t*>(v_cache) + off);
                     auto cvt4 = [](uint32_t u, uint32_t& lo, uint32_t& hi) {
                         lo = pack_bf16x2(f32_to_bf16_d(e4m3_to_f32_d(u & 0xFFu)),
                                          f32_to_bf16_d(e4m3_to_f32_d((u >> 8) & 0xFFu)));
@@ -629,26 +681,15 @@ __global__ void attn_prefill_tc_kernel(AttnRunArgs a, int T) {
                     };
                     cvt4(kp.x, kv.x, kv.y);
                     cvt4(kp.y, kv.z, kv.w);
-                    cvt4(vp.x, vv.x, vv.y);
-                    cvt4(vp.y, vv.z, vv.w);
                 } else {
                     kv = *reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(k_cache) + off);
-                    vv = *reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(v_cache) + off);
                 }
             }
             *reinterpret_cast<uint4*>(&sK[r * kLdS + c8]) = kv;
-            sVt[(c8 + 0) * kLdVt + r] = static_cast<uint16_t>(vv.x & 0xFFFFu);
-            sVt[(c8 + 1) * kLdVt + r] = static_cast<uint16_t>(vv.x >> 16);
-            sVt[(c8 + 2) * kLdVt + r] = static_cast<uint16_t>(vv.y & 0xFFFFu);
-            sVt[(c8 + 3) * kLdVt + r] = static_cast<uint16_t>(vv.y >> 16);
-            sVt[(c8 + 4) * kLdVt + r] = static_cast<uint16_t>(vv.z & 0xFFFFu);
-            sVt[(c8 + 5) * kLdVt + r] = static_cast<uint16_t>(vv.z >> 16);
-            sVt[(c8 + 6) * kLdVt + r] = static_cast<uint16_t>(vv.w & 0xFFFFu);
-            sVt[(c8 + 7) * kLdVt + r] = static_cast<uint16_t>(vv.w >> 16);
         }
         __syncthreads();
 
-        // Compute S = Q @ K^T [16, 64] per warp: kk outer hoists ra loads 8x out of nt inner loop!
+        // 2. Compute S = Q @ K^T [16, 64] per warp: kk outer hoists ra loads 8x out of nt inner loop!
         float S[8][4];
         #pragma unroll
         for (int nt = 0; nt < 8; ++nt) {
@@ -669,7 +710,43 @@ __global__ void attn_prefill_tc_kernel(AttnRunArgs a, int T) {
                 mma_m16n8k16_bf16(S[nt], ra, rb_reg, S[nt]);
             }
         }
-        // Scale, add relative bias, and apply causal + SWA mask.
+        // Done reading sK; synchronize before overwriting shared buffer with transposed V.
+        __syncthreads();
+
+        // 3. Load transposed V -> sVt[128, 72] (reusing sK's shared buffer).
+        for (int idx = threadIdx.x; idx < kBN * (kD / 8); idx += 128) {
+            const int r = idx >> 4;
+            const int c8 = (idx & 15) * 8;
+            uint4 vv = {0, 0, 0, 0};
+            if (r < kn) {
+                const int j = kb + r;
+                const int64_t slot = (a.window_size > 0) ? (static_cast<int64_t>(j) % a.kv_cap) : static_cast<int64_t>(j);
+                const int64_t off = (slot * a.H_kv + kv_h) * kD + c8;
+                if (a.fp8_kv) {
+                    const uint2 vp = *reinterpret_cast<const uint2*>(static_cast<const uint8_t*>(v_cache) + off);
+                    auto cvt4 = [](uint32_t u, uint32_t& lo, uint32_t& hi) {
+                        lo = pack_bf16x2(f32_to_bf16_d(e4m3_to_f32_d(u & 0xFFu)),
+                                         f32_to_bf16_d(e4m3_to_f32_d((u >> 8) & 0xFFu)));
+                        hi = pack_bf16x2(f32_to_bf16_d(e4m3_to_f32_d((u >> 16) & 0xFFu)),
+                                         f32_to_bf16_d(e4m3_to_f32_d((u >> 24) & 0xFFu)));
+                    };
+                    cvt4(vp.x, vv.x, vv.y);
+                    cvt4(vp.y, vv.z, vv.w);
+                } else {
+                    vv = *reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(v_cache) + off);
+                }
+            }
+            sVt[(c8 + 0) * kLdVt + r] = static_cast<uint16_t>(vv.x & 0xFFFFu);
+            sVt[(c8 + 1) * kLdVt + r] = static_cast<uint16_t>(vv.x >> 16);
+            sVt[(c8 + 2) * kLdVt + r] = static_cast<uint16_t>(vv.y & 0xFFFFu);
+            sVt[(c8 + 3) * kLdVt + r] = static_cast<uint16_t>(vv.y >> 16);
+            sVt[(c8 + 4) * kLdVt + r] = static_cast<uint16_t>(vv.z & 0xFFFFu);
+            sVt[(c8 + 5) * kLdVt + r] = static_cast<uint16_t>(vv.z >> 16);
+            sVt[(c8 + 6) * kLdVt + r] = static_cast<uint16_t>(vv.w & 0xFFFFu);
+            sVt[(c8 + 7) * kLdVt + r] = static_cast<uint16_t>(vv.w >> 16);
+        }
+
+        // 4. Scale, add relative bias, apply causal + SWA mask, and online softmax directly into MMA A-fragment registers!
         #pragma unroll
         for (int nt = 0; nt < 8; ++nt) {
             const int n_col0 = nt * 8;
@@ -691,7 +768,6 @@ __global__ void attn_prefill_tc_kernel(AttnRunArgs a, int T) {
             apply_mask(S[nt][3], j1, p1, d11, rb1);
         }
 
-        // Row-wise max across the 4 threads sharing each row (lanes g*4 + 0..3).
         float m0_tile = -INFINITY, m1_tile = -INFINITY;
         #pragma unroll
         for (int nt = 0; nt < 8; ++nt) {
@@ -720,17 +796,25 @@ __global__ void attn_prefill_tc_kernel(AttnRunArgs a, int T) {
         m1 = m1_new;
 
         float l0_tile = 0.0f, l1_tile = 0.0f;
+        uint32_t P_reg[4][4];
         #pragma unroll
-        for (int nt = 0; nt < 8; ++nt) {
-            const float p00 = (m0 == -INFINITY || S[nt][0] == -INFINITY) ? 0.0f : expf(S[nt][0] - m0);
-            const float p01 = (m0 == -INFINITY || S[nt][1] == -INFINITY) ? 0.0f : expf(S[nt][1] - m0);
-            const float p10 = (m1 == -INFINITY || S[nt][2] == -INFINITY) ? 0.0f : expf(S[nt][2] - m1);
-            const float p11 = (m1 == -INFINITY || S[nt][3] == -INFINITY) ? 0.0f : expf(S[nt][3] - m1);
-            l0_tile += p00 + p01;
-            l1_tile += p10 + p11;
-            const int c = nt * 8 + t4 * 2;
-            *reinterpret_cast<uint32_t*>(&sP[qr0 * kLdP + c]) = pack_bf16x2(f32_to_bf16_d(p00), f32_to_bf16_d(p01));
-            *reinterpret_cast<uint32_t*>(&sP[qr1 * kLdP + c]) = pack_bf16x2(f32_to_bf16_d(p10), f32_to_bf16_d(p11));
+        for (int k = 0; k < 4; ++k) {
+            const int nt0 = 2 * k;
+            const int nt1 = nt0 + 1;
+            const float p00a = (m0 == -INFINITY || S[nt0][0] == -INFINITY) ? 0.0f : expf(S[nt0][0] - m0);
+            const float p01a = (m0 == -INFINITY || S[nt0][1] == -INFINITY) ? 0.0f : expf(S[nt0][1] - m0);
+            const float p10a = (m1 == -INFINITY || S[nt0][2] == -INFINITY) ? 0.0f : expf(S[nt0][2] - m1);
+            const float p11a = (m1 == -INFINITY || S[nt0][3] == -INFINITY) ? 0.0f : expf(S[nt0][3] - m1);
+            const float p00b = (m0 == -INFINITY || S[nt1][0] == -INFINITY) ? 0.0f : expf(S[nt1][0] - m0);
+            const float p01b = (m0 == -INFINITY || S[nt1][1] == -INFINITY) ? 0.0f : expf(S[nt1][1] - m0);
+            const float p10b = (m1 == -INFINITY || S[nt1][2] == -INFINITY) ? 0.0f : expf(S[nt1][2] - m1);
+            const float p11b = (m1 == -INFINITY || S[nt1][3] == -INFINITY) ? 0.0f : expf(S[nt1][3] - m1);
+            l0_tile += (p00a + p01a) + (p00b + p01b);
+            l1_tile += (p10a + p11a) + (p10b + p11b);
+            P_reg[k][0] = pack_bf16x2(f32_to_bf16_d(p00a), f32_to_bf16_d(p01a));
+            P_reg[k][1] = pack_bf16x2(f32_to_bf16_d(p10a), f32_to_bf16_d(p11a));
+            P_reg[k][2] = pack_bf16x2(f32_to_bf16_d(p00b), f32_to_bf16_d(p01b));
+            P_reg[k][3] = pack_bf16x2(f32_to_bf16_d(p10b), f32_to_bf16_d(p11b));
         }
         l0_tile += __shfl_xor_sync(0xffffffffu, l0_tile, 1);
         l0_tile += __shfl_xor_sync(0xffffffffu, l0_tile, 2);
@@ -738,22 +822,19 @@ __global__ void attn_prefill_tc_kernel(AttnRunArgs a, int T) {
         l1_tile += __shfl_xor_sync(0xffffffffu, l1_tile, 2);
         l0 += l0_tile;
         l1 += l1_tile;
-        __syncthreads();
+        __syncthreads();  // ensure sVt writes are visible before P @ V
 
-        // O += P @ V: P is [16, 64] BF16 in sP, V^T is [128, 72] BF16 in sVt -> direct bank-conflict-free uint32 loads!
-        for (int kk = 0; kk < kBN; kk += 16) {
-            uint32_t ra[4];
-            ra[0] = *reinterpret_cast<const uint32_t*>(&sP[qr0 * kLdP + kk + t4 * 2]);
-            ra[1] = *reinterpret_cast<const uint32_t*>(&sP[qr1 * kLdP + kk + t4 * 2]);
-            ra[2] = *reinterpret_cast<const uint32_t*>(&sP[qr0 * kLdP + kk + 8 + t4 * 2]);
-            ra[3] = *reinterpret_cast<const uint32_t*>(&sP[qr1 * kLdP + kk + 8 + t4 * 2]);
+        // 5. O += P @ V: P is directly in P_reg[k], V^T is [128, 72] BF16 in sVt -> zero sP shared memory!
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int kk = k * 16;
             #pragma unroll
             for (int nt = 0; nt < 16; ++nt) {
                 const int col = nt * 8 + g;
                 uint32_t rb_reg[2];
                 rb_reg[0] = *reinterpret_cast<const uint32_t*>(&sVt[col * kLdVt + kk + t4 * 2]);
                 rb_reg[1] = *reinterpret_cast<const uint32_t*>(&sVt[col * kLdVt + kk + 8 + t4 * 2]);
-                mma_m16n8k16_bf16(accO[nt], ra, rb_reg, accO[nt]);
+                mma_m16n8k16_bf16(accO[nt], P_reg[k], rb_reg, accO[nt]);
             }
         }
         __syncthreads();
@@ -827,7 +908,7 @@ void attn_decode(const AttnRunArgs& a, int T, void* stream) {
     if (T <= 0) return;
     cudaStream_t cu = static_cast<cudaStream_t>(stream);
     if (a.max_splits_launch == 1) {
-        attn_decode_single_kernel<<<dim3(a.H, T), dim3(32), 0, cu>>>(a, T);
+        attn_decode_single_kernel<<<dim3(a.H, T), dim3(kSingleWarps * 32), 0, cu>>>(a, T);
         return;
     }
     int grid_splits = (a.max_splits_launch > 0 && a.max_splits_launch <= kMaxSplits) ? a.max_splits_launch : kMaxSplits;
@@ -851,10 +932,10 @@ void attn_prefill_tc(const AttnRunArgs& a, int T, void* stream) {
     constexpr int kD = 128;
     constexpr int kLdS = kD + 8;
     constexpr int kLdVt = kBN + 8;
-    constexpr int kLdP = kBN + 8;
-    constexpr size_t kSmemBytes =
-        (static_cast<size_t>(kBM + kBN) * kLdS + static_cast<size_t>(kD) * kLdVt + static_cast<size_t>(kBM) * kLdP) *
-        sizeof(uint16_t);
+    constexpr size_t kKVUnion = (static_cast<size_t>(kBN) * kLdS > static_cast<size_t>(kD) * kLdVt)
+                                    ? (static_cast<size_t>(kBN) * kLdS)
+                                    : (static_cast<size_t>(kD) * kLdVt);
+    constexpr size_t kSmemBytes = (static_cast<size_t>(kBM) * kLdS + kKVUnion) * sizeof(uint16_t);
     static bool opt_in_done = false;
     if (!opt_in_done) {
         cudaFuncSetAttribute(attn_prefill_tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,

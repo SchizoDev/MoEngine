@@ -128,7 +128,8 @@ __global__ void attn_res_mix_kernel(StackPtrPack st, int n_stack,
                                     uint16_t* __restrict__ out_bf16,
                                     float* __restrict__ out_f32) {
     constexpr int kThreads = 256;
-    __shared__ float smem[kThreads / 32];
+    constexpr int kWarps = kThreads / 32;
+    __shared__ float smem[kWarps];
     __shared__ float s_logits[kMaxAttnResStack + 1];
     __shared__ float s_weights[kMaxAttnResStack + 1];
 
@@ -139,6 +140,158 @@ __global__ void attn_res_mix_kernel(StackPtrPack st, int n_stack,
     const int n_src = n_stack + 1;
     const int64_t row_off = static_cast<int64_t>(t) * D;
     const float* q_ptr = queries + static_cast<int64_t>(q_idx) * D;
+    const int64_t out_off = (static_cast<int64_t>(q_idx) * T + t) * D;
+
+    // Fast vectorized single-pass register-cached path for D % 4 == 0 && D <= 3072 (Inkling-2 D=2304 -> 3 quads/thread).
+    // Cuts global reads from 2x scalar uint16 to 1x vectorized uint2/float4 and reduces barriers from ~36 to 2-4.
+    constexpr int kMaxQuads = 3;  // 256 * 3 * 4 = 3072
+    if ((D & 3) == 0 && D <= kThreads * kMaxQuads * 4 && n_src <= kMaxAttnResStack + 1) {
+        const int D4 = D >> 2;
+        const int warp = threadIdx.x >> 5;
+        const int lane = threadIdx.x & 31;
+        __shared__ float s_sq[kMaxAttnResStack + 1][kWarps];
+        __shared__ float s_dot[kMaxAttnResStack + 1][kWarps];
+
+        float4 q_reg[kMaxQuads];
+        const float4* q4_ptr = reinterpret_cast<const float4*>(q_ptr);
+        int qi = 0;
+        for (int q = threadIdx.x; q < D4; q += kThreads, ++qi) {
+            q_reg[qi] = q4_ptr[q];
+        }
+        const int n_q_local = qi;
+
+        uint2 x_stk[kMaxAttnResStack][kMaxQuads];
+        float4 x_last[kMaxQuads];
+
+        for (int s = 0; s < n_stack; ++s) {
+            const uint2* src4 = reinterpret_cast<const uint2*>(st.ptr[s] + row_off);
+            float sq = 0.0f, dt = 0.0f;
+            for (int i = 0; i < n_q_local; ++i) {
+                const int q = threadIdx.x + i * kThreads;
+                const uint2 u = src4[q];
+                x_stk[s][i] = u;
+                const float x0 = bf16_to_f32_d(static_cast<uint16_t>(u.x & 0xFFFFu));
+                const float x1 = bf16_to_f32_d(static_cast<uint16_t>(u.x >> 16));
+                const float x2 = bf16_to_f32_d(static_cast<uint16_t>(u.y & 0xFFFFu));
+                const float x3 = bf16_to_f32_d(static_cast<uint16_t>(u.y >> 16));
+                sq += x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3;
+                dt += q_reg[i].x * x0 + q_reg[i].y * x1 + q_reg[i].z * x2 + q_reg[i].w * x3;
+            }
+            sq = warp_sum(sq);
+            dt = warp_sum(dt);
+            if (lane == 0) {
+                s_sq[s][warp] = sq;
+                s_dot[s][warp] = dt;
+            }
+        }
+        {
+            const uint2* src4 = reinterpret_cast<const uint2*>(last_bf16 + row_off);
+            const uint2* add4 = addend_bf16 ? reinterpret_cast<const uint2*>(addend_bf16 + row_off) : nullptr;
+            float sq = 0.0f, dt = 0.0f;
+            for (int i = 0; i < n_q_local; ++i) {
+                const int q = threadIdx.x + i * kThreads;
+                const uint2 u = src4[q];
+                float x0 = bf16_to_f32_d(static_cast<uint16_t>(u.x & 0xFFFFu));
+                float x1 = bf16_to_f32_d(static_cast<uint16_t>(u.x >> 16));
+                float x2 = bf16_to_f32_d(static_cast<uint16_t>(u.y & 0xFFFFu));
+                float x3 = bf16_to_f32_d(static_cast<uint16_t>(u.y >> 16));
+                if (add4) {
+                    const uint2 a = add4[q];
+                    x0 += bf16_to_f32_d(static_cast<uint16_t>(a.x & 0xFFFFu));
+                    x1 += bf16_to_f32_d(static_cast<uint16_t>(a.x >> 16));
+                    x2 += bf16_to_f32_d(static_cast<uint16_t>(a.y & 0xFFFFu));
+                    x3 += bf16_to_f32_d(static_cast<uint16_t>(a.y >> 16));
+                }
+                x_last[i] = make_float4(x0, x1, x2, x3);
+                sq += x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3;
+                dt += q_reg[i].x * x0 + q_reg[i].y * x1 + q_reg[i].z * x2 + q_reg[i].w * x3;
+            }
+            sq = warp_sum(sq);
+            dt = warp_sum(dt);
+            if (lane == 0) {
+                s_sq[n_stack][warp] = sq;
+                s_dot[n_stack][warp] = dt;
+            }
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            for (int s = 0; s < n_src; ++s) {
+                const float tot_sq = warp_sum(lane < kWarps ? s_sq[s][lane] : 0.0f);
+                const float tot_dot = warp_sum(lane < kWarps ? s_dot[s][lane] : 0.0f);
+                if (lane == 0) {
+                    const float inv_rms = rsqrtf(tot_sq / static_cast<float>(D) + eps);
+                    s_logits[s] = tot_dot * inv_rms;
+                    s_weights[s] = inv_rms;
+                }
+            }
+            if (lane == 0) {
+                float mx = s_logits[0];
+                for (int s = 1; s < n_src; ++s) mx = fmaxf(mx, s_logits[s]);
+                float sum_e = 0.0f;
+                float exps[kMaxAttnResStack + 1];
+                for (int s = 0; s < n_src; ++s) {
+                    exps[s] = expf(s_logits[s] - mx);
+                    sum_e += exps[s];
+                }
+                const float inv_sum = 1.0f / sum_e;
+                for (int s = 0; s < n_src; ++s) {
+                    s_weights[s] = (exps[s] * inv_sum) * s_weights[s];
+                }
+            }
+        }
+        __syncthreads();
+
+        float4 mix_reg[kMaxQuads];
+        float mix_sq = 0.0f;
+        const float w_last = s_weights[n_stack];
+        for (int i = 0; i < n_q_local; ++i) {
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            for (int s = 0; s < n_stack; ++s) {
+                const float ws = s_weights[s];
+                const uint2 u = x_stk[s][i];
+                a0 += ws * bf16_to_f32_d(static_cast<uint16_t>(u.x & 0xFFFFu));
+                a1 += ws * bf16_to_f32_d(static_cast<uint16_t>(u.x >> 16));
+                a2 += ws * bf16_to_f32_d(static_cast<uint16_t>(u.y & 0xFFFFu));
+                a3 += ws * bf16_to_f32_d(static_cast<uint16_t>(u.y >> 16));
+            }
+            a0 += w_last * x_last[i].x;
+            a1 += w_last * x_last[i].y;
+            a2 += w_last * x_last[i].z;
+            a3 += w_last * x_last[i].w;
+            mix_reg[i] = make_float4(a0, a1, a2, a3);
+            mix_sq += a0 * a0 + a1 * a1 + a2 * a2 + a3 * a3;
+        }
+
+        if (norm_w == nullptr) {
+            float4* dst_f4 = reinterpret_cast<float4*>(out_f32 + out_off);
+            for (int i = 0; i < n_q_local; ++i) {
+                dst_f4[threadIdx.x + i * kThreads] = mix_reg[i];
+            }
+            return;
+        }
+
+        const float out_rstd = rsqrtf(block_sum<kThreads>(mix_sq, smem) / static_cast<float>(D) + norm_eps);
+        const float4* nw4 = reinterpret_cast<const float4*>(norm_w + static_cast<int64_t>(q_idx) * D);
+        uint2* dst_b4 = out_bf16 ? reinterpret_cast<uint2*>(out_bf16 + out_off) : nullptr;
+        float4* dst_f4 = out_f32 ? reinterpret_cast<float4*>(out_f32 + out_off) : nullptr;
+        for (int i = 0; i < n_q_local; ++i) {
+            const int q = threadIdx.x + i * kThreads;
+            const float4 nw = nw4[q];
+            const uint16_t b0 = f32_to_bf16_d(mix_reg[i].x * out_rstd * nw.x);
+            const uint16_t b1 = f32_to_bf16_d(mix_reg[i].y * out_rstd * nw.y);
+            const uint16_t b2 = f32_to_bf16_d(mix_reg[i].z * out_rstd * nw.z);
+            const uint16_t b3 = f32_to_bf16_d(mix_reg[i].w * out_rstd * nw.w);
+            if (dst_b4) {
+                dst_b4[q] = make_uint2(static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16),
+                                       static_cast<uint32_t>(b2) | (static_cast<uint32_t>(b3) << 16));
+            }
+            if (dst_f4) {
+                dst_f4[q] = make_float4(bf16_to_f32_d(b0), bf16_to_f32_d(b1), bf16_to_f32_d(b2), bf16_to_f32_d(b3));
+            }
+        }
+        return;
+    }
 
     for (int s = 0; s < n_src; ++s) {
         float sum_sq = 0.0f;
@@ -186,7 +339,6 @@ __global__ void attn_res_mix_kernel(StackPtrPack st, int n_stack,
     }
     __syncthreads();
 
-    const int64_t out_off = (static_cast<int64_t>(q_idx) * T + t) * D;
     if (norm_w == nullptr) {
         float* dst_f = out_f32 + out_off;
         for (int d = threadIdx.x; d < D; d += kThreads) {
@@ -203,36 +355,6 @@ __global__ void attn_res_mix_kernel(StackPtrPack st, int n_stack,
     }
 
     // Apply RMSNorm and round once to BF16 (matching vLLM ops/attn_res.py).
-    // Register-cache mixed values for D <= 2560 (Inkling-2 D=2304 -> 9 regs/thread) to eliminate Pass 3 global reads.
-    constexpr int kMaxRegs = 10;
-    const float* nw = norm_w + static_cast<int64_t>(q_idx) * D;
-    uint16_t* dst_b = out_bf16 ? (out_bf16 + out_off) : nullptr;
-    float* dst_f = out_f32 ? (out_f32 + out_off) : nullptr;
-    if (D <= kThreads * kMaxRegs) {
-        float mix_reg[kMaxRegs];
-        float mix_sq = 0.0f;
-        int ri = 0;
-        for (int d = threadIdx.x; d < D; d += kThreads, ++ri) {
-            float acc = 0.0f;
-            for (int s = 0; s < n_stack; ++s) {
-                acc += s_weights[s] * bf16_to_f32_d(st.ptr[s][row_off + d]);
-            }
-            float xl = bf16_to_f32_d(last_bf16[row_off + d]);
-            if (addend_bf16) xl += bf16_to_f32_d(addend_bf16[row_off + d]);
-            acc += s_weights[n_stack] * xl;
-            mix_reg[ri] = acc;
-            mix_sq += acc * acc;
-        }
-        const float out_rstd = rsqrtf(block_sum<kThreads>(mix_sq, smem) / static_cast<float>(D) + norm_eps);
-        ri = 0;
-        for (int d = threadIdx.x; d < D; d += kThreads, ++ri) {
-            const uint16_t yb = f32_to_bf16_d(mix_reg[ri] * out_rstd * nw[d]);
-            if (dst_b) dst_b[d] = yb;
-            if (dst_f) dst_f[d] = bf16_to_f32_d(yb);
-        }
-        return;
-    }
-
     float mix_sq = 0.0f;
     for (int d = threadIdx.x; d < D; d += kThreads) {
         float acc = 0.0f;
@@ -245,6 +367,9 @@ __global__ void attn_res_mix_kernel(StackPtrPack st, int n_stack,
         mix_sq += acc * acc;
     }
     const float out_rstd = rsqrtf(block_sum<kThreads>(mix_sq, smem) / static_cast<float>(D) + norm_eps);
+    const float* nw = norm_w + static_cast<int64_t>(q_idx) * D;
+    uint16_t* dst_b = out_bf16 ? (out_bf16 + out_off) : nullptr;
+    float* dst_f = out_f32 ? (out_f32 + out_off) : nullptr;
     for (int d = threadIdx.x; d < D; d += kThreads) {
         float acc = 0.0f;
         for (int s = 0; s < n_stack; ++s) {

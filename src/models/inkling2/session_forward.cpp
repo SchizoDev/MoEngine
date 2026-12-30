@@ -389,7 +389,7 @@ model::Result InklingSession::run_forward(const std::vector<SegSpec>& segs, bool
 
     const bool can_graph = !is_prefill && segs.size() == 1 && segs[0].session == this &&
                            total_T <= kMaxBatchRows && model_.all_experts_resident() &&
-                           (moengine::core::exp_flag("inkling_graph", 1.0) != 0.0);
+                           !moengine::core::diagnostics().profile;
 
     if (!can_graph) {
         launch_forward_body(segs, total_T, max_splits_launch, compute_logits, head_row0, head_n, is_prefill);
@@ -645,7 +645,7 @@ model::Result InklingSession::resample_row(int row, const float* bias, int32_t& 
 // ---- BatchSession hooks (width-invariant concurrent decode across active slots) ----
 
 bool InklingSession::batch_captured() const {
-    return model_.all_experts_resident() && (moengine::core::exp_flag("inkling_graph", 1.0) != 0.0);
+    return model_.all_experts_resident() && !moengine::core::diagnostics().profile;
 }
 
 bool InklingSession::batch_reserve(const model::DecodeRequest& r, std::string& err) {

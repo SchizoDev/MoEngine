@@ -425,7 +425,15 @@ void test_attention_decode_prefill_and_width_invariance(std::mt19937& rng) {
         ra.scratch = d_scratch.ptr;
 
         ra.out_f32 = d_out_dec.ptr;
+        ra.max_splits_launch = 8;
         attn_decode(ra, T, nullptr);
+
+        // Single-CTA 8-warp decode fast path (max_splits_launch=1) must be bit-identical to split+merge for n_keys <= 256.
+        DevBuf<float> d_out_single(T * H * D);
+        AttnRunArgs rs = ra;
+        rs.max_splits_launch = 1;
+        rs.out_f32 = d_out_single.ptr;
+        attn_decode(rs, T, nullptr);
 
         if (!fp8_kv) {
             ra.out_f32 = d_out_tc.ptr;
@@ -441,13 +449,17 @@ void test_attention_decode_prefill_and_width_invariance(std::mt19937& rng) {
             r1.pos = d_pos.ptr + t;
             r1.segs.row0[0] = 0;
             r1.segs.row_end[0] = 1;
+            r1.max_splits_launch = 1;
             r1.out_f32 = d_out_t1.ptr + t * H * D;
             attn_decode(r1, 1, nullptr);
         }
         CUDA_OK(cudaDeviceSynchronize());
 
         const auto dec = d_out_dec.download();
+        const auto sgl = d_out_single.download();
         const auto t1 = d_out_t1.download();
+        const float sgl_err = max_abs_diff(dec, sgl);
+        CHECK(sgl_err == 0.0f, "mode=%d attn_decode single vs split+merge diff=%g", mode, sgl_err);
         const float wi_err = max_abs_diff(dec, t1);
         CHECK(wi_err == 0.0f, "mode=%d attn_decode width invariance T=%d vs T=1 diff=%g", mode, T, wi_err);
 

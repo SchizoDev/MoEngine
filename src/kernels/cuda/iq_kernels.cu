@@ -3904,12 +3904,14 @@ template<> struct SplitF32<40> {
         const float4 a1 = *reinterpret_cast<const float4*>(xp + 4);
         const float4 b0 = *reinterpret_cast<const float4*>(xp + 8);
         const float4 b1 = *reinterpret_cast<const float4*>(xp + 12);
-        float s = 0.0f;
-        s = fmaf(r.p[0].x, a0.x, s); s = fmaf(r.p[1].x, a0.y, s); s = fmaf(r.p[2].x, a0.z, s); s = fmaf(r.p[3].x, a0.w, s);
-        s = fmaf(r.p[4].x, a1.x, s); s = fmaf(r.p[5].x, a1.y, s); s = fmaf(r.p[6].x, a1.z, s); s = fmaf(r.p[7].x, a1.w, s);
-        s = fmaf(r.p[0].y, b0.x, s); s = fmaf(r.p[1].y, b0.y, s); s = fmaf(r.p[2].y, b0.z, s); s = fmaf(r.p[3].y, b0.w, s);
-        s = fmaf(r.p[4].y, b1.x, s); s = fmaf(r.p[5].y, b1.y, s); s = fmaf(r.p[6].y, b1.z, s); s = fmaf(r.p[7].y, b1.w, s);
-        return s * r.d;
+        float s0 = r.p[0].x * a0.x;
+        float s1 = r.p[1].x * a0.y;
+        float s2 = r.p[2].x * a0.z;
+        float s3 = r.p[3].x * a0.w;
+        s0 = fmaf(r.p[4].x, a1.x, s0); s1 = fmaf(r.p[5].x, a1.y, s1); s2 = fmaf(r.p[6].x, a1.z, s2); s3 = fmaf(r.p[7].x, a1.w, s3);
+        s0 = fmaf(r.p[0].y, b0.x, s0); s1 = fmaf(r.p[1].y, b0.y, s1); s2 = fmaf(r.p[2].y, b0.z, s2); s3 = fmaf(r.p[3].y, b0.w, s3);
+        s0 = fmaf(r.p[4].y, b1.x, s0); s1 = fmaf(r.p[5].y, b1.y, s1); s2 = fmaf(r.p[6].y, b1.z, s2); s3 = fmaf(r.p[7].y, b1.w, s3);
+        return ((s0 + s1) + (s2 + s3)) * r.d;
     }
 };
 
@@ -3943,48 +3945,80 @@ template<> struct SplitF32<47> {
     }
 };
 
-template<int TY>
-__device__ __forceinline__ void row_dot_fp32_multi(const uint8_t* row, const float* x, const int (&off)[kFp32NC],
-                                                   int nc, int ncols, int lane, float (&s)[kFp32NC]) {
+template<int kLanes>
+__device__ __forceinline__ float subwarp_sum(float v) {
+#pragma unroll
+    for (int offset = kLanes >> 1; offset > 0; offset >>= 1)
+        v += __shfl_xor_sync(0xffffffffu, v, offset, kLanes);
+    return v;
+}
+
+template<int TY, int kLanes, int NC>
+__device__ __forceinline__ void row_dot_fp32_nc(const uint8_t* row, const float* x, const int (&off)[kFp32NC],
+                                                int ncols, int lane, float (&s)[kFp32NC]) {
     using S = SplitF32<TY>;
     const int nb = ncols / S::kBlockElems;
     const int total_calls = nb * S::kCallsPerBlock;
-    if (nc == 1) {
-        const float* x0 = x + (size_t) off[0] * ncols;
-        float s0 = 0.0f;
-        for (int k = lane; k < total_calls; k += 32) {
-            const int kbx = k / S::kCallsPerBlock;
-            const int iqs = k - kbx * S::kCallsPerBlock;
-            const typename S::W w = S::load(row, kbx, iqs);
-            s0 += S::apply(w, x0, kbx, iqs);
-        }
-        s[0] = warp_sum(s0);
-        return;
-    }
+    float acc[NC];
+    const float* xp[NC];
 #pragma unroll
-    for (int c = 0; c < kFp32NC; ++c) s[c] = 0.0f;
-    for (int k = lane; k < total_calls; k += 32) {
+    for (int c = 0; c < NC; ++c) {
+        acc[c] = 0.0f;
+        xp[c] = x + (size_t) off[c] * ncols;
+    }
+    for (int k = lane; k < total_calls; k += kLanes) {
         const int kbx = k / S::kCallsPerBlock;
         const int iqs = k - kbx * S::kCallsPerBlock;
         const typename S::W w = S::load(row, kbx, iqs);
-        for (int c = 0; c < nc; ++c) s[c] += S::apply(w, x + (size_t) off[c] * ncols, kbx, iqs);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) acc[c] += S::apply(w, xp[c], kbx, iqs);
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) s[c] = subwarp_sum<kLanes>(acc[c]);
+}
+
+template<int TY, int kLanes>
+__device__ __forceinline__ void row_dot_fp32_multi(const uint8_t* row, const float* x, const int (&off)[kFp32NC],
+                                                   int nc, int ncols, int lane, float (&s)[kFp32NC]) {
+    if (nc == 1) { row_dot_fp32_nc<TY, kLanes, 1>(row, x, off, ncols, lane, s); return; }
+    if (nc == 2) { row_dot_fp32_nc<TY, kLanes, 2>(row, x, off, ncols, lane, s); return; }
+    if (nc == 3) { row_dot_fp32_nc<TY, kLanes, 3>(row, x, off, ncols, lane, s); return; }
+    if (nc == 4) { row_dot_fp32_nc<TY, kLanes, 4>(row, x, off, ncols, lane, s); return; }
+    using S = SplitF32<TY>;
+    const int nb = ncols / S::kBlockElems;
+    const int total_calls = nb * S::kCallsPerBlock;
+    const float* xp[kFp32NC];
+#pragma unroll
+    for (int c = 0; c < kFp32NC; ++c) {
+        s[c] = 0.0f;
+        xp[c] = x + (size_t) off[c] * ncols;
+    }
+    for (int k = lane; k < total_calls; k += kLanes) {
+        const int kbx = k / S::kCallsPerBlock;
+        const int iqs = k - kbx * S::kCallsPerBlock;
+        const typename S::W w = S::load(row, kbx, iqs);
+#pragma unroll
+        for (int c = 0; c < kFp32NC; ++c) {
+            if (c < nc) s[c] += S::apply(w, xp[c], kbx, iqs);
+        }
     }
 #pragma unroll
     for (int c = 0; c < kFp32NC; ++c) {
-        if (c < nc) s[c] = warp_sum(s[c]);
+        if (c < nc) s[c] = subwarp_sum<kLanes>(s[c]);
     }
 }
 
-template<int TY>
+template<int TY, int kLanes = 16>
 __global__ void __launch_bounds__(256) native_gu_fp32_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                              const int32_t* __restrict__ grp_start,
                                                              const int32_t* __restrict__ n_groups,
                                                              const int32_t* __restrict__ ent_tok,
                                                              const float* __restrict__ X, NativeExpertLayout L,
                                                              float* __restrict__ gate, float* __restrict__ up) {
+    constexpr int kRowsPerBlock = 256 / kLanes;
     const int ng = *n_groups;
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int row_id = (int) blockIdx.x * 8 + warp;
+    const int sub = threadIdx.x / kLanes, lane = threadIdx.x & (kLanes - 1);
+    const int row_id = (int) blockIdx.x * kRowsPerBlock + sub;
     if (row_id >= 2 * L.n_ff) return;
     const bool is_up = row_id >= L.n_ff;
     const int r = is_up ? row_id - (int) L.n_ff : row_id;
@@ -4001,9 +4035,12 @@ __global__ void __launch_bounds__(256) native_gu_fp32_kernel(const unsigned long
 #pragma unroll
             for (int c = 0; c < kFp32NC; ++c) off[c] = c < nc ? ent_tok[e + c] : 0;
             float s[kFp32NC];
-            row_dot_fp32_multi<TY>(wrow, X, off, nc, (int) L.n_embd, lane, s);
+            row_dot_fp32_multi<TY, kLanes>(wrow, X, off, nc, (int) L.n_embd, lane, s);
             if (lane == 0) {
-                for (int c = 0; c < nc; ++c) dst[(size_t) (e + c) * L.n_ff + r] = s[c] * sc;
+#pragma unroll
+                for (int c = 0; c < kFp32NC; ++c) {
+                    if (c < nc) dst[(size_t) (e + c) * L.n_ff + r] = s[c] * sc;
+                }
             }
         }
     }
@@ -4056,16 +4093,17 @@ __global__ void __launch_bounds__(256) act_fp32_entries_kernel(const float* __re
     }
 }
 
-template<int TY>
+template<int TY, int kLanes = 8>
 __global__ void __launch_bounds__(256) native_down_fp32_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                                const int32_t* __restrict__ grp_start,
                                                                const int32_t* __restrict__ n_groups,
                                                                const int32_t* __restrict__ ent_dst,
                                                                const float* __restrict__ H, NativeExpertLayout L,
                                                                int n_ffk, float* __restrict__ out) {
+    constexpr int kRowsPerBlock = 256 / kLanes;
     const int ng = *n_groups;
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int r = (int) blockIdx.x * 8 + warp;
+    const int sub = threadIdx.x / kLanes, lane = threadIdx.x & (kLanes - 1);
+    const int r = (int) blockIdx.x * kRowsPerBlock + sub;
     if (r >= L.n_embd) return;
     for (int g = (int) blockIdx.y; g < ng; g += (int) gridDim.y) {
         const uint8_t* blob = (const uint8_t*) grp_ptr[g];
@@ -4079,9 +4117,12 @@ __global__ void __launch_bounds__(256) native_down_fp32_kernel(const unsigned lo
 #pragma unroll
             for (int c = 0; c < kFp32NC; ++c) off[c] = c < nc ? (e + c) : 0;
             float s[kFp32NC];
-            row_dot_fp32_multi<TY>(wrow, H, off, nc, n_ffk, lane, s);
+            row_dot_fp32_multi<TY, kLanes>(wrow, H, off, nc, n_ffk, lane, s);
             if (lane == 0) {
-                for (int c = 0; c < nc; ++c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s[c] * sc;
+#pragma unroll
+                for (int c = 0; c < kFp32NC; ++c) {
+                    if (c < nc) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s[c] * sc;
+                }
             }
         }
     }
@@ -4106,11 +4147,13 @@ void grouped_fp32_impl(const NativeExpertLayout& L, const unsigned long long* gr
     }
     const int64_t n_ffk = down_k(L.d_type, L.n_ff);
     if (g_exp_phase != 2) {
-        const dim3 ggu((unsigned) ((2 * Lh.n_ff + 7) / 8), (unsigned) gy);
-        if (L.gu_type == 40)
-            native_gu_fp32_kernel<40><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, Lh, gate, up);
-        else
-            native_gu_fp32_kernel<47><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, Lh, gate, up);
+        if (L.gu_type == 40) {
+            const dim3 ggu((unsigned) ((2 * Lh.n_ff + 15) / 16), (unsigned) gy);
+            native_gu_fp32_kernel<40, 16><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, Lh, gate, up);
+        } else {
+            const dim3 ggu((unsigned) ((2 * Lh.n_ff + 7) / 8), (unsigned) gy);
+            native_gu_fp32_kernel<47, 32><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, Lh, gate, up);
+        }
         check("native_expert_grouped/gu_fp32");
         const long long nh = (long long) cap_entries * n_ffk;
         act_fp32_entries_kernel<ACT><<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(
@@ -4119,11 +4162,13 @@ void grouped_fp32_impl(const NativeExpertLayout& L, const unsigned long long* gr
         check("native_expert_grouped/act_fp32");
     }
     if (g_exp_phase == 1) return;
-    const dim3 gd((unsigned) ((L.n_embd + 7) / 8), (unsigned) gy);
-    if (L.d_type == 40)
-        native_down_fp32_kernel<40><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, h, L, (int) n_ffk, out);
-    else
-        native_down_fp32_kernel<47><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, h, L, (int) n_ffk, out);
+    if (L.d_type == 40) {
+        const dim3 gd((unsigned) ((L.n_embd + 31) / 32), (unsigned) gy);
+        native_down_fp32_kernel<40, 8><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, h, L, (int) n_ffk, out);
+    } else {
+        const dim3 gd((unsigned) ((L.n_embd + 7) / 8), (unsigned) gy);
+        native_down_fp32_kernel<47, 32><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, h, L, (int) n_ffk, out);
+    }
     check("native_expert_grouped/down_fp32");
 }
 

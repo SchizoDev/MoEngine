@@ -166,17 +166,28 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
     // a window wider than one tile: tiles of 8 tokens side by side, two or four weight rows a block (each activation
     // row read once per block)
     const unsigned tiles = (unsigned) ((n_tok + 7) / 8);
-    const int rows = tiles >= 4 ? 4 : tiles > 1 ? 2 : 1;
+    // Reuse loaded activation vectors across R=4 (or R=2) weight rows whenever n_out has enough blocks to fill the GPU;
+    // every (row, token) keeps the exact single-row FMA order, so all (NT, R) variants are bit-identical.
+    const int rows = (tiles >= 4 || n_out >= 1024) ? 4 : (tiles > 1 || n_out >= 256) ? 2 : 1;
     const dim3 grid((unsigned) ((n_out + rows - 1) / rows), tiles);
 #define MMVF_M(N) case N: \
-    if (tiles >= 4) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, 4>, grid, dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, \
-                               n_tok, (int) n_out); \
-    else if (tiles > 1) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, 2>, grid, dim3(N), 0, st, x, ldx, w, y, ldy, \
-                                   (int) n_in, n_tok, (int) n_out); \
-    else if (n_tok <= 4) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 4, 1>, grid, dim3(N), 0, st, x, ldx, w, y, ldy, \
-                                    (int) n_in, n_tok, (int) n_out); \
-    else launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, 1>, grid, dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, \
-                    (int) n_out); \
+    if (tiles == 1 && n_tok <= 4) { \
+        if (rows == 4) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 4, 4>, grid, dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, \
+                                  n_tok, (int) n_out); \
+        else if (rows == 2) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 4, 2>, grid, dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, \
+                                       n_tok, (int) n_out); \
+        else launch_pdl(bf16_f32_mmvf_multi_kernel<N, 4, 1>, grid, dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, \
+                        n_tok, (int) n_out); \
+    } else if (rows == 4) { \
+        launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, 4>, grid, dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, \
+                   n_tok, (int) n_out); \
+    } else if (rows == 2) { \
+        launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, 2>, grid, dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, \
+                   n_tok, (int) n_out); \
+    } else { \
+        launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, 1>, grid, dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, \
+                   n_tok, (int) n_out); \
+    } \
     break
     switch (mmvf_block_size(n_in)) {
         MMVF_M(32); MMVF_M(64); MMVF_M(96); MMVF_M(128);

@@ -24,7 +24,7 @@ class InklingSession final : public model::BatchSession {
 public:
     static constexpr int kMaxBatchRows = 16;
     static constexpr int kMaxChunk = 4096;
-    static constexpr int kSubChunk = 512;
+    static constexpr int kSubChunk = 1024;
     static constexpr int kBaseScratch = 64;
     static constexpr int kTightScratch = kMaxBatchRows;
 
