@@ -3872,33 +3872,43 @@ constexpr int kFp32NC = 8;
 template<int TY> struct SplitF32;
 
 template<> struct SplitF32<40> {
-    struct W { float lo[8]; float hi[8]; float d; };
+    struct W { float2 p[8]; float d; };   // p[j].x = lo[j] (x[j]), p[j].y = hi[j] (x[j+8])
     static constexpr int kBlockElems = 64;
     static constexpr int kCallsPerBlock = 4;   // 16 values per sub-block
-    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
+    __device__ __forceinline__ static float2 dec_byte(uint32_t b) {
+        // Exact E2M1x2 -> FP16x2 -> FP32x2 in registers (no constant-memory LUT, works on all sm_80+).
+        const uint32_t hi = __byte_perm(0x3E3C3800u, 0x46444240u, ((b & 7u) << 4) | ((b & 0x70u) << 8));
+        const uint32_t h2 = hi | ((b & 8u) << 12) | ((b & 0x80u) << 24);
+        return __half22float2(*reinterpret_cast<const __half2*>(&h2));
+    }
+    __device__ __forceinline__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
         const block_nvfp4* b = (const block_nvfp4*) vbq + kbx;
-        const uint8_t* q = b->qs + 8 * iqs;
+        const uint32_t* q32 = reinterpret_cast<const uint32_t*>(b->qs + 8 * iqs);
+        const uint32_t w0 = __ldg(q32);
+        const uint32_t w1 = __ldg(q32 + 1);
         W r;
-        r.d = nvfp4_scale_dev(b->d[iqs]);
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const uint8_t byte = q[j];
-            r.lo[j] = (float) kvalues_fp4[byte & 0xFu];
-            r.hi[j] = (float) kvalues_fp4[byte >> 4];
-        }
+        r.d = 2.0f * nvfp4_scale_dev(__ldg(&b->d[iqs]));
+        r.p[0] = dec_byte(w0);
+        r.p[1] = dec_byte(w0 >> 8);
+        r.p[2] = dec_byte(w0 >> 16);
+        r.p[3] = dec_byte(w0 >> 24);
+        r.p[4] = dec_byte(w1);
+        r.p[5] = dec_byte(w1 >> 8);
+        r.p[6] = dec_byte(w1 >> 16);
+        r.p[7] = dec_byte(w1 >> 24);
         return r;
     }
-    __device__ static float apply(const W& r, const float* __restrict__ x, int kbx, int iqs) {
+    __device__ __forceinline__ static float apply(const W& r, const float* __restrict__ x, int kbx, int iqs) {
         const float* xp = x + (size_t) kbx * 64 + (size_t) iqs * 16;
         const float4 a0 = *reinterpret_cast<const float4*>(xp);
         const float4 a1 = *reinterpret_cast<const float4*>(xp + 4);
         const float4 b0 = *reinterpret_cast<const float4*>(xp + 8);
         const float4 b1 = *reinterpret_cast<const float4*>(xp + 12);
         float s = 0.0f;
-        s = fmaf(r.lo[0], a0.x, s); s = fmaf(r.lo[1], a0.y, s); s = fmaf(r.lo[2], a0.z, s); s = fmaf(r.lo[3], a0.w, s);
-        s = fmaf(r.lo[4], a1.x, s); s = fmaf(r.lo[5], a1.y, s); s = fmaf(r.lo[6], a1.z, s); s = fmaf(r.lo[7], a1.w, s);
-        s = fmaf(r.hi[0], b0.x, s); s = fmaf(r.hi[1], b0.y, s); s = fmaf(r.hi[2], b0.z, s); s = fmaf(r.hi[3], b0.w, s);
-        s = fmaf(r.hi[4], b1.x, s); s = fmaf(r.hi[5], b1.y, s); s = fmaf(r.hi[6], b1.z, s); s = fmaf(r.hi[7], b1.w, s);
+        s = fmaf(r.p[0].x, a0.x, s); s = fmaf(r.p[1].x, a0.y, s); s = fmaf(r.p[2].x, a0.z, s); s = fmaf(r.p[3].x, a0.w, s);
+        s = fmaf(r.p[4].x, a1.x, s); s = fmaf(r.p[5].x, a1.y, s); s = fmaf(r.p[6].x, a1.z, s); s = fmaf(r.p[7].x, a1.w, s);
+        s = fmaf(r.p[0].y, b0.x, s); s = fmaf(r.p[1].y, b0.y, s); s = fmaf(r.p[2].y, b0.z, s); s = fmaf(r.p[3].y, b0.w, s);
+        s = fmaf(r.p[4].y, b1.x, s); s = fmaf(r.p[5].y, b1.y, s); s = fmaf(r.p[6].y, b1.z, s); s = fmaf(r.p[7].y, b1.w, s);
         return s * r.d;
     }
 };
@@ -3937,10 +3947,22 @@ template<int TY>
 __device__ __forceinline__ void row_dot_fp32_multi(const uint8_t* row, const float* x, const int (&off)[kFp32NC],
                                                    int nc, int ncols, int lane, float (&s)[kFp32NC]) {
     using S = SplitF32<TY>;
-#pragma unroll
-    for (int c = 0; c < kFp32NC; ++c) s[c] = 0.0f;
     const int nb = ncols / S::kBlockElems;
     const int total_calls = nb * S::kCallsPerBlock;
+    if (nc == 1) {
+        const float* x0 = x + (size_t) off[0] * ncols;
+        float s0 = 0.0f;
+        for (int k = lane; k < total_calls; k += 32) {
+            const int kbx = k / S::kCallsPerBlock;
+            const int iqs = k - kbx * S::kCallsPerBlock;
+            const typename S::W w = S::load(row, kbx, iqs);
+            s0 += S::apply(w, x0, kbx, iqs);
+        }
+        s[0] = warp_sum(s0);
+        return;
+    }
+#pragma unroll
+    for (int c = 0; c < kFp32NC; ++c) s[c] = 0.0f;
     for (int k = lane; k < total_calls; k += 32) {
         const int kbx = k / S::kCallsPerBlock;
         const int iqs = k - kbx * S::kCallsPerBlock;

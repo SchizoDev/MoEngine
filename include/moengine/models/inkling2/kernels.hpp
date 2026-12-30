@@ -87,6 +87,7 @@ void logit_softcap_f32(float* logits, int64_t count, float cap, void* stream);
 /// Type conversions (round-to-nearest-even).
 void f32_to_bf16(const float* src, uint16_t* dst, int64_t n, void* stream);
 void bf16_to_f32(const uint16_t* src, float* dst, int64_t n, void* stream);
+void round_bf16_inplace_f32(float* data, int64_t n, void* stream);
 
 /// Attention prologue (exact vLLM `ops/sconv.py::attention_prologue` + `ops/norm.py`):
 /// 1. K/V causal short conv (static scale 1/sqrt(5) on local; dynamic scale 1/sqrt(9) on full), rounded to BF16.
@@ -97,8 +98,10 @@ void bf16_to_f32(const uint16_t* src, float* dst, int64_t n, void* stream);
 struct AttnPrepareArgs {
     const float* yq = nullptr;          ///< [T, ldq]: q[0..H*D), r[H*D..H*(D+D_rel)), gate[..], sink[..]
     int ldq = 0;
-    const float* yk = nullptr;          ///< [T, kv_dim]
-    const float* yv = nullptr;          ///< [T, kv_dim]
+    const float* yk = nullptr;          ///< [T, ldk] (ldk == 0 -> H_kv * D)
+    int ldk = 0;
+    const float* yv = nullptr;          ///< [T, ldv] (ldv == 0 -> H_kv * D)
+    int ldv = 0;
     const float* k_dyn = nullptr;       ///< full only: [T, H_kv * 4]
     const float* v_dyn = nullptr;       ///< full only: [T, H_kv * 4]
     const float* k_conv = nullptr;      ///< local: [kv_dim, 4] (oldest first); full: [4, kv_dim] (newest first)
@@ -150,6 +153,7 @@ struct AttnRunArgs {
     int H = 24;
     int H_kv = 8;
     int D = 128;
+    int max_splits_launch = 0;          ///< 0 = auto (64 full / 8 local); 1 = single-launch fast decode; 2..64 = split grid
     float scale = 0.08838834764831845f; ///< 1 / sqrt(128)
     void* scratch = nullptr;            ///< device scratch (attn_decode_scratch_bytes)
     float* out_f32 = nullptr;           ///< [T, H * D] FP32 (BF16-rounded values, ready for wo_ud)

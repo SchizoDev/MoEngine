@@ -203,6 +203,36 @@ __global__ void attn_res_mix_kernel(StackPtrPack st, int n_stack,
     }
 
     // Apply RMSNorm and round once to BF16 (matching vLLM ops/attn_res.py).
+    // Register-cache mixed values for D <= 2560 (Inkling-2 D=2304 -> 9 regs/thread) to eliminate Pass 3 global reads.
+    constexpr int kMaxRegs = 10;
+    const float* nw = norm_w + static_cast<int64_t>(q_idx) * D;
+    uint16_t* dst_b = out_bf16 ? (out_bf16 + out_off) : nullptr;
+    float* dst_f = out_f32 ? (out_f32 + out_off) : nullptr;
+    if (D <= kThreads * kMaxRegs) {
+        float mix_reg[kMaxRegs];
+        float mix_sq = 0.0f;
+        int ri = 0;
+        for (int d = threadIdx.x; d < D; d += kThreads, ++ri) {
+            float acc = 0.0f;
+            for (int s = 0; s < n_stack; ++s) {
+                acc += s_weights[s] * bf16_to_f32_d(st.ptr[s][row_off + d]);
+            }
+            float xl = bf16_to_f32_d(last_bf16[row_off + d]);
+            if (addend_bf16) xl += bf16_to_f32_d(addend_bf16[row_off + d]);
+            acc += s_weights[n_stack] * xl;
+            mix_reg[ri] = acc;
+            mix_sq += acc * acc;
+        }
+        const float out_rstd = rsqrtf(block_sum<kThreads>(mix_sq, smem) / static_cast<float>(D) + norm_eps);
+        ri = 0;
+        for (int d = threadIdx.x; d < D; d += kThreads, ++ri) {
+            const uint16_t yb = f32_to_bf16_d(mix_reg[ri] * out_rstd * nw[d]);
+            if (dst_b) dst_b[d] = yb;
+            if (dst_f) dst_f[d] = bf16_to_f32_d(yb);
+        }
+        return;
+    }
+
     float mix_sq = 0.0f;
     for (int d = threadIdx.x; d < D; d += kThreads) {
         float acc = 0.0f;
@@ -215,9 +245,6 @@ __global__ void attn_res_mix_kernel(StackPtrPack st, int n_stack,
         mix_sq += acc * acc;
     }
     const float out_rstd = rsqrtf(block_sum<kThreads>(mix_sq, smem) / static_cast<float>(D) + norm_eps);
-    const float* nw = norm_w + static_cast<int64_t>(q_idx) * D;
-    uint16_t* dst_b = out_bf16 ? (out_bf16 + out_off) : nullptr;
-    float* dst_f = out_f32 ? (out_f32 + out_off) : nullptr;
     for (int d = threadIdx.x; d < D; d += kThreads) {
         float acc = 0.0f;
         for (int s = 0; s < n_stack; ++s) {
@@ -292,6 +319,31 @@ __global__ void ctrl_blend_rms_norm_kernel(const float* __restrict__ dest, bool 
     const float* gfp = gf + (static_cast<int64_t>(s) * T + t) * (2 * D);
     const float* nw = norm_w + static_cast<int64_t>(broadcast_norm ? 0 : s) * D;
 
+    constexpr int kMaxRegs = 10;
+    const int64_t out_off = (static_cast<int64_t>(s) * T + t) * D;
+    uint16_t* ob = out_bf16 ? (out_bf16 + out_off) : nullptr;
+    float* of = out_f32 ? (out_f32 + out_off) : nullptr;
+    if (D <= kThreads * kMaxRegs) {
+        float blend_reg[kMaxRegs];
+        float sum_sq = 0.0f;
+        int ri = 0;
+        for (int d = threadIdx.x; d < D; d += kThreads, ++ri) {
+            const float g = tanhf(gfp[d]);
+            const float f = tanhf(gfp[D + d]);
+            const float x = (1.0f - f) * dp[d] + g * mp[d];
+            blend_reg[ri] = x;
+            sum_sq += x * x;
+        }
+        const float rstd = rsqrtf(block_sum<kThreads>(sum_sq, smem) / static_cast<float>(D) + norm_eps);
+        ri = 0;
+        for (int d = threadIdx.x; d < D; d += kThreads, ++ri) {
+            const uint16_t yb = f32_to_bf16_d(blend_reg[ri] * rstd * nw[d]);
+            if (ob) ob[d] = yb;
+            if (of) of[d] = bf16_to_f32_d(yb);
+        }
+        return;
+    }
+
     float sum_sq = 0.0f;
     for (int d = threadIdx.x; d < D; d += kThreads) {
         const float g = tanhf(gfp[d]);
@@ -300,10 +352,6 @@ __global__ void ctrl_blend_rms_norm_kernel(const float* __restrict__ dest, bool 
         sum_sq += x * x;
     }
     const float rstd = rsqrtf(block_sum<kThreads>(sum_sq, smem) / static_cast<float>(D) + norm_eps);
-
-    const int64_t out_off = (static_cast<int64_t>(s) * T + t) * D;
-    uint16_t* ob = out_bf16 ? (out_bf16 + out_off) : nullptr;
-    float* of = out_f32 ? (out_f32 + out_off) : nullptr;
     for (int d = threadIdx.x; d < D; d += kThreads) {
         const float g = tanhf(gfp[d]);
         const float f = tanhf(gfp[D + d]);
@@ -329,7 +377,7 @@ __global__ void post_sconv_compute_kernel(const float* __restrict__ x_f32,
                                           SegPointers segs, bool use_mlp_ring,
                                           const uint16_t* __restrict__ addend_bf16,
                                           const uint16_t* __restrict__ residual_bf16,
-                                          int T, int D,
+                                          int T, int D, bool update_ring_inline,
                                           uint16_t* __restrict__ out_bf16) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     const int t = blockIdx.y;
@@ -337,10 +385,11 @@ __global__ void post_sconv_compute_kernel(const float* __restrict__ x_f32,
 
     const int s = find_seg(segs, t);
     const int row0 = segs.row0[s];
-    const uint16_t* ring = use_mlp_ring ? segs.m_ring[s] : segs.a_ring[s];
+    uint16_t* ring = use_mlp_ring ? segs.m_ring[s] : segs.a_ring[s];
     const int p = pos[t];
 
-    const float cur = round_bf16_f32_d(x_f32[static_cast<int64_t>(t) * D + c]);
+    const uint16_t cur_b = f32_to_bf16_d(x_f32[static_cast<int64_t>(t) * D + c]);
+    const float cur = bf16_to_f32_d(cur_b);
     const float* wc = w_f32 + static_cast<int64_t>(c) * kConvWidth;
 
     float acc = 0.0f;
@@ -350,13 +399,18 @@ __global__ void post_sconv_compute_kernel(const float* __restrict__ x_f32,
         const int src_p = p - lag;
         float xt = 0.0f;
         if (src_p >= 0) {
-            if (t - lag >= row0) {
+            if (lag == 0) {
+                xt = cur;
+            } else if (t - lag >= row0) {
                 xt = round_bf16_f32_d(x_f32[static_cast<int64_t>(t - lag) * D + c]);
             } else {
                 xt = bf16_to_f32_d(ring[static_cast<int64_t>(src_p % kConvRingCap) * D + c]);
             }
         }
         acc += wc[k] * xt;
+    }
+    if (update_ring_inline && p >= 0) {
+        ring[static_cast<int64_t>(p % kConvRingCap) * D + c] = cur_b;
     }
     constexpr float kScale = 0.44721359549995793f;  // 1 / sqrt(5)
     const float conv_val = round_bf16_f32_d((acc + cur) * kScale);
@@ -443,6 +497,11 @@ __global__ void bf16_to_f32_kernel(const uint16_t* __restrict__ src, float* __re
     if (idx < n) dst[idx] = bf16_to_f32_d(src[idx]);
 }
 
+__global__ void round_bf16_inplace_f32_kernel(float* __restrict__ data, int64_t n) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) data[idx] = round_bf16_f32_d(data[idx]);
+}
+
 }  // namespace
 
 void embed_norm_bf16(const uint16_t* table, const int32_t* tokens, const float* norm_w,
@@ -495,11 +554,17 @@ void post_sconv_residual(const float* x_f32, const float* w_f32, const int32_t* 
                          int T, int D, uint16_t* out_bf16, void* stream) {
     if (T <= 0) return;
     cudaStream_t cu = static_cast<cudaStream_t>(stream);
+    bool one_per_seg = (segs.n_segs == T);
+    for (int s = 0; s < segs.n_segs && one_per_seg; ++s) {
+        if (segs.row_end[s] - segs.row0[s] != 1) one_per_seg = false;
+    }
     const int bx = (D + 255) / 256;
     post_sconv_compute_kernel<<<dim3(bx, T), dim3(256), 0, cu>>>(
-        x_f32, w_f32, pos, segs, use_mlp_ring, addend_bf16, residual_bf16, T, D, out_bf16);
-    post_sconv_update_ring_kernel<<<dim3(bx, segs.n_segs), dim3(256), 0, cu>>>(
-        x_f32, pos, segs, use_mlp_ring, D);
+        x_f32, w_f32, pos, segs, use_mlp_ring, addend_bf16, residual_bf16, T, D, one_per_seg, out_bf16);
+    if (!one_per_seg) {
+        post_sconv_update_ring_kernel<<<dim3(bx, segs.n_segs), dim3(256), 0, cu>>>(
+            x_f32, pos, segs, use_mlp_ring, D);
+    }
 }
 
 void moe_combine_f32(const float* expert_y, const float* weights, int T, int K, int D,
@@ -541,6 +606,13 @@ void bf16_to_f32(const uint16_t* src, float* dst, int64_t n, void* stream) {
     const int threads = 256;
     const int blocks = static_cast<int>((n + threads - 1) / threads);
     bf16_to_f32_kernel<<<blocks, threads, 0, static_cast<cudaStream_t>(stream)>>>(src, dst, n);
+}
+
+void round_bf16_inplace_f32(float* data, int64_t n, void* stream) {
+    if (n <= 0) return;
+    const int threads = 256;
+    const int blocks = static_cast<int>((n + threads - 1) / threads);
+    round_bf16_inplace_f32_kernel<<<blocks, threads, 0, static_cast<cudaStream_t>(stream)>>>(data, n);
 }
 
 }  // namespace moengine::models::inkling2::kernels
