@@ -107,7 +107,7 @@ __global__ void dspark_mix_rmsnorm_kernel(const uint16_t* __restrict__ tap0,
 __global__ void dspark_embed_block_kernel(const uint16_t* __restrict__ table,
                                           const float* __restrict__ embed_norm,
                                           const uint16_t* __restrict__ mask_embed,
-                                          int32_t anchor_id, int W, int H, int V, float eps,
+                                          const int32_t* __restrict__ anchor_dev, int W, int H, int V, float eps,
                                           uint16_t* __restrict__ out_bf16,
                                           float* __restrict__ out_f32) {
     constexpr int kThreads = 256;
@@ -116,6 +116,7 @@ __global__ void dspark_embed_block_kernel(const uint16_t* __restrict__ table,
     if (row >= W) return;
     const int64_t off = static_cast<int64_t>(row) * H;
     if (row == 0) {
+        const int32_t anchor_id = *anchor_dev;
         const int32_t tok = (anchor_id >= 0 && anchor_id < V) ? anchor_id : 0;
         const uint16_t* src = table + static_cast<int64_t>(tok) * H;
         float sq = 0.0f;
@@ -194,7 +195,7 @@ __global__ void dspark_add_rmsnorm_kernel(const float* __restrict__ x_f32,
     }
 }
 
-__global__ void dspark_qk_norm_rope_kernel(const float* __restrict__ qkv, int64_t pos0,
+__global__ void dspark_qk_norm_rope_kernel(const float* __restrict__ qkv, const int64_t* __restrict__ pos0_dev,
                                            const uint16_t* __restrict__ q_norm,
                                            const uint16_t* __restrict__ k_norm,
                                            int W, int H_q, int H_kv, int D, float eps, float theta,
@@ -243,7 +244,7 @@ __global__ void dspark_qk_norm_rope_kernel(const float* __restrict__ qkv, int64_
     const float x2 = round_bf16_f32_d(v2 * inv * bf16_to_f32_d(nw[d + half]));
 
     const float inv_freq = 1.0f / powf(theta, static_cast<float>(2 * d) / static_cast<float>(D));
-    const float angle = static_cast<float>(pos0 + t) * inv_freq;
+    const float angle = static_cast<float>(*pos0_dev + t) * inv_freq;
     float s_v = 0.0f, c_v = 0.0f;
     sincosf(angle, &s_v, &c_v);
 
@@ -304,7 +305,7 @@ __global__ void __launch_bounds__(256) dspark_block_attn_kernel(
     const uint16_t* __restrict__ v_blk,
     const uint16_t* __restrict__ k_cache,
     const uint16_t* __restrict__ v_cache,
-    int64_t ctx_start, int64_t ctx_len, int64_t kv_cap, bool is_local,
+    const int64_t* __restrict__ ctx_len_dev, int64_t window, int64_t kv_cap, bool is_local,
     int W, int H_q, int H_kv, int D, float scale,
     float* __restrict__ out_f32) {
     // 8 warps (256 threads) per (q_head h, q_row t); D=128 -> 4 dims per lane.
@@ -312,6 +313,9 @@ __global__ void __launch_bounds__(256) dspark_block_attn_kernel(
     const int h = blockIdx.x;
     const int t = blockIdx.y;
     if (h >= H_q || t >= W) return;
+
+    const int64_t ctx_len = *ctx_len_dev;
+    const int64_t ctx_start = (is_local && window > 0 && ctx_len > window) ? (ctx_len - window) : 0;
 
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -517,7 +521,7 @@ __global__ void __launch_bounds__(256) dspark_markov_bias_softcap_argmax_stage1(
     const uint16_t* __restrict__ fold_weight,
     const uint16_t* __restrict__ fold_bias,
     int V, int R, float softcap, float inv_softcap,
-    float* __restrict__ blk_val, int32_t* __restrict__ blk_idx) {
+    float* __restrict__ blk_val, int32_t* __restrict__ blk_idx, float* __restrict__ blk_sum) {
     // 8 warps = 8 vocab rows per block. For R=256, each lane does 1 uint4 (8 BF16) load!
     constexpr int kWarps = 8;
     __shared__ float s_lat[256];
@@ -575,42 +579,80 @@ __global__ void __launch_bounds__(256) dspark_markov_bias_softcap_argmax_stage1(
                 best_i = s_idx[w];
             }
         }
+        float sum_e = 0.0f;
+        if (best_v > -INFINITY) {
+            #pragma unroll
+            for (int w = 0; w < kWarps; ++w) {
+                if (s_val[w] > -INFINITY) sum_e += expf(s_val[w] - best_v);
+            }
+        }
         blk_val[blockIdx.x] = best_v;
         blk_idx[blockIdx.x] = best_i;
+        blk_sum[blockIdx.x] = sum_e;
     }
 }
 
 __global__ void dspark_argmax_stage2(const float* __restrict__ blk_val,
                                      const int32_t* __restrict__ blk_idx,
-                                     int n_blocks, int32_t* __restrict__ out_tok) {
+                                     const float* __restrict__ blk_sum,
+                                     int n_blocks, int32_t* __restrict__ out_tok,
+                                     float* __restrict__ out_conf) {
     constexpr int kThreads = 256;
     float best_v = -INFINITY;
     int32_t best_i = 0;
+    float sum_e = 0.0f;
     for (int i = threadIdx.x; i < n_blocks; i += kThreads) {
         const float v = blk_val[i];
         const int32_t id = blk_idx[i];
-        if (v > best_v || (v == best_v && id < best_i)) {
+        const float se = blk_sum[i];
+        if (v == -INFINITY) continue;
+        if (best_v == -INFINITY) {
             best_v = v;
             best_i = id;
+            sum_e = se;
+        } else if (v > best_v) {
+            sum_e = sum_e * expf(best_v - v) + se;
+            best_v = v;
+            best_i = id;
+        } else {
+            sum_e += se * expf(v - best_v);
+            if (v == best_v && id < best_i) best_i = id;
         }
     }
     __shared__ float sv[kThreads];
     __shared__ int32_t si[kThreads];
+    __shared__ float ss[kThreads];
     sv[threadIdx.x] = best_v;
     si[threadIdx.x] = best_i;
+    ss[threadIdx.x] = sum_e;
     __syncthreads();
     for (int stride = kThreads >> 1; stride > 0; stride >>= 1) {
         if (threadIdx.x < stride) {
+            const float mv = sv[threadIdx.x];
             const float ov = sv[threadIdx.x + stride];
             const int32_t oi = si[threadIdx.x + stride];
-            if (ov > sv[threadIdx.x] || (ov == sv[threadIdx.x] && oi < si[threadIdx.x])) {
-                sv[threadIdx.x] = ov;
-                si[threadIdx.x] = oi;
+            const float os = ss[threadIdx.x + stride];
+            if (ov != -INFINITY) {
+                if (mv == -INFINITY) {
+                    sv[threadIdx.x] = ov;
+                    si[threadIdx.x] = oi;
+                    ss[threadIdx.x] = os;
+                } else if (ov > mv) {
+                    ss[threadIdx.x] = ss[threadIdx.x] * expf(mv - ov) + os;
+                    sv[threadIdx.x] = ov;
+                    si[threadIdx.x] = oi;
+                } else {
+                    ss[threadIdx.x] += os * expf(ov - mv);
+                    if (ov == mv && oi < si[threadIdx.x]) si[threadIdx.x] = oi;
+                }
             }
         }
         __syncthreads();
     }
-    if (threadIdx.x == 0) *out_tok = si[0];
+    if (threadIdx.x == 0) {
+        *out_tok = si[0];
+        if (out_conf) *out_conf = (ss[0] > 0.0f) ? fminf(1.0f, fmaxf(0.0f, 1.0f / ss[0])) : 0.0f;
+    }
 }
 
 __global__ void dspark_f64_to_bf16_kernel(const double* __restrict__ src, uint16_t* __restrict__ dst, int64_t n) {
@@ -636,12 +678,12 @@ void dspark_mix_rmsnorm(const uint16_t* tap0, const uint16_t* tap1,
 }
 
 void dspark_embed_block(const uint16_t* embed_table_bf16, const float* embed_norm_f32,
-                        const uint16_t* mask_embed_bf16, int32_t anchor_id,
+                        const uint16_t* mask_embed_bf16, const int32_t* anchor_dev,
                         int W, int H, int vocab_size, float eps,
                         uint16_t* out_bf16, float* out_f32, void* stream) {
     if (W <= 0) return;
     dspark_embed_block_kernel<<<W, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        embed_table_bf16, embed_norm_f32, mask_embed_bf16, anchor_id, W, H, vocab_size, eps, out_bf16, out_f32);
+        embed_table_bf16, embed_norm_f32, mask_embed_bf16, anchor_dev, W, H, vocab_size, eps, out_bf16, out_f32);
 }
 
 void dspark_add_rmsnorm(const float* x_f32, uint16_t* residual_bf16, const uint16_t* weight_bf16,
@@ -652,7 +694,7 @@ void dspark_add_rmsnorm(const float* x_f32, uint16_t* residual_bf16, const uint1
         x_f32, residual_bf16, weight_bf16, W, H, eps, out_bf16, out_f32);
 }
 
-void dspark_qk_norm_rope(const float* qkv_f32, int64_t pos0,
+void dspark_qk_norm_rope(const float* qkv_f32, const int64_t* pos0_dev,
                          const uint16_t* q_norm_bf16, const uint16_t* k_norm_bf16,
                          int W, int H_q, int H_kv, int D, float eps, float rope_theta,
                          uint16_t* q_out_bf16, uint16_t* k_out_bf16, uint16_t* v_out_bf16,
@@ -660,7 +702,7 @@ void dspark_qk_norm_rope(const float* qkv_f32, int64_t pos0,
     if (W <= 0) return;
     const int half = D >> 1;
     dspark_qk_norm_rope_kernel<<<dim3(W, H_q + 2 * H_kv), half, 0, static_cast<cudaStream_t>(stream)>>>(
-        qkv_f32, pos0, q_norm_bf16, k_norm_bf16, W, H_q, H_kv, D, eps, rope_theta, q_out_bf16, k_out_bf16, v_out_bf16);
+        qkv_f32, pos0_dev, q_norm_bf16, k_norm_bf16, W, H_q, H_kv, D, eps, rope_theta, q_out_bf16, k_out_bf16, v_out_bf16);
 }
 
 void dspark_ctx_kv_store(const float* kv_ctx_f32, const int32_t* pos_dev,
@@ -677,14 +719,13 @@ void dspark_ctx_kv_store(const float* kv_ctx_f32, const int32_t* pos_dev,
 
 void dspark_block_attn(const uint16_t* q_bf16, const uint16_t* k_blk_bf16, const uint16_t* v_blk_bf16,
                        const uint16_t* k_cache_bf16, const uint16_t* v_cache_bf16,
-                       int64_t ctx_len, int64_t window, int64_t kv_cap, bool is_local,
+                       const int64_t* ctx_len_dev, int64_t window, int64_t kv_cap, bool is_local,
                        int W, int H_q, int H_kv, int D, float scale,
                        float* out_f32, void* stream) {
     if (W <= 0) return;
-    const int64_t ctx_start = (is_local && window > 0 && ctx_len > window) ? (ctx_len - window) : 0;
     dspark_block_attn_kernel<<<dim3(H_q, W), 256, 0, static_cast<cudaStream_t>(stream)>>>(
         q_bf16, k_blk_bf16, v_blk_bf16, k_cache_bf16, v_cache_bf16,
-        ctx_start, ctx_len, kv_cap, is_local, W, H_q, H_kv, D, scale, out_f32);
+        ctx_len_dev, window, kv_cap, is_local, W, H_q, H_kv, D, scale, out_f32);
 }
 
 void dspark_silu_mul(const float* gate_up_f32, int W, int F, float* out_f32, void* stream) {
@@ -725,7 +766,8 @@ void dspark_markov_step_gate(const uint16_t* state_in_bf16, const uint16_t* mark
 void dspark_markov_bias_softcap_argmax(const float* base_logits_f32, const float* latent_f32,
                                        const uint16_t* fold_weight_bf16, const uint16_t* fold_bias_bf16,
                                        int V, int R, float softcap,
-                                       float* d_blk_val, int32_t* d_blk_idx, int32_t* out_tok_dev,
+                                       float* d_blk_val, int32_t* d_blk_idx, float* d_blk_sum,
+                                       int32_t* out_tok_dev, float* out_conf_dev,
                                        void* stream) {
     if (V <= 0) return;
     cudaStream_t cu = static_cast<cudaStream_t>(stream);
@@ -733,8 +775,8 @@ void dspark_markov_bias_softcap_argmax(const float* base_logits_f32, const float
     const float inv_cap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
     dspark_markov_bias_softcap_argmax_stage1<<<n_blocks, 256, 0, cu>>>(
         base_logits_f32, latent_f32, fold_weight_bf16, fold_bias_bf16,
-        V, R, softcap, inv_cap, d_blk_val, d_blk_idx);
-    dspark_argmax_stage2<<<1, 256, 0, cu>>>(d_blk_val, d_blk_idx, n_blocks, out_tok_dev);
+        V, R, softcap, inv_cap, d_blk_val, d_blk_idx, d_blk_sum);
+    dspark_argmax_stage2<<<1, 256, 0, cu>>>(d_blk_val, d_blk_idx, d_blk_sum, n_blocks, out_tok_dev, out_conf_dev);
 }
 
 void dspark_f64_to_bf16(const double* src, uint16_t* dst, int64_t n, void* stream) {

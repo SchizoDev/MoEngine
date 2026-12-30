@@ -43,6 +43,11 @@ void InklingSession::bf16_linear(const float* x, const Bf16Matrix& w, float* y, 
         return;
     }
     // Prefill: Blackwell BF16->FP32 Tensor Core GEMM via cuBLAS.
+    bf16_linear_tc(x, w, y, T);
+}
+
+void InklingSession::bf16_linear_tc(const float* x, const Bf16Matrix& w, float* y, int T) {
+    if (T <= 0) return;
     kernels::f32_to_bf16(x, d_gemm_act_bf16_, static_cast<int64_t>(T) * w.cols, stream_);
     const float alpha = 1.0f, beta = 0.0f;
     auto cb = static_cast<cublasHandle_t>(cublas_);

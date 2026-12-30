@@ -111,8 +111,10 @@ private:
     void reset_conv_rings();
 
     void bf16_linear(const float* x, const Bf16Matrix& w, float* y, int T);
+    void bf16_linear_tc(const float* x, const Bf16Matrix& w, float* y, int T);
     void run_moe_layer(const LayerWeights& lw, const float* x_f32, float* out_f32, int T, bool is_prefill);
     void dspark_commit_taps(int row0, int count, int64_t pos0);
+    void launch_draft_body(int W, int Q);
     model::Result stage_forward_inputs(const std::vector<SegSpec>& segs, int total_T, int& out_max_splits);
     void launch_forward_body(const std::vector<SegSpec>& segs, int total_T, int max_splits_launch,
                              bool compute_logits, int head_row0, int head_n, bool is_prefill);
@@ -165,6 +167,8 @@ private:
     // Decode CUDA graphs (c=1) and staged batch state (for BatchSession captured graphs)
     model::GraphLru<core::CapturedGraph> decode_graphs_{32};
     model::GraphLru<uint8_t> decode_seen_{64};
+    model::GraphLru<core::CapturedGraph> draft_graphs_{16};
+    model::GraphLru<uint8_t> draft_seen_{32};
     std::vector<SegSpec> batch_segs_;
     int batch_total_T_ = 0;
     int batch_max_splits_ = 0;
@@ -231,9 +235,13 @@ private:
     float* d_dspark_latent_ = nullptr;     ///< [R] FP32
     float* d_dspark_blk_val_ = nullptr;    ///< [(V+7)/8] FP32
     int32_t* d_dspark_blk_idx_ = nullptr;  ///< [(V+7)/8] int32
+    float* d_dspark_blk_sum_ = nullptr;    ///< [(V+7)/8] FP32
     int32_t* d_dspark_prev_tok_ = nullptr; ///< [1] int32
     int32_t* h_dspark_prev_tok_ = nullptr; ///< [1] pinned host int32
+    int64_t* d_dspark_pos0_ = nullptr;     ///< [1] int64
+    int64_t* h_dspark_pos0_ = nullptr;     ///< [1] pinned host int64
     int32_t* d_dspark_drafts_ = nullptr;   ///< [num_drafts] int32
+    float* d_dspark_confs_ = nullptr;      ///< [num_drafts] FP32
 
     // Per-session DSpark KV & Markov state
     void* dspark_swa_arena_ = nullptr;
@@ -253,6 +261,7 @@ private:
     int n_drafts_ = 0;
     bool draft_cached_ = false;
     int32_t h_draft_cache_[16] = {};
+    float h_draft_conf_cache_[16] = {};
     const std::function<void()>* draft_launch_hook_ = nullptr;
 
     std::shared_ptr<InklingMoeScratch> moe_;

@@ -48,6 +48,8 @@ void InklingSession::drain_stream() {
 void InklingSession::invalidate_decode_graphs() {
     decode_graphs_.clear();
     decode_seen_.clear();
+    draft_graphs_.clear();
+    draft_seen_.clear();
 }
 
 void InklingSession::reset_conv_rings() {
@@ -122,7 +124,8 @@ bool InklingSession::alloc_shared_scratch(int T) {
     size_t o_ds_attn = 0, o_ds_mlp_gu = 0, o_ds_mlp_h = 0, o_ds_ctx_h = 0, o_ds_kv_ctx = 0;
     size_t o_ds_ctx_pos = 0, o_ds_logits = 0, o_ds_rnn_cat = 0, o_ds_rnn_ctx = 0;
     size_t o_ds_state[2] = {};
-    size_t o_ds_latent = 0, o_ds_blk_val = 0, o_ds_blk_idx = 0, o_ds_prev = 0, o_ds_drafts = 0;
+    size_t o_ds_latent = 0, o_ds_blk_val = 0, o_ds_blk_idx = 0, o_ds_blk_sum = 0;
+    size_t o_ds_prev = 0, o_ds_pos0 = 0, o_ds_drafts = 0, o_ds_confs = 0;
     if (model_.dspark_enabled()) {
         const DsparkWeights& ds = model_.dspark();
         const int W = ds.block_size;
@@ -153,8 +156,11 @@ bool InklingSession::alloc_shared_scratch(int T) {
         o_ds_latent = res(static_cast<size_t>(R) * sizeof(float));
         o_ds_blk_val = res(static_cast<size_t>(nblk) * sizeof(float));
         o_ds_blk_idx = res(static_cast<size_t>(nblk) * sizeof(int32_t));
+        o_ds_blk_sum = res(static_cast<size_t>(nblk) * sizeof(float));
         o_ds_prev = res(sizeof(int32_t));
+        o_ds_pos0 = res(sizeof(int64_t));
         o_ds_drafts = res(static_cast<size_t>(Q) * sizeof(int32_t));
+        o_ds_confs = res(static_cast<size_t>(Q) * sizeof(float));
     }
 
     const size_t total = align_up(cur);
@@ -219,11 +225,15 @@ bool InklingSession::alloc_shared_scratch(int T) {
         d_dspark_latent_ = reinterpret_cast<float*>(ptr(o_ds_latent));
         d_dspark_blk_val_ = reinterpret_cast<float*>(ptr(o_ds_blk_val));
         d_dspark_blk_idx_ = reinterpret_cast<int32_t*>(ptr(o_ds_blk_idx));
+        d_dspark_blk_sum_ = reinterpret_cast<float*>(ptr(o_ds_blk_sum));
         d_dspark_prev_tok_ = reinterpret_cast<int32_t*>(ptr(o_ds_prev));
+        d_dspark_pos0_ = reinterpret_cast<int64_t*>(ptr(o_ds_pos0));
         d_dspark_drafts_ = reinterpret_cast<int32_t*>(ptr(o_ds_drafts));
+        d_dspark_confs_ = reinterpret_cast<float*>(ptr(o_ds_confs));
         if (cudaHostAlloc(&h_dspark_ctx_pos_, static_cast<size_t>(kDsparkCtxChunk) * sizeof(int32_t),
                           cudaHostAllocDefault) != cudaSuccess ||
-            cudaHostAlloc(&h_dspark_prev_tok_, sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+            cudaHostAlloc(&h_dspark_prev_tok_, sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(&h_dspark_pos0_, sizeof(int64_t), cudaHostAllocDefault) != cudaSuccess) {
             free_shared_scratch();
             return false;
         }
@@ -264,6 +274,10 @@ void InklingSession::free_shared_scratch() {
     if (h_dspark_prev_tok_) {
         cudaFreeHost(h_dspark_prev_tok_);
         h_dspark_prev_tok_ = nullptr;
+    }
+    if (h_dspark_pos0_) {
+        cudaFreeHost(h_dspark_pos0_);
+        h_dspark_pos0_ = nullptr;
     }
     for (int ti = 0; ti < 4; ++ti) d_dspark_taps_[ti] = nullptr;
     if (moe_) moe_->release();
@@ -330,9 +344,13 @@ void InklingSession::propagate_shared_from(const InklingSession* owner) {
     d_dspark_latent_ = owner->d_dspark_latent_;
     d_dspark_blk_val_ = owner->d_dspark_blk_val_;
     d_dspark_blk_idx_ = owner->d_dspark_blk_idx_;
+    d_dspark_blk_sum_ = owner->d_dspark_blk_sum_;
     d_dspark_prev_tok_ = owner->d_dspark_prev_tok_;
     h_dspark_prev_tok_ = owner->h_dspark_prev_tok_;
+    d_dspark_pos0_ = owner->d_dspark_pos0_;
+    h_dspark_pos0_ = owner->h_dspark_pos0_;
     d_dspark_drafts_ = owner->d_dspark_drafts_;
+    d_dspark_confs_ = owner->d_dspark_confs_;
     cublas_ = owner->cublas_;
     moe_ = owner->moe_;
     cpu_pool_ = owner->cpu_pool_;

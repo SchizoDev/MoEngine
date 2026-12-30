@@ -118,6 +118,97 @@ model::Result InklingSession::decode_kept(ModelSession* const* sessions, const i
     return {};
 }
 
+void InklingSession::launch_draft_body(int W, int Q) {
+    const DsparkWeights& ds = model_.dspark();
+    const int H = ds.hidden_size;
+    const int F = ds.intermediate_size;
+    const int R = ds.markov_rank;
+    const int V = model_.meta().unpadded_vocab_size;
+    const float eps = ds.rms_norm_eps;
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(ds.head_dim));
+    cudaStream_t cu = static_cast<cudaStream_t>(stream_);
+
+    // 1. Embed draft block [anchor, mask x (W-1)] -> d_dspark_res_ (BF16) and d_dspark_h_ (FP32).
+    kernels::dspark_embed_block(model_.embed_tokens_dev(), model_.embed_norm(), ds.mask_embed,
+                                d_dspark_prev_tok_, W, H, V, eps, d_dspark_res_, d_dspark_h_, stream_);
+
+    // 2. Run 3 dense DSpark transformer layers over bidirectional block + context KV.
+    int loc_idx = 0;
+    int full_idx = 0;
+    for (int l = 0; l < ds.num_layers; ++l) {
+        const DsparkLayerWeights& dl = ds.layers[static_cast<size_t>(l)];
+        if (l == 0) {
+            kernels::dspark_add_rmsnorm(d_dspark_h_, nullptr, dl.input_norm, W, H, eps,
+                                        nullptr, d_dspark_h_, stream_);
+        } else {
+            kernels::dspark_add_rmsnorm(d_dspark_h_, d_dspark_res_, dl.input_norm, W, H, eps,
+                                        nullptr, d_dspark_h_, stream_);
+        }
+
+        bf16_linear_tc(d_dspark_h_, dl.qkv_proj, d_dspark_qkv_, W);
+        kernels::dspark_qk_norm_rope(d_dspark_qkv_, d_dspark_pos0_, dl.q_norm, dl.k_norm,
+                                     W, ds.num_heads, ds.num_kv_heads, ds.head_dim,
+                                     eps, ds.rope_theta, d_dspark_q_, d_dspark_k_, d_dspark_v_, stream_);
+
+        const uint16_t* kc = nullptr;
+        const uint16_t* vc = nullptr;
+        int64_t cap = 0;
+        if (dl.is_local) {
+            kc = dspark_swa_k_[static_cast<size_t>(loc_idx)];
+            vc = dspark_swa_v_[static_cast<size_t>(loc_idx)];
+            cap = dspark_swa_ring_size_;
+            ++loc_idx;
+        } else {
+            kc = reinterpret_cast<const uint16_t*>(dspark_full_k_[static_cast<size_t>(full_idx)]->data());
+            vc = reinterpret_cast<const uint16_t*>(dspark_full_v_[static_cast<size_t>(full_idx)]->data());
+            cap = max_ctx_;
+            ++full_idx;
+        }
+        kernels::dspark_block_attn(d_dspark_q_, d_dspark_k_, d_dspark_v_, kc, vc,
+                                   d_dspark_pos0_, dl.is_local ? ds.sliding_window : 0, cap, dl.is_local,
+                                   W, ds.num_heads, ds.num_kv_heads, ds.head_dim, attn_scale,
+                                   d_dspark_attn_, stream_);
+
+        bf16_linear_tc(d_dspark_attn_, dl.o_proj, d_dspark_h_, W);
+        kernels::dspark_add_rmsnorm(d_dspark_h_, d_dspark_res_, dl.post_attn_norm, W, H, eps,
+                                    nullptr, d_dspark_h_, stream_);
+
+        bf16_linear_tc(d_dspark_h_, dl.gate_up_proj, d_dspark_mlp_gu_, W);
+        kernels::dspark_silu_mul(d_dspark_mlp_gu_, W, F, d_dspark_mlp_h_, stream_);
+        bf16_linear_tc(d_dspark_mlp_h_, dl.down_proj, d_dspark_h_, W);
+    }
+
+    // 3. Final fused add + RMSNorm -> d_dspark_h_ [W, H].
+    kernels::dspark_add_rmsnorm(d_dspark_h_, d_dspark_res_, ds.final_norm, W, H, eps,
+                                nullptr, d_dspark_h_, stream_);
+
+    // 4. Fill-in layout: rows 1..Q predict the Q draft tokens.
+    const float* draft_hidden = d_dspark_h_ + static_cast<size_t>(H);  // row 1..Q
+    bf16_linear_tc(draft_hidden, model_.lm_head(), d_dspark_logits_, Q);
+
+    // Precompute Markov RNN context terms for all Q steps at once.
+    kernels::dspark_rnn_ctx_concat(draft_hidden, d_dspark_frnn_, Q, H, d_dspark_rnn_cat_, stream_);
+    bf16_linear_tc(d_dspark_rnn_cat_, ds.rnn_w_ctx, d_dspark_rnn_ctx_, Q);
+    kernels::dspark_add_bias_f32(d_dspark_rnn_ctx_, ds.rnn_bias, Q, 3 * R, stream_);
+
+    // 5. Sequential Markov RNN chain (zero host syncs inside loop).
+    cudaMemsetAsync(d_dspark_state_[0], 0, static_cast<size_t>(R) * sizeof(uint16_t), cu);
+    const float softcap = model_.meta().final_logit_softcapping;
+    for (int i = 0; i < Q; ++i) {
+        const uint16_t* st_in = d_dspark_state_[i & 1];
+        uint16_t* st_out = d_dspark_state_[(i + 1) & 1];
+        const int32_t* prev_ptr = (i == 0) ? d_dspark_prev_tok_ : (d_dspark_drafts_ + (i - 1));
+        kernels::dspark_markov_step_gate(st_in, ds.markov_w1_dev, prev_ptr, ds.rnn_w_st,
+                                         d_dspark_rnn_ctx_ + static_cast<size_t>(i) * (3 * R),
+                                         R, V, st_out, d_dspark_latent_, stream_);
+        kernels::dspark_markov_bias_softcap_argmax(
+            d_dspark_logits_ + static_cast<size_t>(i) * V, d_dspark_latent_,
+            ds.fold_weight, ds.fold_bias, V, R, softcap,
+            d_dspark_blk_val_, d_dspark_blk_idx_, d_dspark_blk_sum_,
+            d_dspark_drafts_ + i, d_dspark_confs_ + i, stream_);
+    }
+}
+
 model::Result InklingSession::draft_begin(int32_t anchor, int64_t pos, int n) {
     n_drafts_ = 0;
     draft_cached_ = false;
@@ -143,95 +234,57 @@ model::Result InklingSession::draft_begin(int32_t anchor, int64_t pos, int n) {
         return {};
     }
 
-    const int H = ds.hidden_size;
-    const int F = ds.intermediate_size;
-    const int R = ds.markov_rank;
-    const int V = model_.meta().unpadded_vocab_size;
-    const float eps = ds.rms_norm_eps;
-    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(ds.head_dim));
     cudaStream_t cu = static_cast<cudaStream_t>(stream_);
-
-    // 1. Embed draft block [anchor, mask x (W-1)] -> d_dspark_res_ (BF16) and d_dspark_h_ (FP32).
-    kernels::dspark_embed_block(model_.embed_tokens_dev(), model_.embed_norm(), ds.mask_embed,
-                                anchor, W, H, V, eps, d_dspark_res_, d_dspark_h_, stream_);
-
-    // 2. Run 3 dense DSpark transformer layers over bidirectional block + context KV.
-    int loc_idx = 0;
-    int full_idx = 0;
-    for (int l = 0; l < ds.num_layers; ++l) {
-        const DsparkLayerWeights& dl = ds.layers[static_cast<size_t>(l)];
-        if (l == 0) {
-            kernels::dspark_add_rmsnorm(d_dspark_h_, nullptr, dl.input_norm, W, H, eps,
-                                        nullptr, d_dspark_h_, stream_);
-        } else {
-            kernels::dspark_add_rmsnorm(d_dspark_h_, d_dspark_res_, dl.input_norm, W, H, eps,
-                                        nullptr, d_dspark_h_, stream_);
-        }
-
-        bf16_linear(d_dspark_h_, dl.qkv_proj, d_dspark_qkv_, W);
-        kernels::dspark_qk_norm_rope(d_dspark_qkv_, pos, dl.q_norm, dl.k_norm,
-                                     W, ds.num_heads, ds.num_kv_heads, ds.head_dim,
-                                     eps, ds.rope_theta, d_dspark_q_, d_dspark_k_, d_dspark_v_, stream_);
-
-        const uint16_t* kc = nullptr;
-        const uint16_t* vc = nullptr;
-        int64_t cap = 0;
-        if (dl.is_local) {
-            kc = dspark_swa_k_[static_cast<size_t>(loc_idx)];
-            vc = dspark_swa_v_[static_cast<size_t>(loc_idx)];
-            cap = dspark_swa_ring_size_;
-            ++loc_idx;
-        } else {
-            kc = reinterpret_cast<const uint16_t*>(dspark_full_k_[static_cast<size_t>(full_idx)]->data());
-            vc = reinterpret_cast<const uint16_t*>(dspark_full_v_[static_cast<size_t>(full_idx)]->data());
-            cap = max_ctx_;
-            ++full_idx;
-        }
-        kernels::dspark_block_attn(d_dspark_q_, d_dspark_k_, d_dspark_v_, kc, vc,
-                                   pos, dl.is_local ? ds.sliding_window : 0, cap, dl.is_local,
-                                   W, ds.num_heads, ds.num_kv_heads, ds.head_dim, attn_scale,
-                                   d_dspark_attn_, stream_);
-
-        bf16_linear(d_dspark_attn_, dl.o_proj, d_dspark_h_, W);
-        kernels::dspark_add_rmsnorm(d_dspark_h_, d_dspark_res_, dl.post_attn_norm, W, H, eps,
-                                    nullptr, d_dspark_h_, stream_);
-
-        bf16_linear(d_dspark_h_, dl.gate_up_proj, d_dspark_mlp_gu_, W);
-        kernels::dspark_silu_mul(d_dspark_mlp_gu_, W, F, d_dspark_mlp_h_, stream_);
-        bf16_linear(d_dspark_mlp_h_, dl.down_proj, d_dspark_h_, W);
-    }
-
-    // 3. Final fused add + RMSNorm -> d_dspark_h_ [W, H].
-    kernels::dspark_add_rmsnorm(d_dspark_h_, d_dspark_res_, ds.final_norm, W, H, eps,
-                                nullptr, d_dspark_h_, stream_);
-
-    // 4. Fill-in layout: rows 1..Q predict the Q draft tokens.
-    const float* draft_hidden = d_dspark_h_ + static_cast<size_t>(H);  // row 1..Q
-    bf16_linear(draft_hidden, model_.lm_head(), d_dspark_logits_, Q);
-
-    // Precompute Markov RNN context terms for all Q steps at once.
-    kernels::dspark_rnn_ctx_concat(draft_hidden, d_dspark_frnn_, Q, H, d_dspark_rnn_cat_, stream_);
-    bf16_linear(d_dspark_rnn_cat_, ds.rnn_w_ctx, d_dspark_rnn_ctx_, Q);
-    kernels::dspark_add_bias_f32(d_dspark_rnn_ctx_, ds.rnn_bias, Q, 3 * R, stream_);
-
-    // 5. Sequential Markov RNN chain (zero host syncs inside loop).
-    cudaMemsetAsync(d_dspark_state_[0], 0, static_cast<size_t>(R) * sizeof(uint16_t), cu);
     *h_dspark_prev_tok_ = anchor;
+    *h_dspark_pos0_ = pos;
     cudaMemcpyAsync(d_dspark_prev_tok_, h_dspark_prev_tok_, sizeof(int32_t), cudaMemcpyHostToDevice, cu);
+    cudaMemcpyAsync(d_dspark_pos0_, h_dspark_pos0_, sizeof(int64_t), cudaMemcpyHostToDevice, cu);
 
-    const float softcap = model_.meta().final_logit_softcapping;
-    for (int i = 0; i < Q; ++i) {
-        const uint16_t* st_in = d_dspark_state_[i & 1];
-        uint16_t* st_out = d_dspark_state_[(i + 1) & 1];
-        const int32_t* prev_ptr = (i == 0) ? d_dspark_prev_tok_ : (d_dspark_drafts_ + (i - 1));
-        kernels::dspark_markov_step_gate(st_in, ds.markov_w1_dev, prev_ptr, ds.rnn_w_st,
-                                         d_dspark_rnn_ctx_ + static_cast<size_t>(i) * (3 * R),
-                                         R, V, st_out, d_dspark_latent_, stream_);
-        kernels::dspark_markov_bias_softcap_argmax(
-            d_dspark_logits_ + static_cast<size_t>(i) * V, d_dspark_latent_,
-            ds.fold_weight, ds.fold_bias, V, R, softcap,
-            d_dspark_blk_val_, d_dspark_blk_idx_, d_dspark_drafts_ + i, stream_);
+    cuda_err_.clear();
+    const bool can_graph = !moengine::core::diagnostics().profile;
+    if (!can_graph) {
+        launch_draft_body(W, Q);
+    } else {
+        model::GraphLru<core::CapturedGraph>::Key gkey = {static_cast<uint64_t>(W), static_cast<uint64_t>(Q)};
+        std::string gerr;
+        if (core::CapturedGraph* g = draft_graphs_.find(gkey)) {
+            if (!g->launch(stream_, gerr)) {
+                return {model::Status::Error, "inkling2 dspark: draft graph launch failed: " + gerr};
+            }
+        } else if (uint8_t* seen = draft_seen_.find(gkey); seen == nullptr) {
+            draft_seen_.insert(std::move(gkey), uint8_t(model::BatchShared::kSeenOnce));
+            launch_draft_body(W, Q);
+        } else if (*seen == model::BatchShared::kGraphless ||
+                   model::batch_capture_held().load(std::memory_order_relaxed)) {
+            launch_draft_body(W, Q);
+        } else {
+            launch_draft_body(W, Q);
+            if (!cuda_err_.empty()) return {model::Status::Error, cuda_err_};
+            core::CapturedGraph fresh;
+            if (!fresh.begin(stream_, gerr)) {
+                return {model::Status::Error, "inkling2 dspark: draft graph begin failed: " + gerr};
+            }
+            launch_draft_body(W, Q);
+            if (!cuda_err_.empty()) {
+                cudaGraph_t dropped = nullptr;
+                cudaStreamEndCapture(cu, &dropped);
+                if (dropped) cudaGraphDestroy(dropped);
+                (void) cudaGetLastError();
+                return {model::Status::Error, cuda_err_};
+            }
+            if (!fresh.end(stream_, gerr)) {
+                if (fresh.status() == cudaErrorMemoryAllocation) {
+                    (void) cudaGetLastError();
+                    *seen = model::BatchShared::kGraphless;
+                } else {
+                    return {model::Status::Error, "inkling2 dspark: draft graph end failed: " + gerr};
+                }
+            } else {
+                draft_graphs_.insert(std::move(gkey), std::move(fresh));
+            }
+        }
     }
+    if (!cuda_err_.empty()) return {model::Status::Error, cuda_err_};
 
     // Launch hook runs host commit/emit in the shadow of the DSpark GPU stream!
     if (draft_launch_hook_ && *draft_launch_hook_) {
@@ -251,7 +304,7 @@ model::Result InklingSession::draft_batch(ModelSession* const* peers, const int3
         return peers[0]->draft_begin(anchors[0], pos[0], n[0]);
     }
     // Serialize multi-slot drafting so sessions never race on shared DSpark scratch buffers;
-    // cache each slot's drafted IDs on host so subsequent draft_end() calls are lock-free and race-free.
+    // cache each slot's drafted IDs and calibrated probabilities on host so draft_end() is race-free.
     for (int i = 0; i < count; ++i) {
         auto* s = static_cast<InklingSession*>(peers[i]);
         if (!s) continue;
@@ -261,6 +314,8 @@ model::Result InklingSession::draft_batch(ModelSession* const* peers, const int3
             const int take = std::min(s->n_drafts_, 16);
             cudaStream_t cu = static_cast<cudaStream_t>(s->stream_);
             if (cudaMemcpyAsync(s->h_draft_cache_, s->d_dspark_drafts_, static_cast<size_t>(take) * sizeof(int32_t),
+                                cudaMemcpyDeviceToHost, cu) != cudaSuccess ||
+                cudaMemcpyAsync(s->h_draft_conf_cache_, s->d_dspark_confs_, static_cast<size_t>(take) * sizeof(float),
                                 cudaMemcpyDeviceToHost, cu) != cudaSuccess ||
                 cudaStreamSynchronize(cu) != cudaSuccess) {  // sync-ok: isolate shared DSpark scratch between batch slots
                 return {model::Status::Error, "inkling2 dspark: draft_batch D2H failed"};
@@ -279,16 +334,18 @@ model::Result InklingSession::draft_end(int32_t* ids, float* conf, int max_n, in
     if (take <= 0) return {};
     if (draft_cached_) {
         std::memcpy(ids, h_draft_cache_, static_cast<size_t>(take) * sizeof(int32_t));
+        std::memcpy(conf, h_draft_conf_cache_, static_cast<size_t>(take) * sizeof(float));
         draft_cached_ = false;
     } else {
         cudaStream_t cu = static_cast<cudaStream_t>(stream_);
         if (cudaMemcpyAsync(ids, d_dspark_drafts_, static_cast<size_t>(take) * sizeof(int32_t),
                             cudaMemcpyDeviceToHost, cu) != cudaSuccess ||
-            cudaStreamSynchronize(cu) != cudaSuccess) {  // sync-ok: return drafted token IDs to serve loop
+            cudaMemcpyAsync(conf, d_dspark_confs_, static_cast<size_t>(take) * sizeof(float),
+                            cudaMemcpyDeviceToHost, cu) != cudaSuccess ||
+            cudaStreamSynchronize(cu) != cudaSuccess) {  // sync-ok: return drafted token IDs and confidences to serve loop
             return {model::Status::Error, "inkling2 dspark: draft_end D2H failed"};
         }
     }
-    for (int i = 0; i < take; ++i) conf[i] = 0.85f;
     n = take;
     (void) need;
     return {};

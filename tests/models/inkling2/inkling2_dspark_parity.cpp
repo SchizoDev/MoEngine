@@ -122,7 +122,9 @@ bool test_add_rmsnorm_and_embed(std::mt19937& rng) {
     dx.upload(x);
 
     const int anchor = 17;
-    dspark_embed_block(demb.p, denorm.p, dmask.p, anchor, W, H, V, eps, dres.p, dh.p, nullptr);
+    DevBuf<int32_t> danc(1);
+    danc.upload({anchor});
+    dspark_embed_block(demb.p, denorm.p, dmask.p, danc.p, W, H, V, eps, dres.p, dh.p, nullptr);
     dspark_add_rmsnorm(dx.p, dres.p, dw.p, W, H, eps, nullptr, dh.p, nullptr);
     cudaDeviceSynchronize();  // sync-ok: unit test completion
     auto got_h = dh.download();
@@ -200,11 +202,13 @@ bool test_qk_rope_and_block_attn(std::mt19937& rng) {
     d_knc.upload(knc);
     d_qkv.upload(qkv);
 
+    DevBuf<int64_t> d_ctx_len(1);
+    d_ctx_len.upload({static_cast<int64_t>(ctx_len)});
     dspark_ctx_kv_store(d_kv_ctx.p, d_pos.p, d_knc.p, d_kc.p, d_vc.p, kv_cap, /*is_local=*/true,
                         ctx_len, H_kv, D, eps, theta, nullptr);
-    dspark_qk_norm_rope(d_qkv.p, ctx_len, d_qn.p, d_kn.p, W, H_q, H_kv, D, eps, theta,
+    dspark_qk_norm_rope(d_qkv.p, d_ctx_len.p, d_qn.p, d_kn.p, W, H_q, H_kv, D, eps, theta,
                         d_q.p, d_k.p, d_v.p, nullptr);
-    dspark_block_attn(d_q.p, d_k.p, d_v.p, d_kc.p, d_vc.p, ctx_len, /*window=*/16, kv_cap, /*is_local=*/true,
+    dspark_block_attn(d_q.p, d_k.p, d_v.p, d_kc.p, d_vc.p, d_ctx_len.p, /*window=*/16, kv_cap, /*is_local=*/true,
                       W, H_q, H_kv, D, scale, d_out.p, nullptr);
     cudaDeviceSynchronize();  // sync-ok: unit test completion
 
@@ -285,7 +289,7 @@ bool test_markov_and_argmax(std::mt19937& rng) {
 
     const int nblk = (V + 7) / 8;
     DevBuf<uint16_t> d_st0(R), d_st1(R), d_w1(V * R), d_wst(3 * R * 2 * R), d_fw(V * R), d_fb(V);
-    DevBuf<float> d_ctx(3 * R), d_lat(R), d_base(V), d_bv(nblk);
+    DevBuf<float> d_ctx(3 * R), d_lat(R), d_base(V), d_bv(nblk), d_bs(nblk), d_conf(1);
     DevBuf<int32_t> d_prev(1), d_bi(nblk), d_tok(1);
     d_st0.upload(st_in);
     d_w1.upload(w1);
@@ -298,12 +302,13 @@ bool test_markov_and_argmax(std::mt19937& rng) {
 
     dspark_markov_step_gate(d_st0.p, d_w1.p, d_prev.p, d_wst.p, d_ctx.p, R, V, d_st1.p, d_lat.p, nullptr);
     dspark_markov_bias_softcap_argmax(d_base.p, d_lat.p, d_fw.p, d_fb.p, V, R, softcap,
-                                      d_bv.p, d_bi.p, d_tok.p, nullptr);
+                                      d_bv.p, d_bi.p, d_bs.p, d_tok.p, d_conf.p, nullptr);
     cudaDeviceSynchronize();  // sync-ok: unit test completion
 
     auto got_st = d_st1.download();
     auto got_lat = d_lat.download();
     auto got_tok = d_tok.download();
+    auto got_conf = d_conf.download();
 
     // CPU reference for Markov step + bias + softcap + argmax
     std::vector<float> inp(2 * R);
@@ -334,18 +339,24 @@ bool test_markov_and_argmax(std::mt19937& rng) {
 
     int best_v = 0;
     float best_val = -1e30f;
+    std::vector<float> ref_logits(V);
     for (int v = 0; v < V; ++v) {
         float dot = bf16_u16_to_f32(fb[v]);
         for (int j = 0; j < R; ++j) dot += ref_lat[j] * bf16_u16_to_f32(fw[v * R + j]);
-        float s = softcap * std::tanh((base_logits[v] + dot) / softcap);
+        float s = rbf16(softcap * std::tanh(rbf16(rbf16(base_logits[v]) + rbf16(dot)) / softcap));
+        ref_logits[v] = s;
         if (s > best_val) {
             best_val = s;
             best_v = v;
         }
     }
-    std::printf("[markov+argmax] st_mismatches=%d max_lat_err=%.6e ref_tok=%d got_tok=%d\n",
-                st_mismatches, max_lat_err, best_v, got_tok[0]);
-    return st_mismatches == 0 && max_lat_err <= 2e-2f && got_tok[0] == best_v;
+    double sum_e = 0.0;
+    for (float s : ref_logits) sum_e += std::exp(static_cast<double>(s - best_val));
+    const float ref_conf = static_cast<float>(1.0 / sum_e);
+    std::printf("[markov+argmax] st_mismatches=%d max_lat_err=%.6e ref_tok=%d got_tok=%d ref_conf=%.6f got_conf=%.6f\n",
+                st_mismatches, max_lat_err, best_v, got_tok[0], ref_conf, got_conf[0]);
+    return st_mismatches == 0 && max_lat_err <= 2e-2f && got_tok[0] == best_v &&
+           std::fabs(ref_conf - got_conf[0]) <= 1e-2f;
 }
 
 }  // namespace

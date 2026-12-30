@@ -13,9 +13,9 @@ void dspark_mix_rmsnorm(const uint16_t* tap0, const uint16_t* tap1,
                         int T, int H, float eps,
                         uint16_t* out_bf16, float* out_f32, void* stream);
 
-/// Build draft block embeddings: row 0 = rms_norm(embed[anchor], embed_norm), rows 1..W-1 = mask_embed.
+/// Build draft block embeddings: row 0 = rms_norm(embed[*anchor_dev], embed_norm), rows 1..W-1 = mask_embed.
 void dspark_embed_block(const uint16_t* embed_table_bf16, const float* embed_norm_f32,
-                        const uint16_t* mask_embed_bf16, int32_t anchor_id,
+                        const uint16_t* mask_embed_bf16, const int32_t* anchor_dev,
                         int W, int H, int vocab_size, float eps,
                         uint16_t* out_bf16, float* out_f32, void* stream);
 
@@ -27,7 +27,7 @@ void dspark_add_rmsnorm(const float* x_f32, uint16_t* residual_bf16, const uint1
                         uint16_t* out_bf16, float* out_f32, void* stream);
 
 /// In-place / split per-head Q/K RMSNorm (BF16-rounded) + NeoX RoPE on fused QKV [W, (H_q + 2*H_kv)*D].
-void dspark_qk_norm_rope(const float* qkv_f32, int64_t pos0,
+void dspark_qk_norm_rope(const float* qkv_f32, const int64_t* pos0_dev,
                          const uint16_t* q_norm_bf16, const uint16_t* k_norm_bf16,
                          int W, int H_q, int H_kv, int D, float eps, float rope_theta,
                          uint16_t* q_out_bf16, uint16_t* k_out_bf16, uint16_t* v_out_bf16,
@@ -40,10 +40,10 @@ void dspark_ctx_kv_store(const float* kv_ctx_f32, const int32_t* pos_dev,
                          int64_t kv_cap, bool is_local,
                          int T, int H_kv, int D, float eps, float rope_theta, void* stream);
 
-/// Bidirectional block attention over draft context KV [ctx_start .. ctx_len-1] + block KV [0 .. W-1].
+/// Bidirectional block attention over draft context KV [ctx_start .. *ctx_len_dev-1] + block KV [0 .. W-1].
 void dspark_block_attn(const uint16_t* q_bf16, const uint16_t* k_blk_bf16, const uint16_t* v_blk_bf16,
                        const uint16_t* k_cache_bf16, const uint16_t* v_cache_bf16,
-                       int64_t ctx_len, int64_t window, int64_t kv_cap, bool is_local,
+                       const int64_t* ctx_len_dev, int64_t window, int64_t kv_cap, bool is_local,
                        int W, int H_q, int H_kv, int D, float scale,
                        float* out_f32, void* stream);
 
@@ -64,11 +64,12 @@ void dspark_markov_step_gate(const uint16_t* state_in_bf16, const uint16_t* mark
                              float* ctx_i_f32, int R, int V,
                              uint16_t* state_out_bf16, float* latent_f32, void* stream);
 
-/// Fused Markov bias projection + add_softcap + greedy argmax (zero intermediate [V] buffers).
+/// Fused Markov bias projection + add_softcap + greedy argmax + exact softmax confidence (zero [V] temps).
 void dspark_markov_bias_softcap_argmax(const float* base_logits_f32, const float* latent_f32,
                                        const uint16_t* fold_weight_bf16, const uint16_t* fold_bias_bf16,
                                        int V, int R, float softcap,
-                                       float* d_blk_val, int32_t* d_blk_idx, int32_t* out_tok_dev,
+                                       float* d_blk_val, int32_t* d_blk_idx, float* d_blk_sum,
+                                       int32_t* out_tok_dev, float* out_conf_dev,
                                        void* stream);
 
 /// Convert FP64 matrix [rows, cols] -> BF16 [rows, cols] (used once at load time for FP64 fold_weight).
