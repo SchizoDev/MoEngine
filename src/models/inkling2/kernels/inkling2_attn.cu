@@ -759,7 +759,7 @@ __global__ void attn_prefill_tc_kernel(AttnRunArgs a, int T) {
                     val = -INFINITY;
                 } else {
                     val *= a.scale;
-                    if (dist < a.rel_extent) val += rb[dist];
+                    if (dist < a.rel_extent) val += round_bf16_f32_d(rb[dist]);
                 }
             };
             apply_mask(S[nt][0], j0, p0, d00, rb0);
@@ -872,7 +872,32 @@ __global__ void attn_prefill_tc_kernel(AttnRunArgs a, int T) {
     write_row(qr1, m1, l1, 2);
 }
 
+__global__ void copy_swa_ring_kernel(const uint8_t* __restrict__ src, int64_t src_cap,
+                                     uint8_t* __restrict__ dst, int64_t dst_cap,
+                                     int64_t j_start, int count, size_t row_bytes) {
+    const int i = blockIdx.x;
+    if (i >= count) return;
+    const int64_t j = j_start + i;
+    const int64_t s_slot = j % src_cap;
+    const int64_t d_slot = j % dst_cap;
+    const uint4* sp = reinterpret_cast<const uint4*>(src + static_cast<size_t>(s_slot) * row_bytes);
+    uint4* dp = reinterpret_cast<uint4*>(dst + static_cast<size_t>(d_slot) * row_bytes);
+    const size_t n4 = row_bytes >> 4;
+    for (size_t k = threadIdx.x; k < n4; k += blockDim.x) {
+        dp[k] = sp[k];
+    }
+}
+
 }  // namespace
+
+void copy_swa_ring(const void* src, int64_t src_cap, void* dst, int64_t dst_cap,
+                   int64_t j_start, int count, int kv_dim, bool fp8_kv, void* stream) {
+    if (count <= 0 || src_cap <= 0 || dst_cap <= 0) return;
+    const size_t row_bytes = static_cast<size_t>(kv_dim) * (fp8_kv ? 1u : 2u);
+    copy_swa_ring_kernel<<<dim3(count), dim3(128), 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint8_t*>(src), src_cap, static_cast<uint8_t*>(dst), dst_cap,
+        j_start, count, row_bytes);
+}
 
 void attn_prepare(const AttnPrepareArgs& a, int T, void* stream) {
     if (T <= 0) return;

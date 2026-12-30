@@ -98,6 +98,11 @@ bool InklingSession::alloc_shared_scratch(int T) {
     const size_t o_rprep = res(static_cast<size_t>(T) * (n_heads * d_rel) * sizeof(float));
     const size_t o_rbias = res(static_cast<size_t>(T) * n_heads * m.rel_extent * sizeof(float));
     const size_t o_ascr = res(kernels::attn_decode_scratch_bytes(std::min(T, kMaxBatchRows), n_heads, hd));
+    const size_t elem_b = model_.fp8_kv() ? 1u : 2u;
+    const size_t prefill_swa_bytes =
+        (T > kMaxBatchRows) ? (static_cast<size_t>(m.sliding_window_size + T) * kv_dim * elem_b) : 0u;
+    const size_t o_pswa_k = res(prefill_swa_bytes);
+    const size_t o_pswa_v = res(prefill_swa_bytes);
     const size_t o_araw = res(static_cast<size_t>(T) * q_dim * sizeof(float));
     const size_t o_pout = res(static_cast<size_t>(T) * H * sizeof(float));
     const size_t max_k = static_cast<size_t>(std::max({q_dim, 2 * H}));
@@ -137,6 +142,8 @@ bool InklingSession::alloc_shared_scratch(int T) {
     d_r_prep_ = reinterpret_cast<float*>(ptr(o_rprep));
     d_rel_bias_ = reinterpret_cast<float*>(ptr(o_rbias));
     d_attn_scratch_ = ptr(o_ascr);
+    d_prefill_swa_k_ = (prefill_swa_bytes > 0) ? ptr(o_pswa_k) : nullptr;
+    d_prefill_swa_v_ = (prefill_swa_bytes > 0) ? ptr(o_pswa_v) : nullptr;
     d_attn_raw_ = reinterpret_cast<float*>(ptr(o_araw));
     d_proj_out_ = reinterpret_cast<float*>(ptr(o_pout));
     d_gemm_act_bf16_ = reinterpret_cast<uint16_t*>(ptr(o_gact));
@@ -206,6 +213,8 @@ void InklingSession::propagate_shared_from(const InklingSession* owner) {
     d_r_prep_ = owner->d_r_prep_;
     d_rel_bias_ = owner->d_rel_bias_;
     d_attn_scratch_ = owner->d_attn_scratch_;
+    d_prefill_swa_k_ = owner->d_prefill_swa_k_;
+    d_prefill_swa_v_ = owner->d_prefill_swa_v_;
     d_attn_raw_ = owner->d_attn_raw_;
     d_proj_out_ = owner->d_proj_out_;
     d_gemm_act_bf16_ = owner->d_gemm_act_bf16_;
@@ -265,8 +274,9 @@ model::Result InklingSession::init(InklingSession* shared_owner) {
     const size_t elem_b = model_.fp8_kv() ? 1u : 2u;
     const int kv_dim = m.num_key_value_heads * m.head_dim;
 
-    // SWA ring size MUST be sliding_window_size + kSubChunk (never sliding_window_size alone!).
-    swa_ring_size_ = m.sliding_window_size + kSubChunk;
+    // Persistent SWA ring only needs sliding_window_size + kMaxBatchRows (prefill chunks stage into shared
+    // d_prefill_swa_k_/v_ of size sliding_window_size + T), halving per-slot VRAM so 16+ concurrent slots fit cleanly.
+    swa_ring_size_ = m.sliding_window_size + kMaxBatchRows;
     const size_t swa_one = align_up(static_cast<size_t>(swa_ring_size_) * kv_dim * elem_b);
     swa_kv_bytes_ = static_cast<size_t>(m.n_swa_visits) * 2u * swa_one;
     if (swa_kv_bytes_ > 0) {

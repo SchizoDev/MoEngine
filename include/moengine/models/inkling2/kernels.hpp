@@ -127,6 +127,10 @@ struct AttnPrepareArgs {
     float* r_out = nullptr;             ///< [T, H, D_rel] FP32
 };
 
+/// Copy `count` KV rows for logical positions `[j_start, j_start + count)` between two modulo-indexed SWA rings.
+void copy_swa_ring(const void* src, int64_t src_cap, void* dst, int64_t dst_cap,
+                   int64_t j_start, int count, int kv_dim, bool fp8_kv, void* stream);
+
 void attn_prepare(const AttnPrepareArgs& a, int T, void* stream);
 
 /// Compute relative bias table `rel_bias [T, H, rel_extent]` FP32 from `r [T, H, D_rel]` and `rel_proj [D_rel, rel_extent]` FP32.

@@ -237,6 +237,29 @@ void InklingSession::launch_forward_body(const std::vector<SegSpec>& segs, int t
             }
         }
 
+        // On local-layer prefill chunks (T > kMaxBatchRows), stage into shared transient SWA ring of size
+        // (sliding_window_size + T) so persistent per-slot SWA rings stay compact (sliding_window_size + kMaxBatchRows).
+        const bool stage_swa_prefill =
+            is_prefill && vis.is_local && sp.n_segs == 1 && total_T > kMaxBatchRows &&
+            d_prefill_swa_k_ != nullptr && d_prefill_swa_v_ != nullptr;
+        const int64_t visit_kv_cap =
+            vis.is_local ? (stage_swa_prefill ? static_cast<int64_t>(m.sliding_window_size + total_T) : swa_ring_size_)
+                         : max_ctx_;
+        void* orig_swa_k = sp.k_cache[0];
+        void* orig_swa_v = sp.v_cache[0];
+        if (stage_swa_prefill) {
+            const int64_t pos0 = segs[0].pos;
+            const int prev_len = static_cast<int>(std::min<int64_t>(pos0, m.sliding_window_size));
+            if (prev_len > 0) {
+                kernels::copy_swa_ring(orig_swa_k, swa_ring_size_, d_prefill_swa_k_, visit_kv_cap,
+                                       pos0 - prev_len, prev_len, kv_dim, model_.fp8_kv(), stream_);
+                kernels::copy_swa_ring(orig_swa_v, swa_ring_size_, d_prefill_swa_v_, visit_kv_cap,
+                                       pos0 - prev_len, prev_len, kv_dim, model_.fp8_kv(), stream_);
+            }
+            sp.k_cache[0] = d_prefill_swa_k_;
+            sp.v_cache[0] = d_prefill_swa_v_;
+        }
+
         // 2c. Attention prologue (SConv + K clip + V norm -> KV cache + Q/R clip + tau) & relative bias.
         kernels::AttnPrepareArgs pa;
         pa.yq = d_yq_;
@@ -253,7 +276,7 @@ void InklingSession::launch_forward_body(const std::vector<SegSpec>& segs, int t
         pa.r_scale = lw.r_scale;
         pa.pos = d_pos_;
         pa.segs = sp;
-        pa.kv_cap = lw.is_local ? swa_ring_size_ : max_ctx_;
+        pa.kv_cap = visit_kv_cap;
         pa.is_local = lw.is_local;
         pa.fp8_kv = model_.fp8_kv();
         pa.H = n_heads;
@@ -271,7 +294,8 @@ void InklingSession::launch_forward_body(const std::vector<SegSpec>& segs, int t
         kernels::attn_prepare(pa, total_T, stream_);
 
         if (total_T > kMaxBatchRows) {
-            // Prefill: [T*H, 16] x [16, 1024] via exact FP32 cuBLAS GEMM + BF16 rounding.
+            // Prefill: [T*H, 16] x [16, 1024] via exact FP32 cuBLAS GEMM; attn_prefill_tc rounds rb[dist] to BF16 in
+            // registers so we avoid a separate 200 MB/layer round_bf16_inplace pass.
             const float alpha = 1.0f, beta = 0.0f;
             check_cb(cublasSgemm(static_cast<cublasHandle_t>(cublas_), CUBLAS_OP_T, CUBLAS_OP_N,
                                  m.rel_extent, total_T * n_heads, d_rel, &alpha,
@@ -279,8 +303,6 @@ void InklingSession::launch_forward_body(const std::vector<SegSpec>& segs, int t
                                  d_r_prep_, d_rel,
                                  &beta, d_rel_bias_, m.rel_extent),
                      "cublasSgemm(rel_bias)", cuda_err_);
-            kernels::round_bf16_inplace_f32(d_rel_bias_,
-                                            static_cast<int64_t>(total_T) * n_heads * m.rel_extent, stream_);
         } else {
             kernels::compute_rel_bias(d_r_prep_, lw.rel_proj_t, total_T, n_heads, d_rel, m.rel_extent,
                                       d_rel_bias_, stream_);
@@ -297,7 +319,7 @@ void InklingSession::launch_forward_body(const std::vector<SegSpec>& segs, int t
         ra.sink_off = q_dim + n_heads * d_rel + q_dim;
         ra.pos = d_pos_;
         ra.segs = sp;
-        ra.kv_cap = lw.is_local ? swa_ring_size_ : max_ctx_;
+        ra.kv_cap = visit_kv_cap;
         ra.window_size = lw.is_local ? m.sliding_window_size : 0;
         ra.rel_extent = m.rel_extent;
         ra.fp8_kv = model_.fp8_kv();
@@ -314,6 +336,16 @@ void InklingSession::launch_forward_body(const std::vector<SegSpec>& segs, int t
             kernels::attn_prefill_tc(ra, total_T, stream_);
         } else {
             kernels::attn_decode(ra, total_T, stream_);
+        }
+
+        if (stage_swa_prefill) {
+            // Commit the last min(total_T, sliding_window_size) newly written rows back into persistent SWA ring.
+            const int64_t pos_end = segs[0].pos + total_T;
+            const int keep = std::min(total_T, m.sliding_window_size);
+            kernels::copy_swa_ring(d_prefill_swa_k_, visit_kv_cap, orig_swa_k, swa_ring_size_,
+                                   pos_end - keep, keep, kv_dim, model_.fp8_kv(), stream_);
+            kernels::copy_swa_ring(d_prefill_swa_v_, visit_kv_cap, orig_swa_v, swa_ring_size_,
+                                   pos_end - keep, keep, kv_dim, model_.fp8_kv(), stream_);
         }
 
         // 2e. Output projection + post-attention SConv -> d_attn_out_bf16_.
@@ -531,9 +563,15 @@ model::Result InklingSession::prefill_chunk(const model::PrefillRequest& r) {
     if (r.n_tokens <= 0) return {};
     if (model::Result kv = ensure_kv_capacity(r.pos + r.n_tokens); !kv.ok()) return kv;
 
-    // Chunk cleanly on host at kSubChunk (512) so scratch & SWA rings stay bounded for 1M prompts.
-    for (int off = 0; off < r.n_tokens; off += kSubChunk) {
-        const int tn = std::min(kSubChunk, r.n_tokens - off);
+    // Chunk cleanly on host at up to kSubChunk (2048), falling back to 1024/512 if VRAM is tight at huge contexts.
+    int step_chunk = std::min(kSubChunk, r.n_tokens);
+    if (step_chunk > chunk_cap()) {
+        while (step_chunk > kBaseScratch && !ensure_shared_scratch(step_chunk)) {
+            step_chunk = std::max(kBaseScratch, step_chunk / 2);
+        }
+    }
+    for (int off = 0; off < r.n_tokens; off += step_chunk) {
+        const int tn = std::min(step_chunk, r.n_tokens - off);
         std::vector<SegSpec> segs = {SegSpec{this, r.tokens + off, tn, r.pos + off}};
         model::Result res = run_forward(segs, /*compute_logits=*/false, 0, 0, /*is_prefill=*/true);
         if (!res.ok()) return res;

@@ -24,7 +24,7 @@ class InklingSession final : public model::BatchSession {
 public:
     static constexpr int kMaxBatchRows = 16;
     static constexpr int kMaxChunk = 4096;
-    static constexpr int kSubChunk = 1024;
+    static constexpr int kSubChunk = 2048;
     static constexpr int kBaseScratch = 64;
     static constexpr int kTightScratch = kMaxBatchRows;
 
@@ -194,6 +194,8 @@ private:
     float* d_r_prep_ = nullptr;            ///< [T, 24, 16]
     float* d_rel_bias_ = nullptr;          ///< [T, 24, 1024]
     void* d_attn_scratch_ = nullptr;       ///< attn_decode_scratch_bytes
+    void* d_prefill_swa_k_ = nullptr;      ///< shared transient SWA ring for prefill chunks (window + T)
+    void* d_prefill_swa_v_ = nullptr;      ///< shared transient SWA ring for prefill chunks (window + T)
     float* d_attn_raw_ = nullptr;          ///< [T, 3072]
     float* d_proj_out_ = nullptr;          ///< [T, D]
     uint16_t* d_gemm_act_bf16_ = nullptr;  ///< [T, max_k] for cuBLAS BF16 GEMM
