@@ -18,6 +18,7 @@
 #include <cooperative_groups.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+#include <atomic>
 #include <cuda_runtime.h>
 
 #include <cstdio>
@@ -387,7 +388,8 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
                 float kv_col = exp_gp * kv_base;
                 float o_col = exp_gp * o_base;
                 for (int u = p; u >= 0; u = a.tree_parent[u]) {
-                    const float dec = __expf(gp - sm.part[0][u][0]);  // ptx-ok: verified bitwise by dec_gdn_parity
+                    const float gu = sm.part[0][u][0];
+                    const float dec = (isfinite(gp) && isfinite(gu)) ? __expf(gp - gu) : 0.0f;  // ptx-ok: verified bitwise by dec_gdn_parity
                     const float kk = dot128(sm.kn[u], sm.kn[t]);
                     const float kq = dot128(sm.kn[u], sm.qn[t]);
                     const float du = dec * sm.v[u][lane];
@@ -655,10 +657,18 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     const cudaStream_t s = (cudaStream_t) stream;
     if (n_tok > 16 && a.n_embd == 5120) {
         constexpr size_t smem = sizeof(RecSmem<20, 32>);
-        static bool attr_set = false;
-        if (!attr_set) {
-            cudaFuncSetAttribute(rec_tree32_kernel<20>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
-            attr_set = true;
+        static std::atomic<bool> attr_set[64];
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+            moengine::log::error("moengine", "dec_gdn_rec: invalid CUDA device %d", dev);
+            return;
+        }
+        if (!attr_set[dev].load(std::memory_order_acquire)) {
+            if (cudaFuncSetAttribute(rec_tree32_kernel<20>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem) != cudaSuccess) {
+                moengine::log::error("moengine", "dec_gdn_rec: shared-memory opt-in failed");
+                return;
+            }
+            attr_set[dev].store(true, std::memory_order_release);
         }
         launch_pdl(rec_tree32_kernel<20>, grid, block, smem, s, a, n_tok);
     } else {
@@ -726,6 +736,7 @@ void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {
 }
 
 void dec_gdn_rec_norm(const DecRecArgs& a, int n_tok, void* stream) {
+    if (n_tok <= 0 || mapped_heads(a) < 1) return;
     const unsigned blocks = (unsigned) ((n_tok * mapped_heads(a) + 3) / 4);
     launch_pdl(rec_norm_kernel, dim3(blocks), dim3(128), 0, (cudaStream_t) stream, a, n_tok);
     const cudaError_t e = cudaGetLastError();

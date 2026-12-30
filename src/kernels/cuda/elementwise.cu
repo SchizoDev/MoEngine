@@ -111,12 +111,8 @@ __global__ void rms_norm_weighted_kernel(float* __restrict__ x, const float* __r
 }
 
 void sync_if_needed(void* stream, const char* what) {
-    if (stream != nullptr) return;
-    const cudaError_t e = cudaDeviceSynchronize();
-    if (e != cudaSuccess) {
-        moengine::log::error("moengine", "%s: %s", what, cudaGetErrorString(e));
-        return;
-    }
+    (void) stream;
+    (void) what;
 }
 
 bool check_launch(const char* what) {

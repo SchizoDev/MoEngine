@@ -81,10 +81,14 @@ lora_sgmv_kernel(TOut* __restrict__ y, const TIn* __restrict__ x, const SlotModi
     const LoraAdapterDev ad = adapters[lora_id];
     if (ad.plane == nullptr || ad.modules == nullptr || module_id < 0 || module_id >= module_count ||
         module_id >= ad.n_modules) {
-        return;   // this adapter does not hold this module: no write at all
+        if (copy_base) copy_row(yrow, xrow, out_dim, x_type);
+        return;   // this adapter does not hold this module
     }
     const LoraModuleDev mod = ad.modules[module_id];
-    if (mod.rank <= 0 || mod.in_dim != in_dim || mod.out_dim != out_dim) return;
+    if (mod.rank <= 0 || mod.in_dim != in_dim || mod.out_dim != out_dim) {
+        if (copy_base) copy_row(yrow, xrow, out_dim, x_type);
+        return;
+    }
     const float* const a_base = ad.plane + mod.a_off;
     const float* const b_base = ad.plane + mod.b_off;
     const float s = request_scale * ad.scale;
@@ -228,18 +232,21 @@ bool LoraMirror::upload_factors(const core::LoraPool& pool, std::string& err) {
 
     bool reallocated = false;
     bool realloc_any = false;
+    size_t next_plane_floats = plane_floats_;
+    int32_t next_modules_cap = modules_capacity_;
+    int32_t next_adapters_cap = adapters_capacity_;
     if (host_plane_.size() > plane_floats_ || (plane_ == nullptr && !host_plane_.empty())) {
         if (!grow_dev(reinterpret_cast<void**>(&plane_), sizeof(float) * std::max<size_t>(host_plane_.size(), 1), generation_,
                       reallocated, "LoRA factor plane", err))
             return false;
-        plane_floats_ = host_plane_.size();
+        next_plane_floats = host_plane_.size();
         realloc_any = true;
     }
     if (modules_ == nullptr || (int32_t) mods.size() > modules_capacity_) {
         if (!grow_dev(reinterpret_cast<void**>(&modules_), sizeof(LoraModuleDev) * (size_t) std::max<size_t>(mods.size(), 1),
                       generation_, reallocated, "LoRA module table", err))
             return false;
-        modules_capacity_ = (int32_t) mods.size();
+        next_modules_cap = (int32_t) mods.size();
         realloc_any = true;
     }
     if (adapters_ == nullptr || n_adapters > adapters_capacity_) {
@@ -247,9 +254,12 @@ bool LoraMirror::upload_factors(const core::LoraPool& pool, std::string& err) {
         if (!grow_dev(reinterpret_cast<void**>(&adapters_), sizeof(LoraAdapterDev) * (size_t) cap, generation_, reallocated,
                       "LoRA adapter table", err))
             return false;
-        adapters_capacity_ = cap;
+        next_adapters_cap = cap;
         realloc_any = true;
     }
+    plane_floats_ = next_plane_floats;
+    modules_capacity_ = next_modules_cap;
+    adapters_capacity_ = next_adapters_cap;
     host_modules_ = std::move(mods);
     for (int32_t id = 0; id < n_adapters; ++id) {
         LoraAdapterDev& d = ads[(size_t) id];

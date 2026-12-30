@@ -1648,8 +1648,12 @@ __global__ void logits_finish_kernel(const float* __restrict__ src, float* __res
 void logits_finish(const float* src, int64_t src_ld, float* dst, int64_t rows, int64_t n_vocab, float scale,
                    float softcap, void* stream) {
     if (rows <= 0 || n_vocab <= 0) return;
-    const dim3 grid((unsigned) ((n_vocab + 255) / 256), (unsigned) rows);
-    logits_finish_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(src, dst, rows, src_ld, n_vocab, scale, softcap);
+    for (int64_t r0 = 0; r0 < rows; r0 += 65535) {
+        const int64_t chunk = (rows - r0) < 65535 ? (rows - r0) : 65535;
+        const dim3 grid((unsigned) ((n_vocab + 255) / 256), (unsigned) chunk);
+        logits_finish_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
+            src + r0 * src_ld, dst + r0 * n_vocab, chunk, src_ld, n_vocab, scale, softcap);
+    }
     check("logits_finish");
 }
 

@@ -211,7 +211,6 @@ void quantize_q8_0(const float* x, uint8_t* blocks, int64_t n, void* stream) {
         moengine::log::error("moengine", "quantize_q8_0 launch: %s", cudaGetErrorString(e));
         return;
     }
-    if (stream == nullptr) cudaDeviceSynchronize();
 }
 
 /// Writes the same 34-byte `block_q8_0` layout as `quantize_q8_0`, plus
@@ -235,7 +234,6 @@ void quantize_q8_0_scaled(const float* x, uint8_t* blocks, float* scales, int64_
         moengine::log::error("moengine", "quantize_q8_0_scaled launch: %s", cudaGetErrorString(e));
         return;
     }
-    if (stream == nullptr) cudaDeviceSynchronize();
 }
 
 void dequant_q8_0(const uint8_t* blocks, float* x, int64_t n, void* stream) {
@@ -249,7 +247,6 @@ void dequant_q8_0(const uint8_t* blocks, float* x, int64_t n, void* stream) {
         moengine::log::error("moengine", "dequant_q8_0 launch: %s", cudaGetErrorString(e));
         return;
     }
-    if (stream == nullptr) cudaDeviceSynchronize();
 }
 
 void quantize_q8_K(const float* x, uint8_t* blocks, int64_t n, void* stream) {
@@ -267,7 +264,6 @@ void quantize_q8_K(const float* x, uint8_t* blocks, int64_t n, void* stream) {
         moengine::log::error("moengine", "quantize_q8_K launch: %s", cudaGetErrorString(e));
         return;
     }
-    if (stream == nullptr) cudaDeviceSynchronize();
 }
 
 void dequant_q8_K(const uint8_t* blocks, float* x, int64_t n, void* stream) {
@@ -281,7 +277,6 @@ void dequant_q8_K(const uint8_t* blocks, float* x, int64_t n, void* stream) {
         moengine::log::error("moengine", "dequant_q8_K launch: %s", cudaGetErrorString(e));
         return;
     }
-    if (stream == nullptr) cudaDeviceSynchronize();
 }
 
 }  // namespace moengine::kernels

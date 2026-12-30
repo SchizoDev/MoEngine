@@ -184,9 +184,15 @@ void row_logprobs(const float* logits, int n_rows, int n_vocab, const int32_t* p
     top = top < 0 ? 0 : top > kLogprobMaxTop ? kLogprobMaxTop : top;
     const int64_t ld = logit_stride > 0 ? logit_stride : (int64_t) n_vocab;
     const cudaStream_t st = (cudaStream_t) stream;
-    chunk_kernel<<<dim3((unsigned) row_logprobs_chunks(n_vocab), (unsigned) n_rows), kThreads, 0, st>>>(logits, n_vocab, top,
-                                                                                                        scratch, ld);
-    merge_kernel<<<n_rows, kThreads, 0, st>>>(logits, n_vocab, picks, top, out, scratch, ld);
+    const int nc = row_logprobs_chunks(n_vocab);
+    for (int r0 = 0; r0 < n_rows; r0 += 65535) {
+        const int chunk = (n_rows - r0) < 65535 ? (n_rows - r0) : 65535;
+        const float* lg = logits + (size_t) r0 * (size_t) ld;
+        const int32_t* pk = picks ? picks + r0 : nullptr;
+        float* ow = out + (size_t) r0 * (size_t) kLogprobStride;
+        chunk_kernel<<<dim3((unsigned) nc, (unsigned) chunk), kThreads, 0, st>>>(lg, n_vocab, top, scratch, ld);
+        merge_kernel<<<chunk, kThreads, 0, st>>>(lg, n_vocab, pk, top, ow, scratch, ld);
+    }
 }
 
 }  // namespace moengine::kernels

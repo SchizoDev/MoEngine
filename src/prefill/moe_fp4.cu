@@ -1254,6 +1254,10 @@ template <bool GATHER, bool SWIGLU> bool launch256(const GemmArgs& a, dim3 grid,
 bool run(const Product& p, void* stream) {
     if (p.base || p.blobs) {   // a layer's experts in one launch
         if (p.n <= 0 || p.blocks <= 0) return true;
+        if (p.w_rows <= 0 || p.w_rows % kRowsPerBlock != 0 || p.blocks > 65535) {
+            moengine::log::error("moengine", "prefill fp4: invalid shape w_rows=%lld blocks=%d", (long long) p.w_rows, p.blocks);
+            return false;
+        }
         if ((p.ids != nullptr) != p.swiglu || !p.blk_off) {
             moengine::log::error("moengine", "prefill fp4: a layer's experts need blk_off and token rows with the gate");
             return false;
@@ -1285,6 +1289,10 @@ bool run(const Product& p, void* stream) {
                         : launch<false, false, true>(a, grid, (cudaStream_t) stream);
     }
     if (p.n <= 0 || p.max_rows <= 0) return true;
+    if (p.w_rows <= 0 || p.w_rows % kRowsPerBlock != 0 || p.n > 65535 || (p.max_rows + kBlockTiles * kTileTokens - 1) / (kBlockTiles * kTileTokens) > 65535) {
+        moengine::log::error("moengine", "prefill fp4: invalid shape w_rows=%lld max_rows=%lld n=%d", (long long) p.w_rows, (long long) p.max_rows, p.n);
+        return false;
+    }
     if ((p.ids != nullptr) != p.swiglu || p.gelu || p.w_cols % kKTile) {
         moengine::log::error("moengine", "prefill fp4: token rows go with the SwiGLU output only (whole k-tiles, no GELU)");
         return false;

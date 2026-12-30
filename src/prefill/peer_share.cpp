@@ -321,7 +321,7 @@ bool PeerShare::open(int main_device, int peer_device, const Dims& d, std::strin
         m->main = main_device;
         const core::OnDevice od(main_device);
         int lo = 0, hi = 0;
-        cudaDeviceGetStreamPriorityRange(&lo, &hi);
+        if (cudaDeviceGetStreamPriorityRange(&lo, &hi) != cudaSuccess) { lo = 0; hi = 0; (void) cudaGetLastError(); }
         ok = ok && cudaStreamCreateWithFlags(&m->s_main, cudaStreamNonBlocking) == cudaSuccess &&
              cudaStreamCreateWithPriority(&m->s_rows, cudaStreamNonBlocking, hi) == cudaSuccess &&
              cudaEventCreateWithFlags(&m->ev_x, cudaEventDisableTiming) == cudaSuccess &&
@@ -383,11 +383,15 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
     m.prepared = 0;
     if ((!L.stage && (L.blob_bytes > L.stride || L.stride * (size_t) d.launch_experts > d.group_bytes)) ||
         n_tokens > d.max_tokens) {
+        if (prepared > 0) m.drain();
+        m.prepared_blobs.clear();
         err = "peer share: a layer does not fit the share's buffers";
         return false;
     }
     for (size_t i = 0; i < m.prepared_blobs.size() && prepared > 0; ++i)
         if (i >= experts.size() || experts[i].blob != m.prepared_blobs[i]) {
+            m.drain();
+            m.prepared_blobs.clear();
             err = "peer share: the experts differ from the prepared ones";
             return false;
         }

@@ -11,6 +11,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdlib>
 
 namespace moengine::kernels {
@@ -578,12 +579,16 @@ __global__ void __launch_bounds__(kDqT) exl3_dequant_kernel(DqArgs a) {
 // the tile's rows are more than the 48 KiB a block may take statically: ask for them as dynamic shared memory
 template<int K2>
 void set_smem() {
-    static bool done = false;
-    if (done) return;
-    (void) cudaFuncSetAttribute((const void*) exl3_dequant_kernel<K2>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                (int) kDqSmem);
-    check("exl3 dequantizer shared memory");
-    done = true;
+    static std::atomic<bool> done[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return;
+    if (done[dev].load(std::memory_order_acquire)) return;
+    if (cudaFuncSetAttribute((const void*) exl3_dequant_kernel<K2>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             (int) kDqSmem) != cudaSuccess) {
+        check("exl3 dequantizer shared memory");
+        return;
+    }
+    done[dev].store(true, std::memory_order_release);
 }
 
 #define EXL3_RATES(X) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(10) X(12) X(14) X(16)

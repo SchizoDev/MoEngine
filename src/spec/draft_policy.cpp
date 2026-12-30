@@ -2,6 +2,7 @@
 #include "moengine/spec/draft_policy.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 namespace moengine::spec {
 namespace {
@@ -64,6 +65,7 @@ int DraftPolicy::chance_bin(float chance) {
 }
 
 double DraftPolicy::chance_rate(float chance) const {
+    if (!std::isfinite(chance)) return 0.0;
     const int b = chance_bin(chance);
     const double c = std::clamp((double) chance, 0.0, 1.0);
     return (c_ok_[b] + kChancePriorN * c) / (c_n_[b] + kChancePriorN);
@@ -232,6 +234,7 @@ void DraftPolicy::observe_chances(const float* chance, int t, int accepted) {
     // drafts after it were never tested
     const int tested = std::min(t - 1, accepted + 1);
     for (int i = 0; i < tested; ++i) {
+        if (!std::isfinite(chance[i])) continue;
         const int b = chance_bin(chance[i]);
         c_ok_[b] = kChanceDecay * c_ok_[b] + (i < accepted ? 1.0 : 0.0);
         c_n_[b] = kChanceDecay * c_n_[b] + 1.0;

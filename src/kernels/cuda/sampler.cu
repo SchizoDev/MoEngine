@@ -440,7 +440,7 @@ __device__ __forceinline__ int tail_list_filters(float* x, int* ids, int k, int 
         softmax_into(n_keep);
         if (lane == 0) {
             double entropy = 0.0;
-            for (int i = 0; i < n_keep; ++i) entropy += -(double) scr[i] * ::log((double) scr[i]);
+            for (int i = 0; i < n_keep; ++i) { const double q = (double) scr[i]; if (q > 0.0) entropy += -q * ::log(q); }
             float score[64];
             int idx[64];
             for (int i = 0; i < n_keep; ++i) {
@@ -493,12 +493,13 @@ __device__ __forceinline__ int tail_xtc(float* x, int* ids, int n_keep, const Sa
     for (int i = lane; i < n_keep; i += 32) scr[i] = scr[i] / sum;
     __syncwarp();
     if (lane == 0) {
-        int pos_last = 0;
+        int cut = 0;
         for (int i = 0; i < n_keep; ++i)
-            if ((float) scr[i] >= p.xtc_thresh) pos_last = i; else break;
-        if (n_keep - pos_last >= p.min_keep && pos_last > 0) {
-            for (int i = 0; i < n_keep - pos_last; ++i) { x[i] = x[i + pos_last]; ids[i] = ids[i + pos_last]; }
-            n_keep -= pos_last;
+            if ((float) scr[i] >= p.xtc_thresh) cut = i + 1; else break;
+        const int min_k = p.min_keep > 1 ? p.min_keep : 1;
+        if (n_keep - cut >= min_k && cut > 0) {
+            for (int i = 0; i < n_keep - cut; ++i) { x[i] = x[i + cut]; ids[i] = ids[i + cut]; }
+            n_keep -= cut;
         }
     }
     n_keep = __shfl_sync(kFullMask, n_keep, 0);
@@ -529,12 +530,15 @@ __device__ __forceinline__ void tail_temp_stage(float* x, int n_keep, const Samp
         if (lane == 0)
             for (int i = 0; i < n_keep; ++i) {
                 const double q = scr[i] / sum;
-                entropy -= q * ::log(q);
+                if (q > 0.0) entropy -= q * ::log(q);
             }
         entropy = __shfl_sync(kFullMask, entropy, 0);
-        const float normalized = (float) entropy / logf((float) n_keep);   // max_entropy = -log(1/n_keep)
-        const float dyn = p.dyna_low + (p.dyna_high - p.dyna_low) * powf(normalized, p.dyna_exp);
-        scale = 1.0f / fmaxf(dyn, 1e-6f);
+        if (isfinite(entropy) && isfinite(sum) && sum > 0.0) {
+            const float raw = (float) entropy / logf((float) n_keep);   // max_entropy = -log(1/n_keep)
+            const float normalized = fminf(fmaxf(raw, 0.0f), 1.0f);
+            const float dyn = p.dyna_low + (p.dyna_high - p.dyna_low) * powf(normalized, p.dyna_exp);
+            scale = 1.0f / fmaxf(dyn, 1e-6f);
+        }
     }
     if (scale != 1.0f)
         for (int i = 0; i < n_keep; ++i) x[i] *= scale;
@@ -566,7 +570,7 @@ __device__ void sampled_tail_warp(int* sel_ids, float* sel_logit, int k, const S
     if (p.top_p < 1.0f) {
         float mx = sel_logit[0];
         for (int i = 1; i < n_keep; ++i) mx = fmaxf(mx, sel_logit[i]);
-        for (int i = lane; i < n_keep; ++i) ex[i] = exp((double) sel_logit[i] - (double) mx);
+        for (int i = lane; i < n_keep; i += 32) ex[i] = exp((double) sel_logit[i] - (double) mx);
         __syncwarp();
         double sum = 0.0;
         if (lane == 0)
@@ -591,7 +595,8 @@ __device__ void sampled_tail_warp(int* sel_ids, float* sel_logit, int k, const S
    // min_p on top_p's survivors (every lane, the same float arithmetic)
     if (p.min_p > 0.0f) {
         const float thresh = sel_logit[0] + logf(p.min_p);
-        for (int i = 0; i < n_keep; ++i)
+        const int min_k = p.min_keep > 1 ? p.min_keep : 1;
+        for (int i = min_k; i < n_keep; ++i)
             if (sel_logit[i] < thresh) { n_keep = i; break; }
     }
     tail_temp_stage(sel_logit, n_keep, p, ex);          // koboldcpp's xtc reads the temperatures' probabilities
@@ -1362,15 +1367,26 @@ int2* split_scratch(void* stream, size_t entries, unsigned** done) {
         size_t failed;                       // the smallest size cudaMalloc refused (0: none)
         unsigned* done;                      // the one-launch split's per-row block counters, zero between launches
     };
+    struct RetiredBuf { int device; int2* ptr; cudaEvent_t ev; };
     static std::mutex mu;
     static std::vector<Slot> slots;
-    static std::vector<int2*> retired;
+    static std::vector<RetiredBuf> retired;
     int device = 0;
     if (cudaGetDevice(&device) != cudaSuccess) {
         (void) cudaGetLastError();
         return nullptr;
     }
     std::lock_guard<std::mutex> lock(mu);
+    for (size_t i = 0; i < retired.size(); ) {
+        if (retired[i].device == device && cudaEventQuery(retired[i].ev) == cudaSuccess) {
+            cudaEventDestroy(retired[i].ev);
+            cudaFree(retired[i].ptr);
+            retired[i] = retired.back();
+            retired.pop_back();
+        } else {
+            ++i;
+        }
+    }
     Slot* slot = nullptr;
     for (Slot& s : slots)
         if (s.device == device && s.stream == stream) slot = &s;
@@ -1405,7 +1421,17 @@ int2* split_scratch(void* stream, size_t entries, unsigned** done) {
             return nullptr;
         }
     }
-    if (slot->ptr != nullptr) retired.push_back(slot->ptr);
+    if (slot->ptr != nullptr) {
+        cudaEvent_t ev = nullptr;
+        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess &&
+            cudaEventRecord(ev, (cudaStream_t) stream) == cudaSuccess) {
+            retired.push_back({device, slot->ptr, ev});
+        } else {
+            (void) cudaGetLastError();
+            if (ev != nullptr) cudaEventDestroy(ev);
+            cudaFree(slot->ptr);
+        }
+    }
     slot->ptr = ptr;
     slot->entries = want;
     return ptr;
@@ -1885,15 +1911,26 @@ bool wide_buffers(void* stream, int n_vocab, WideBuffers& out) {
         cudaEvent_t done;
         void* last;          // the stream of the last pass (nullptr: none yet)
     };
+    struct RetiredWide { int device; void* ptr; cudaEvent_t ev; };
     static std::mutex mu;
     static std::vector<Slot> slots;
-    static std::vector<void*> retired;
+    static std::vector<RetiredWide> retired;
     int device = 0;
     if (cudaGetDevice(&device) != cudaSuccess) {
         (void) cudaGetLastError();
         return false;
     }
     std::lock_guard<std::mutex> lock(mu);
+    for (size_t i = 0; i < retired.size(); ) {
+        if (retired[i].device == device && cudaEventQuery(retired[i].ev) == cudaSuccess) {
+            cudaEventDestroy(retired[i].ev);
+            cudaFree(retired[i].ptr);
+            retired[i] = retired.back();
+            retired.pop_back();
+        } else {
+            ++i;
+        }
+    }
     Slot* slot = nullptr;
     for (Slot& s : slots)
         if (s.device == device) slot = &s;
@@ -1917,7 +1954,17 @@ bool wide_buffers(void* stream, int n_vocab, WideBuffers& out) {
             (void) cudaGetLastError();
             return false;
         }
-        if (slot->base != nullptr) retired.push_back(slot->base);
+        if (slot->base != nullptr) {
+            cudaEvent_t ev = nullptr;
+            if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess &&
+                cudaEventRecord(ev, (cudaStream_t) stream) == cudaSuccess) {
+                retired.push_back({device, slot->base, ev});
+            } else {
+                (void) cudaGetLastError();
+                if (ev != nullptr) cudaEventDestroy(ev);
+                cudaFree(slot->base);
+            }
+        }
         slot->base = base;
         slot->n_vocab = n_vocab;
     }
@@ -2169,7 +2216,6 @@ void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca
         moengine::log::error("moengine", "sample_tokens launch: %s", cudaGetErrorString(e));
         return;
     }
-    if (stream == nullptr) cudaDeviceSynchronize();
 }
 
 }  // namespace
