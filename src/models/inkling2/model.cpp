@@ -685,12 +685,13 @@ model::Result InklingModel::attach(const model::LoadRequest& req,
     };
 
     if (max_fp4_slots > 0) {
-        const uint64_t va_bytes = align_up(full_fp4_bytes, core::kElasticExpertExtentStep);
-        if (!nvfp4_vram_.open(va_bytes, err)) {
+        const uint64_t fp4_ext = direct_nvfp4_extent_step(meta_);
+        const uint64_t va_bytes = align_up(full_fp4_bytes, fp4_ext);
+        if (!nvfp4_vram_.open(va_bytes, err, /*step_granules=*/1)) {
             return {model::Status::Error, "inkling2: NVFP4 VMM open failed: " + err};
         }
         if (want_fp4 > 0) {
-            core::ensure_chunked_vram(nvfp4_vram_, want_fp4, vram_reserve_, err);
+            core::ensure_chunked_vram(nvfp4_vram_, want_fp4, vram_reserve_, err, fp4_ext);
         }
         const int active_slots = static_cast<int>(nvfp4_vram_.backed() / nvfp4_blob_bytes_);
         const int min_slots = std::min(active_slots,
@@ -702,7 +703,7 @@ model::Result InklingModel::attach(const model::LoadRequest& req,
             .min_slots = min_slots,
             .num_moe_layers = meta_.n_nvfp4_layers,
             .num_experts = meta_.n_routed_experts,
-            .extent_step = core::kElasticExpertExtentStep,
+            .extent_step = fp4_ext,
             .allocate_device_table = true,
         });
         nvfp4_cache_.set_drain_hook(drain_cb);
@@ -713,12 +714,13 @@ model::Result InklingModel::attach(const model::LoadRequest& req,
     }
 
     if (max_mx8_slots > 0) {
-        const uint64_t va_bytes = align_up(full_mx8_bytes, core::kElasticExpertExtentStep);
-        if (!mxfp8_vram_.open(va_bytes, err)) {
+        const uint64_t mx8_ext = direct_mxfp8_extent_step(meta_);
+        const uint64_t va_bytes = align_up(full_mx8_bytes, mx8_ext);
+        if (!mxfp8_vram_.open(va_bytes, err, /*step_granules=*/1)) {
             return {model::Status::Error, "inkling2: MXFP8 VMM open failed: " + err};
         }
         if (want_mx8 > 0) {
-            core::ensure_chunked_vram(mxfp8_vram_, want_mx8, vram_reserve_, err);
+            core::ensure_chunked_vram(mxfp8_vram_, want_mx8, vram_reserve_, err, mx8_ext);
         }
         const int active_slots = static_cast<int>(mxfp8_vram_.backed() / mxfp8_blob_bytes_);
         const int min_slots = std::min(active_slots,
@@ -730,7 +732,7 @@ model::Result InklingModel::attach(const model::LoadRequest& req,
             .min_slots = min_slots,
             .num_moe_layers = meta_.n_mxfp8_layers,
             .num_experts = meta_.n_routed_experts,
-            .extent_step = core::kElasticExpertExtentStep,
+            .extent_step = mx8_ext,
             .allocate_device_table = true,
         });
         mxfp8_cache_.set_drain_hook(drain_cb);

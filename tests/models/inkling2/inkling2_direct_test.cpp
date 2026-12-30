@@ -185,13 +185,16 @@ void test_meta_full_schedule() {
     CHECK(m.walk[42].layer == 18 && !m.walk[42].is_core && m.walk[42].pass == 0 && !m.walk[42].has_messages, "visit 42 coda start");
     CHECK(m.walk[47].layer == 23 && !m.walk[47].is_local && m.walk[47].num_blocks_after == 4, "visit 47 coda end");
 
-    // Verify blob byte alignment & sizes (1152 ff, 2304 hidden).
+    // Verify TMA-safe VMM slot stride & extent divisibility (no expert blob ever straddles a cuMemMap boundary).
     const uint64_t nv_blob = direct_nvfp4_blob_bytes(m);
+    const uint64_t nv_ext = direct_nvfp4_extent_step(m);
     const uint64_t nv_tail = direct_nvfp4_tail_offset(m);
-    CHECK(nv_blob % 144 == 0 && nv_tail + 16 <= nv_blob, "nvfp4 blob=%llu tail=%llu",
-          (unsigned long long) nv_blob, (unsigned long long) nv_tail);
+    CHECK(nv_blob % 128 == 0 && nv_ext % nv_blob == 0 && nv_tail + 16 <= nv_blob, "nvfp4 blob=%llu ext=%llu tail=%llu",
+          (unsigned long long) nv_blob, (unsigned long long) nv_ext, (unsigned long long) nv_tail);
     const uint64_t mx_blob = direct_mxfp8_blob_bytes(m);
-    CHECK(mx_blob % 16 == 0 && mx_blob > 0, "mxfp8 blob=%llu", (unsigned long long) mx_blob);
+    const uint64_t mx_ext = direct_mxfp8_extent_step(m);
+    CHECK(mx_blob % 128 == 0 && mx_ext % mx_blob == 0 && mx_blob > 0, "mxfp8 blob=%llu ext=%llu",
+          (unsigned long long) mx_blob, (unsigned long long) mx_ext);
 
     // Reject wrong model_type.
     TempDir bad("meta_bad");

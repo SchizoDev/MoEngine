@@ -268,6 +268,44 @@ bool repack_mxfp8_layer_expert(const st::ShardIndex& index, int layer, int exper
     return true;
 }
 
+// Blackwell TMA (`cp.async.bulk` in native_gu_stream_kernel / native_down_stream_kernel) cannot span
+// two distinct `cuMemMap` physical VMM allocations. Choose a 128-byte-aligned slot stride that divides
+// a 2 MiB-granular VMM extent step (32..80 MiB) evenly with minimal padding (~2%) so no expert blob
+// ever straddles an extent boundary even under elastic shrink/regrow.
+void tma_safe_slot_and_extent(uint64_t raw_bytes, uint64_t& out_slot, uint64_t& out_extent) {
+    constexpr uint64_t kGran = 2ull << 20;
+    if (raw_bytes < (1ull << 20)) {
+        out_slot = round_up_u64(raw_bytes, 128ull);
+        out_extent = 32ull << 20;
+        return;
+    }
+    uint64_t best_slot = 0;
+    uint64_t best_ext = 0;
+    uint64_t best_waste = UINT64_MAX;
+    for (uint64_t m = 16; m <= 40; ++m) {
+        const uint64_t ext = m * kGran;
+        const uint64_t max_k = ext / raw_bytes;
+        for (uint64_t k = max_k; k >= 1; --k) {
+            if ((ext % k) != 0) continue;
+            const uint64_t slot = ext / k;
+            if (slot < raw_bytes || (slot % 128ull) != 0) continue;
+            const uint64_t waste = slot - raw_bytes;
+            if (waste < best_waste || (waste == best_waste && ext < best_ext)) {
+                best_waste = waste;
+                best_slot = slot;
+                best_ext = ext;
+            }
+            break;
+        }
+    }
+    if (best_slot == 0) {
+        best_slot = round_up_u64(raw_bytes, kGran);
+        best_ext = std::max<uint64_t>(32ull << 20, best_slot);
+    }
+    out_slot = best_slot;
+    out_extent = best_ext;
+}
+
 }  // namespace
 
 uint64_t direct_nvfp4_tail_offset(const Inkling2Meta& meta) {
@@ -277,8 +315,17 @@ uint64_t direct_nvfp4_tail_offset(const Inkling2Meta& meta) {
 }
 
 uint64_t direct_nvfp4_blob_bytes(const Inkling2Meta& meta) {
-    // Round up to multiple of 144 B (whole 36 B NVFP4 blocks, 16 B aligned — matches native_expert_stride(40, ...)).
-    return round_up_u64(direct_nvfp4_tail_offset(meta) + 16ull, 144ull);
+    const uint64_t raw = round_up_u64(direct_nvfp4_tail_offset(meta) + 16ull, 144ull);
+    uint64_t slot = 0, ext = 0;
+    tma_safe_slot_and_extent(raw, slot, ext);
+    return slot;
+}
+
+uint64_t direct_nvfp4_extent_step(const Inkling2Meta& meta) {
+    const uint64_t raw = round_up_u64(direct_nvfp4_tail_offset(meta) + 16ull, 144ull);
+    uint64_t slot = 0, ext = 0;
+    tma_safe_slot_and_extent(raw, slot, ext);
+    return ext;
 }
 
 uint64_t direct_nvfp4_layer_bytes(const Inkling2Meta& meta) {
@@ -300,8 +347,19 @@ std::vector<uint64_t> direct_nvfp4_layer_bounds(const Inkling2Meta& meta) {
 uint64_t direct_mxfp8_blob_bytes(const Inkling2Meta& meta) {
     const uint64_t gu = static_cast<uint64_t>(meta.intermediate_size) * st::mxfp8_row_bytes(meta.hidden_size);
     const uint64_t dn = static_cast<uint64_t>(meta.hidden_size) * st::mxfp8_row_bytes(meta.intermediate_size);
-    // Round up to lcm(132, 16) = 528 B so every blob starts on whole 132 B MXFP8 blocks and 16 B boundary.
-    return round_up_u64(2ull * gu + dn, 528ull);
+    const uint64_t raw = round_up_u64(2ull * gu + dn, 528ull);
+    uint64_t slot = 0, ext = 0;
+    tma_safe_slot_and_extent(raw, slot, ext);
+    return slot;
+}
+
+uint64_t direct_mxfp8_extent_step(const Inkling2Meta& meta) {
+    const uint64_t gu = static_cast<uint64_t>(meta.intermediate_size) * st::mxfp8_row_bytes(meta.hidden_size);
+    const uint64_t dn = static_cast<uint64_t>(meta.hidden_size) * st::mxfp8_row_bytes(meta.intermediate_size);
+    const uint64_t raw = round_up_u64(2ull * gu + dn, 528ull);
+    uint64_t slot = 0, ext = 0;
+    tma_safe_slot_and_extent(raw, slot, ext);
+    return ext;
 }
 
 uint64_t direct_mxfp8_layer_bytes(const Inkling2Meta& meta) {

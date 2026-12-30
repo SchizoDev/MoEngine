@@ -38,11 +38,13 @@ struct DirectExpertsReport {
 /// - MXFP8 (type 46): [gate | up | down], 132 B per 128 values, rounded up to 16 B alignment.
 uint64_t direct_nvfp4_tail_offset(const Inkling2Meta& meta);
 uint64_t direct_nvfp4_blob_bytes(const Inkling2Meta& meta);
+uint64_t direct_nvfp4_extent_step(const Inkling2Meta& meta);
 uint64_t direct_nvfp4_layer_bytes(const Inkling2Meta& meta);
 uint64_t direct_nvfp4_arena_bytes(const Inkling2Meta& meta);
 std::vector<uint64_t> direct_nvfp4_layer_bounds(const Inkling2Meta& meta);
 
 uint64_t direct_mxfp8_blob_bytes(const Inkling2Meta& meta);
+uint64_t direct_mxfp8_extent_step(const Inkling2Meta& meta);
 uint64_t direct_mxfp8_layer_bytes(const Inkling2Meta& meta);
 uint64_t direct_mxfp8_arena_bytes(const Inkling2Meta& meta);
 std::vector<uint64_t> direct_mxfp8_layer_bounds(const Inkling2Meta& meta);
