@@ -925,11 +925,16 @@ for line in sys.stdin:
     //     and single-file model paths with --vision-dir must resolve tokenizer + chat_template from vision_dir.
     {
         const std::string tdir = "/tmp/moengine_issue3_tok_dir";
+        const std::string tmock = "/tmp/moengine_issue3_mock.py";
         std::error_code ec;
         std::filesystem::remove_all(tdir, ec);
         std::filesystem::create_directories(tdir, ec);
         {
-            // Minimal valid HF BPE tokenizer.json with full 256 byte-level alphabet + one merge + special tokens
+            std::ofstream cf(tdir + "/config.json");
+            cf << R"({"vocab_size":258})";
+        }
+        {
+            // Minimal valid HF BPE tokenizer.json with full 256 byte-level alphabet + special tokens
             std::ofstream tf(tdir + "/tokenizer.json");
             tf << R"({"version":"1.0","added_tokens":[{"id":256,"content":"<|start|>","special":true},{"id":257,"content":"<|message|>","special":true}],"model":{"type":"BPE","vocab":{)";
             auto byte_char = [](int b) -> std::string {
@@ -969,19 +974,38 @@ for line in sys.stdin:
             std::ofstream jf(tdir + "/chat_template.jinja");
             jf << "<|start|>user<|message|>{{ messages[0].content }}<|start|>assistant";
         }
+        {
+            std::ofstream mf(tmock);
+            mf << "import sys\nsys.stdout.write('INFO context=4096 batch_slots=1 text_prompt=1\\nREADY 4096\\n')\nsys.stdout.flush()\n"
+                  "for line in sys.stdin:\n    if line.strip() == 'QUIT': break\n";
+        }
         EngineStartOptions topts;
         topts.served_model_name = "mock-real-bpe";
         topts.model_path = "/tmp/nonexistent-single-file-model.gguf";
         topts.extra_engine_args = {"--vision-dir", tdir};
-        topts.override_argv = {"/usr/bin/python3", "-u", mock_path};
+        topts.override_argv = {"/usr/bin/python3", "-u", tmock};
         EngineClient tok_eng;
         std::string terr;
         CHECK(tok_eng.start(topts, terr, 10000), "real-bpe EngineClient::start: %s", terr.c_str());
         CHECK(tok_eng.dialect() == DialectKind::AddressedAtem, "single-file --vision-dir dialect detected as addressed_atem");
         std::vector<int32_t> ids;
-        CHECK(tok_eng.encode_text("hello world", true, ids, terr) && !ids.empty(),
-              "real-bpe encode_text succeeds without SIGSEGV: %s", terr.c_str());
+        CHECK(tok_eng.encode_text("<|start|>hello world", true, ids, terr) && !ids.empty() && ids[0] == 256,
+              "real-bpe encode_text succeeds with special token + BPE without SIGSEGV: %s", terr.c_str());
+        HttpServerConfig thcfg;
+        thcfg.host = "127.0.0.1";
+        thcfg.port = 0;
+        CHECK(build_security_policy("127.0.0.1", "", {}, {}, thcfg.security, terr), "real-bpe policy");
+        HttpServer tsrv(tok_eng, thcfg);
+        CHECK(tsrv.start(terr), "real-bpe server start: %s", terr.c_str());
+        const std::string tbody = R"({"content":"<|start|>hello world"})";
+        auto tr = http_exchange(tsrv.bound_port(),
+                                "POST /tokenize HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: " +
+                                    std::to_string(tbody.size()) + "\r\n\r\n" + tbody);
+        CHECK(tr.status == 200 && tr.body.find("[256,") != std::string::npos,
+              "HTTP POST /tokenize with real BPE tokenizer: status=%d body=%s", tr.status, tr.body.c_str());
+        tsrv.stop();
         tok_eng.stop();
+        (void) std::remove(tmock.c_str());
         std::filesystem::remove_all(tdir, ec);
     }
 
