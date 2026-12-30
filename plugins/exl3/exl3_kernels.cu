@@ -225,7 +225,10 @@ void had_pre_scale_kernel(const float* __restrict__ x_in, int32_t ld_x,
     const int idx = base_k + lane_id * 4;
     float h0 = 0.0f, h1 = 0.0f, h2 = 0.0f, h3 = 0.0f;
     const float* row = x_in + static_cast<size_t>(t) * static_cast<size_t>(ld_x);
-    if ((ld_x & 3) == 0 && idx + 3 < k_in) {
+    const bool aligned_vec =
+        ((reinterpret_cast<uintptr_t>(row + idx) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(suh + idx) & 7u) == 0u);
+    if (aligned_vec && idx + 3 < k_in) {
         const float4 xv = *reinterpret_cast<const float4*>(row + idx);
         const uint2  sv = *reinterpret_cast<const uint2*>(suh + idx);
         const __half2 s01 = *reinterpret_cast<const __half2*>(&sv.x);
@@ -1131,6 +1134,10 @@ GpuContext* create_context() {
 void destroy_context(GpuContext* ctx) {
     if (ctx == nullptr) return;
     if (ctx->cublas != nullptr) {
+        cudaStream_t s = nullptr;
+        if (cublasGetStream(ctx->cublas, &s) == CUBLAS_STATUS_SUCCESS) {
+            (void) cudaStreamSynchronize(s);
+        }
         cublasDestroy(ctx->cublas);
         ctx->cublas = nullptr;
     }
@@ -1169,7 +1176,9 @@ int reconstruct_f16(const BoundExl3Mat& mat,
                     void* out_f16, cudaStream_t stream) {
     if (mat.dev_base == nullptr || out_f16 == nullptr || n_tiles <= 0 || (n_tiles & 7) != 0) return -1;
     const Exl3BlobHeader& h = mat.hdr;
-    if (!valid_bitrate(h.k_bits, h.half_k)) return -1;
+    if (h.magic != 0x43335845u || h.k_pad <= 0 || h.n_pad <= 0 ||
+        n_tile_off < 0 || n_tile_off + n_tiles > h.n_pad / 16 ||
+        !valid_bitrate(h.k_bits, h.half_k)) return -1;
     const auto* base = static_cast<const uint8_t*>(mat.dev_base);
     const auto* trellis = reinterpret_cast<const uint16_t*>(base + h.trellis_off);
     const int32_t k_tiles = h.k_pad / 16;
@@ -1192,7 +1201,10 @@ int linear_f32(GpuContext* ctx,
                cudaStream_t stream) {
     if (ctx == nullptr || mat.dev_base == nullptr || x_dev == nullptr || y_dev == nullptr || n_tokens <= 0) return -1;
     const Exl3BlobHeader& h = mat.hdr;
-    if (!valid_bitrate(h.k_bits, h.half_k) || (h.k_pad & 127) != 0 || (h.n_pad & 127) != 0) return -1;
+    if (h.magic != 0x43335845u || h.k_pad <= 0 || h.n_pad <= 0 ||
+        h.k_in <= 0 || h.n_out <= 0 || h.k_in > h.k_pad || h.n_out > h.n_pad ||
+        ld_x < h.k_in || ld_y < h.n_out ||
+        !valid_bitrate(h.k_bits, h.half_k) || (h.k_pad & 127) != 0 || (h.n_pad & 127) != 0) return -1;
 
     const auto* base    = static_cast<const uint8_t*>(mat.dev_base);
     const auto* trellis = reinterpret_cast<const uint16_t*>(base + h.trellis_off);
@@ -1288,7 +1300,8 @@ int linear_f32(GpuContext* ctx,
     // ---- Regime 3: Prefill Single-Pass Weight Reconstruct + cuBLAS FP16 Tensor Core GEMM (T > 32) ----
     // Decode every trellis weight tile ONCE (n_off outer) and run fat cuBLAS Tensor Core GEMMs across all tokens!
     if (ctx->cublas == nullptr) {
-        if (warmup_context(ctx, stream) != 0) return -1;
+        // Refuse lazy cublasCreate() during execution to stay CUDA-graph-capture safe (R4-16).
+        return -1;
     } else if (cublasSetStream(ctx->cublas, stream) != CUBLAS_STATUS_SUCCESS) {
         return -1;
     }
@@ -1408,6 +1421,7 @@ int linear_f32(GpuContext* ctx,
             const dim3 post_grid(static_cast<unsigned>((n_blk128 + 3) / 4), static_cast<unsigned>(t_cur), 1u);
             had_post_slice_kernel<<<post_grid, 128, 0, stream>>>(
                 y_had_f32, n_cur, svh, y_slice, ld_y, n_off, h.n_out, t_cur);
+            if (cudaGetLastError() != cudaSuccess) return -1;
         }
     }
     return 0;

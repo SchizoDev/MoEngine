@@ -7,12 +7,15 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <new>
 #include <set>
@@ -193,7 +196,9 @@ struct JsonCursor {
         if (p >= s.size() || !std::isdigit(static_cast<unsigned char>(s[p]))) return false;
         uint64_t v = 0;
         while (p < s.size() && std::isdigit(static_cast<unsigned char>(s[p]))) {
-            v = v * 10u + static_cast<uint64_t>(s[p++] - '0');
+            const uint64_t d = static_cast<uint64_t>(s[p++] - '0');
+            if (v > (std::numeric_limits<uint64_t>::max() - d) / 10u) return false;
+            v = v * 10u + d;
         }
         out = v;
         return true;
@@ -235,13 +240,20 @@ struct JsonCursor {
 };
 
 bool scan_safetensors_shard(const fs::path& shard_path, std::map<std::string, RawStEntry>& out, std::string& err) {
+    std::error_code ec;
+    const uint64_t file_size = fs::file_size(shard_path, ec);
+    if (ec || file_size < 8ull) {
+        err = "exl3: invalid safetensors shard size in " + shard_path.string();
+        return false;
+    }
     std::ifstream f(shard_path, std::ios::binary);
     if (!f) {
         err = "exl3: cannot open safetensors shard " + shard_path.string();
         return false;
     }
     uint64_t hdr_len = 0;
-    if (!f.read(reinterpret_cast<char*>(&hdr_len), 8) || hdr_len == 0 || hdr_len > (256ull << 20)) {
+    if (!f.read(reinterpret_cast<char*>(&hdr_len), 8) || hdr_len == 0 ||
+        hdr_len > (256ull << 20) || hdr_len > file_size - 8ull) {
         err = "exl3: invalid safetensors header length in " + shard_path.string();
         return false;
     }
@@ -302,7 +314,9 @@ bool scan_safetensors_shard(const fs::path& shard_path, std::map<std::string, Ra
                     break;
                 }
             }
-            if (!got_offsets || off_end < off_beg) {
+            if (!got_offsets || off_end < off_beg ||
+                off_beg > file_size - data_base ||
+                off_end - off_beg > (file_size - data_base) - off_beg) {
                 err = "exl3: invalid data_offsets for " + name;
                 return false;
             }
@@ -388,27 +402,58 @@ bool parse_manifest_line(const std::string& line, const fs::path& root, int32_t 
         i = j;
     }
     if (tok.empty()) return false;
+    auto safe_rel = [&](const std::string& rel, fs::path& dst) -> bool {
+        fs::path p(rel);
+        if (rel.empty() || p.is_absolute()) return false;
+        for (const auto& part : p) {
+            if (part == "..") return false;
+        }
+        dst = (root / p).lexically_normal();
+        return true;
+    };
+    auto parse_u64_strict = [](const std::string& s, uint64_t& dst) -> bool {
+        if (s.empty() || s[0] == '-' || s[0] == '+') return false;
+        errno = 0;
+        char* end = nullptr;
+        unsigned long long v = std::strtoull(s.c_str(), &end, 10);
+        if (errno != 0 || end == s.c_str() || *end != '\0') return false;
+        dst = static_cast<uint64_t>(v);
+        return true;
+    };
+    auto parse_i32_strict = [](const std::string& s, int32_t& dst) -> bool {
+        if (s.empty()) return false;
+        errno = 0;
+        char* end = nullptr;
+        long v = std::strtol(s.c_str(), &end, 10);
+        if (errno != 0 || end == s.c_str() || *end != '\0' ||
+            v < std::numeric_limits<int32_t>::min() || v > std::numeric_limits<int32_t>::max()) return false;
+        dst = static_cast<int32_t>(v);
+        return true;
+    };
     if (tok[0] == "tensor" && tok.size() >= 5) {
         out.name = tok[1];
-        out.file = root / tok[2];
-        out.offset = std::strtoull(tok[3].c_str(), nullptr, 10);
-        out.byte_size = std::strtoull(tok[4].c_str(), nullptr, 10);
-        out.k2 = tok.size() >= 6 ? static_cast<int32_t>(std::strtol(tok[5].c_str(), nullptr, 10)) : default_k2;
-        out.in_dim = tok.size() >= 7 ? static_cast<int32_t>(std::strtol(tok[6].c_str(), nullptr, 10)) : 0;
-        out.out_dim = tok.size() >= 8 ? static_cast<int32_t>(std::strtol(tok[7].c_str(), nullptr, 10)) : 0;
+        if (!safe_rel(tok[2], out.file)) return false;
+        if (!parse_u64_strict(tok[3], out.offset) || !parse_u64_strict(tok[4], out.byte_size)) return false;
+        out.k2 = default_k2;
+        if (tok.size() >= 6 && !parse_i32_strict(tok[5], out.k2)) return false;
+        out.in_dim = 0;
+        if (tok.size() >= 7 && !parse_i32_strict(tok[6], out.in_dim)) return false;
+        out.out_dim = 0;
+        if (tok.size() >= 8 && !parse_i32_strict(tok[7], out.out_dim)) return false;
         out.engine_fmt = ENGINE_FMT_OPAQUE;
         return exl3_k2_valid(out.k2);
     }
     if (tok[0] == "expert" && tok.size() >= 6) {
-        layer = static_cast<int32_t>(std::strtol(tok[1].c_str(), nullptr, 10));
-        expert = static_cast<int32_t>(std::strtol(tok[2].c_str(), nullptr, 10));
+        if (!parse_i32_strict(tok[1], layer) || !parse_i32_strict(tok[2], expert)) return false;
         out.name = "layers." + std::to_string(layer) + ".experts." + std::to_string(expert);
-        out.file = root / tok[3];
-        out.offset = std::strtoull(tok[4].c_str(), nullptr, 10);
-        out.byte_size = std::strtoull(tok[5].c_str(), nullptr, 10);
-        out.k2 = tok.size() >= 7 ? static_cast<int32_t>(std::strtol(tok[6].c_str(), nullptr, 10)) : default_k2;
-        out.in_dim = tok.size() >= 8 ? static_cast<int32_t>(std::strtol(tok[7].c_str(), nullptr, 10)) : 0;
-        out.out_dim = tok.size() >= 9 ? static_cast<int32_t>(std::strtol(tok[8].c_str(), nullptr, 10)) : 0;
+        if (!safe_rel(tok[3], out.file)) return false;
+        if (!parse_u64_strict(tok[4], out.offset) || !parse_u64_strict(tok[5], out.byte_size)) return false;
+        out.k2 = default_k2;
+        if (tok.size() >= 7 && !parse_i32_strict(tok[6], out.k2)) return false;
+        out.in_dim = 0;
+        if (tok.size() >= 8 && !parse_i32_strict(tok[7], out.in_dim)) return false;
+        out.out_dim = 0;
+        if (tok.size() >= 9 && !parse_i32_strict(tok[8], out.out_dim)) return false;
         out.engine_fmt = ENGINE_FMT_OPAQUE;
         return layer >= 0 && expert >= 0 && exl3_k2_valid(out.k2);
     }
@@ -460,6 +505,11 @@ bool load_safetensors_dir(const fs::path& dir, Exl3Repo& repo, std::string& err)
             err = "exl3: unexpected .trellis shape for " + name;
             return false;
         }
+        if (st.shape[0] > (std::numeric_limits<int32_t>::max() / 16) ||
+            st.shape[1] > (std::numeric_limits<int32_t>::max() / 16)) {
+            err = "exl3: trellis dimensions overflow for " + name;
+            return false;
+        }
         const int32_t k_pad = static_cast<int32_t>(st.shape[0] * 16);
         const int32_t n_pad = static_cast<int32_t>(st.shape[1] * 16);
         const uint32_t tile_u16 = static_cast<uint32_t>(st.shape[2]);
@@ -492,9 +542,16 @@ bool load_safetensors_dir(const fs::path& dir, Exl3Repo& repo, std::string& err)
         consumed.insert(prefix + ".svh");
 
         const auto hdr = moengine_exl3_gpu::make_blob_header(k_bits, half_k, cb, k_pad, k_pad, n_pad, n_pad);
-        const uint64_t expected_trellis =
-            static_cast<uint64_t>(st.shape[0]) * static_cast<uint64_t>(st.shape[1]) *
-            static_cast<uint64_t>(tile_u16) * sizeof(uint16_t);
+        const uint64_t s0 = static_cast<uint64_t>(st.shape[0]);
+        const uint64_t s1 = static_cast<uint64_t>(st.shape[1]);
+        const uint64_t tu = static_cast<uint64_t>(tile_u16);
+        if (s0 > std::numeric_limits<uint64_t>::max() / s1 ||
+            (s0 * s1) > std::numeric_limits<uint64_t>::max() / tu ||
+            (s0 * s1 * tu) > std::numeric_limits<uint64_t>::max() / sizeof(uint16_t)) {
+            err = "exl3: trellis byte size overflow for " + prefix;
+            return false;
+        }
+        const uint64_t expected_trellis = s0 * s1 * tu * sizeof(uint16_t);
         if (st.byte_size != expected_trellis ||
             suh_it->second.byte_size != static_cast<uint64_t>(k_pad) * sizeof(uint16_t) ||
             svh_it->second.byte_size != static_cast<uint64_t>(n_pad) * sizeof(uint16_t)) {
@@ -694,8 +751,7 @@ int exl3_warmup(PluginRepoHandle handle, cudaStream_t stream) {
     auto* repo = reinterpret_cast<Exl3Repo*>(handle);
     if (repo == nullptr) return -1;
 #ifdef MOENGINE_EXL3_HAS_CUDA
-    // If there are no CUDA-bound EXL3 projections (e.g., CPU-only unit test), succeed without touching CUDA.
-    if (repo->bound.empty()) return 0;
+    // Ensure GPU context exists before any potential CUDA graph capture (R4-04).
     if (repo->gpu == nullptr) {
         repo->gpu = moengine_exl3_gpu::create_context();
         if (repo->gpu == nullptr) return -1;
@@ -909,8 +965,8 @@ void exl3_moe_cpu(PluginRepoHandle handle, int32_t /*layer*/,
         weights == nullptr || out_f32 == nullptr || n_experts <= 0) {
         return;
     }
-    const auto* x = static_cast<const float*>(act_scratch);
-    const int32_t d = repo->n_embd;
+    (void) weights;
+    bool warned = false;
     for (int32_t e = 0; e < n_experts; ++e) {
         const uint8_t* blob = host_blobs[e];
         if (blob == nullptr) continue;
@@ -919,9 +975,10 @@ void exl3_moe_cpu(PluginRepoHandle handle, int32_t /*layer*/,
         std::memcpy(&magic, blob, 4);
         std::memcpy(&tid, blob + 4, 4);
         if (magic != 0x43335845u || !exl3_k2_valid(tid - kExl3TypeBase)) continue;
-        const auto* scales = reinterpret_cast<const float*>(blob + 8);
-        const float w = weights[e];
-        for (int32_t i = 0; i < d; ++i) out_f32[i] += w * scales[i] * x[i];
+        if (!warned) {
+            std::fprintf(stderr, "exl3: CPU MoE reference path is not implemented; refusing placeholder diagonal multiply\n");
+            warned = true;
+        }
     }
 }
 

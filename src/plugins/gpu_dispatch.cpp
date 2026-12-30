@@ -35,7 +35,22 @@ bool PluginGpuExecutor::init(const FormatPluginVTable* vtable, PluginRepoHandle 
 
 void PluginGpuExecutor::release() {
     if (workspace_ != nullptr) {
-        cudaFree(workspace_);
+        int prev_dev = -1;
+        const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+        cudaPointerAttributes attr{};
+        bool switched = false;
+        if (cudaPointerGetAttributes(&attr, workspace_) == cudaSuccess && attr.device >= 0 &&
+            (!have_prev || attr.device != prev_dev)) {
+            if (cudaSetDevice(attr.device) == cudaSuccess) {
+                switched = true;
+            }
+        }
+        (void) cudaStreamSynchronize(nullptr);
+        (void) cudaFree(workspace_);
+        (void) cudaGetLastError();
+        if (switched && have_prev) {
+            (void) cudaSetDevice(prev_dev);
+        }
         workspace_ = nullptr;
     }
     workspace_bytes_ = 0;
@@ -138,6 +153,11 @@ bool read_plugin_metadata(const FormatPluginVTable* vtable, PluginRepoHandle rep
         return false;
     }
     if (need == 0) return true;
+    constexpr size_t kMaxMetaBytes = 64ull << 20;
+    if (need > kMaxMetaBytes) {
+        err = "plugin metadata value exceeds 64 MiB limit for '" + std::string(key) + "'";
+        return false;
+    }
     out.resize(need);
     size_t got = need;
     rc = vtable->read_metadata(repo, key, out.data(), &got, buf, sizeof(buf));
@@ -145,6 +165,11 @@ bool read_plugin_metadata(const FormatPluginVTable* vtable, PluginRepoHandle rep
         out.clear();
         err = buf[0] != '\0' ? std::string(buf)
                              : ("plugin metadata read failed for '" + std::string(key) + "'");
+        return false;
+    }
+    if (got > need) {
+        out.clear();
+        err = "plugin metadata read exceeded allocated buffer for '" + std::string(key) + "'";
         return false;
     }
     out.resize(got);

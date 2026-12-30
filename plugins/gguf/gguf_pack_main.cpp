@@ -7,6 +7,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <exception>
 #include <cstring>
 #include <string>
 
@@ -49,7 +50,12 @@ int main(int argc, char** argv) {
         } else if (a == "--lora" && i + 1 < argc) {
             lora_path = argv[++i];
         } else if (a == "--lora-scale" && i + 1 < argc) {
-            lora_scale = std::stof(argv[++i]);
+            try {
+                lora_scale = std::stof(argv[++i]);
+            } catch (const std::exception&) {
+                std::fprintf(stderr, "moengine-gguf-pack: invalid --lora-scale '%s'\n", argv[i]);
+                return 2;
+            }
         } else if (!a.empty() && a[0] != '-' && input_path.empty()) {
             input_path = a;
         } else {

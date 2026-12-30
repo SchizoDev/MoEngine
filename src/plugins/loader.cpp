@@ -24,8 +24,8 @@ std::mutex& loaded_libs_mutex() {
 }
 
 std::vector<LoadedSharedLib>& loaded_libs() {
-    static std::vector<LoadedSharedLib> libs;
-    return libs;
+    static auto* libs = new std::vector<LoadedSharedLib>();
+    return *libs;
 }
 
 }  // namespace

@@ -44,8 +44,8 @@ bool open_with_plugin(const FormatPluginVTable* vtable, const std::string& path,
         err = msg[0] != '\0' ? msg : (path + ": format plugin '" + std::string(vtable->name) + "' has no section table");
         return false;
     }
-    if (info.section_count == 0) {
-        err = path + ": format plugin '" + std::string(vtable->name) + "' reports an empty section table";
+    if (info.section_count == 0 || info.section_count > 4096u) {
+        err = path + ": format plugin '" + std::string(vtable->name) + "' reports an invalid section count";
         return false;
     }
     std::vector<PluginSectionInfo> entries(info.section_count);

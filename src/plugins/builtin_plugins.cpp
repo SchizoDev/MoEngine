@@ -30,20 +30,17 @@ PluginRegistry& builtin_plugin_registry();
 namespace moengine::plugins {
 
 void register_builtin_plugins() {
-    static std::once_flag once;
-    std::call_once(once, [] {
-        PluginRegistry& registry = builtin_plugin_registry();
-        (void) registry;
+    PluginRegistry& registry = builtin_plugin_registry();
+    (void) registry;
 #if defined(MOENGINE_HAVE_BUILTIN_PLUGINS_INC)
 #define MOENGINE_BUILT_PLUGIN(name)                                                                         \
     if (const FormatPluginVTable* vtable = moengine_format_plugin_##name(); vtable != nullptr) {            \
         std::string err;                                                                                    \
-        registry.register_plugin(vtable, err);                                                              \
+        if (!registry.find(vtable->name)) registry.register_plugin(vtable, err);                            \
     }
 #include "builtin_plugins.inc"
 #undef MOENGINE_BUILT_PLUGIN
 #endif
-    });
 }
 
 }  // namespace moengine::plugins

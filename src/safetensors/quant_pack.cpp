@@ -34,6 +34,7 @@ constexpr float kE2M1Mid[7] = {0.25f, 0.75f, 1.25f, 1.75f, 2.5f, 3.5f, 5.0f};
 /// Non-negative values -> UE4M3 codes to nearest, an exact tie to the even code, saturating at 448.
 int ue4m3_code(float x) {
     const std::vector<float>& pos = e4m3_pos();
+    if (!std::isfinite(x) || x <= 0.0f) return 0;
     const float v = std::min(x, pos[kE4M3Last]);
     // the first code whose value is at least v, kept inside the table's ends
     int i = (int) (std::lower_bound(pos.begin(), pos.end(), v) - pos.begin());
@@ -60,6 +61,7 @@ uint8_t nib(const uint8_t* codes, int64_t v) { return (uint8_t) ((codes[v / 2] >
 uint16_t f32_to_bf16(float v) {
     uint32_t b;
     std::memcpy(&b, &v, 4);
+    if ((b & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t) ((b >> 16) | 0x0040u);
     const uint32_t lsb = (b >> 16) & 1u;
     return (uint16_t) ((b + 0x7FFFu + lsb) >> 16);
 }
@@ -162,8 +164,13 @@ uint64_t nvfp4_planes_bytes(int64_t rows, int64_t K) {
 }
 
 float nvfp4_planes_encode(const float* w, int64_t rows, int64_t K, uint8_t* out) {
+    if (rows <= 0 || K <= 0 || K % kNvfp4PlanesWidth != 0 ||
+        rows > std::numeric_limits<int64_t>::max() / K) return 1.0f;
     float amax = 0.0f;
-    for (int64_t i = 0; i < rows * K; ++i) amax = std::max(amax, std::fabs(w[i]));
+    const int64_t total = rows * K;
+    for (int64_t i = 0; i < total; ++i) {
+        if (std::isfinite(w[i])) amax = std::max(amax, std::fabs(w[i]));
+    }
     const float gs = amax > 0.0f ? amax / (6.0f * 448.0f) : 1.0f;
     const std::vector<float>& pos = e4m3_pos();
     const uint64_t scale_at = kernels::nvfp4p::scale_offset(rows, K);

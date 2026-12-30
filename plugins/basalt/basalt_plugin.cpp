@@ -274,7 +274,8 @@ private:
             for (;;) {
                 Json child;
                 if (!value(child, depth + 1)) return false;
-                if (v.items.size() < 64) v.items.push_back(std::move(child));
+                if (v.items.size() >= (1u << 20)) return fail("array too large");
+                v.items.push_back(std::move(child));
                 ws();
                 if (p_ < end_ && *p_ == ',') {
                     ++p_;
@@ -737,6 +738,21 @@ bool open_repo(const std::string& path, Repo& repo, std::string& err) {
         }
         repo.sections[s.name] = std::move(s);
     }
+    {
+        std::vector<std::pair<uint64_t, uint64_t>> sranges;
+        sranges.reserve(repo.sections.size());
+        for (const auto& [sname, sec] : repo.sections) {
+            (void) sname;
+            if (sec.bytes > 0) sranges.emplace_back(sec.offset, sec.offset + sec.bytes);
+        }
+        std::sort(sranges.begin(), sranges.end());
+        for (size_t i = 1; i < sranges.size(); ++i) {
+            if (sranges[i - 1].second > sranges[i].first) {
+                err = path + ": overlapping container sections";
+                return false;
+            }
+        }
+    }
     std::string meta_text;
     if (!read_section_text(repo, "meta", meta_text, err)) return false;
     Json meta;
@@ -989,9 +1005,12 @@ int plugin_describe_container(PluginRepoHandle handle, PluginContainerInfo* out_
     out_info->file_bytes = repo->file_bytes;
     out_info->section_count = static_cast<uint32_t>(repo->sections.size());
     if (out_sections == nullptr) return 0;
+    if (capacity < repo->sections.size()) {
+        set_err(err, err_len, "basalt plugin: section buffer capacity too small");
+        return 1;
+    }
     uint32_t i = 0;
     for (const auto& [name, sec] : repo->sections) {
-        if (i >= capacity) break;
         PluginSectionInfo& e = out_sections[i++];
         e = PluginSectionInfo{};
         const size_t n = std::min(name.size(), sizeof e.name - 1);

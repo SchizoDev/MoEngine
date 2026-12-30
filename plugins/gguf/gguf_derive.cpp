@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <map>
 #include <sstream>
 
@@ -32,6 +33,8 @@ constexpr uint32_t kGgufAlign = 32u;
 struct JsonVal {
     enum Kind { kNull, kBool, kNum, kStr, kArr, kObj } kind = kNull;
     bool b = false;
+    bool is_uint = false;
+    uint64_t u = 0;
     double n = 0.0;
     std::string s;
     std::vector<JsonVal> a;
@@ -43,7 +46,15 @@ struct JsonVal {
         return it == o.end() ? nullptr : &it->second;
     }
     std::string str(const std::string& def = "") const { return kind == kStr ? s : def; }
-    int64_t i64(int64_t def = 0) const { return kind == kNum ? static_cast<int64_t>(n) : def; }
+    int64_t i64(int64_t def = 0) const {
+        if (kind != kNum) return def;
+        return is_uint ? static_cast<int64_t>(u) : static_cast<int64_t>(n);
+    }
+    uint64_t u64(uint64_t def = 0) const {
+        if (kind != kNum) return def;
+        if (is_uint) return u;
+        return (n >= 0.0 && std::isfinite(n)) ? static_cast<uint64_t>(n) : def;
+    }
     double f64(double def = 0.0) const { return kind == kNum ? n : def; }
 };
 
@@ -129,20 +140,47 @@ private:
 
     bool parse_num(JsonVal& out) {
         const size_t start = pos_;
-        if (s_[pos_] == '-') ++pos_;
+        const bool neg = (s_[pos_] == '-');
+        if (neg) ++pos_;
+        const size_t digits_start = pos_;
         while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
+        if (pos_ == digits_start) return false;
+        bool is_float = false;
         if (pos_ < s_.size() && s_[pos_] == '.') {
+            is_float = true;
             ++pos_;
             while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
         }
         if (pos_ < s_.size() && (s_[pos_] == 'e' || s_[pos_] == 'E')) {
+            is_float = true;
             ++pos_;
             if (pos_ < s_.size() && (s_[pos_] == '+' || s_[pos_] == '-')) ++pos_;
             while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
         }
+        const std::string tok = s_.substr(start, pos_ - start);
+        if (!neg && !is_float) {
+            uint64_t v = 0;
+            bool fits = true;
+            for (size_t i = digits_start; i < pos_; ++i) {
+                const uint64_t d = static_cast<uint64_t>(s_[i] - '0');
+                if (v > (std::numeric_limits<uint64_t>::max() - d) / 10u) {
+                    fits = false;
+                    break;
+                }
+                v = v * 10u + d;
+            }
+            if (fits) {
+                out.kind = JsonVal::kNum;
+                out.is_uint = true;
+                out.u = v;
+                out.n = static_cast<double>(v);
+                return true;
+            }
+        }
         try {
             out.kind = JsonVal::kNum;
-            out.n = std::stod(s_.substr(start, pos_ - start));
+            out.is_uint = false;
+            out.n = std::stod(tok);
             return true;
         } catch (...) {
             return false;
@@ -277,7 +315,11 @@ bool skip_gguf_val(std::istream& in, uint32_t vtype, std::string* str_out = null
         uint64_t cnt = 0;
         if (!read_u32(in, etype) || !read_u64(in, cnt)) return false;
         if (etype < 13 && kScalarSz[etype] != 0) {
-            in.seekg(static_cast<std::streamoff>(kScalarSz[etype] * cnt), std::ios::cur);
+            const uint64_t elem_sz = static_cast<uint64_t>(kScalarSz[etype]);
+            if (cnt > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max()) / elem_sz) {
+                return false;
+            }
+            in.seekg(static_cast<std::streamoff>(elem_sz * cnt), std::ios::cur);
             return static_cast<bool>(in);
         }
         for (uint64_t i = 0; i < cnt; ++i) {
@@ -363,7 +405,9 @@ bool scan_gguf_header(const std::string& path, GgufScanResult& out, std::string&
         return false;
     }
     if (!read_u64(in, out.n_tensors) || !read_u64(in, out.n_kv)) { err = "truncated GGUF header"; return false; }
-    out.kv_start_offset = static_cast<uint64_t>(in.tellg());
+    const std::streampos kv_beg = in.tellg();
+    if (kv_beg < 0) { err = "failed reading GGUF KV offset"; return false; }
+    out.kv_start_offset = static_cast<uint64_t>(kv_beg);
     out.alignment = kGgufAlign;
     for (uint64_t i = 0; i < out.n_kv; ++i) {
         std::string key;
@@ -376,7 +420,11 @@ bool scan_gguf_header(const std::string& path, GgufScanResult& out, std::string&
         else if (key == "general.name") out.name = sval;
         else if (key == "general.alignment" && uval >= 1 && uval <= 4096) out.alignment = static_cast<uint32_t>(uval);
     }
-    out.kv_end_offset = static_cast<uint64_t>(in.tellg());
+    const std::streampos kv_end = in.tellg();
+    if (kv_end < 0) { err = "failed reading GGUF KV end offset"; return false; }
+    out.kv_end_offset = static_cast<uint64_t>(kv_end);
+    constexpr uint64_t kMaxGgufTensors = 1000000ull;
+    if (out.n_tensors > kMaxGgufTensors) { err = "GGUF tensor count exceeds safety limit"; return false; }
     out.tensors.clear();
     out.tensors.reserve(static_cast<size_t>(out.n_tensors));
     for (uint64_t i = 0; i < out.n_tensors; ++i) {
@@ -392,7 +440,9 @@ bool scan_gguf_header(const std::string& path, GgufScanResult& out, std::string&
         if (!read_u32(in, t.ggml_type) || !read_u64(in, t.rel_offset)) { err = "truncated GGUF tensor tail"; return false; }
         out.tensors.push_back(std::move(t));
     }
-    out.data_start_offset = align_up(static_cast<uint64_t>(in.tellg()), out.alignment);
+    const std::streampos data_pos = in.tellg();
+    if (data_pos < 0) { err = "failed reading GGUF data start offset"; return false; }
+    out.data_start_offset = align_up(static_cast<uint64_t>(data_pos), out.alignment);
     return true;
 }
 
@@ -596,10 +646,24 @@ bool SafetensorsDir::open(const std::string& path, std::string& err) {
         if (!JsonParser(idx_text).parse(idx_json)) { err = "invalid JSON in " + idx_p.string(); return false; }
         const JsonVal* wm = idx_json.get("weight_map");
         if (wm == nullptr || wm->kind != JsonVal::kObj) { err = "missing weight_map in " + idx_p.string(); return false; }
+        std::error_code ec;
+        const fs::path root_canon = fs::canonical(root, ec);
+        if (ec) { err = "cannot canonicalize base_dir: " + path; return false; }
         std::map<std::string, bool> seen;
         for (const auto& kv : wm->o) {
             const std::string sh = kv.second.str();
-            if (!sh.empty() && seen.emplace(sh, true).second) shards.push_back(root / sh);
+            if (sh.empty()) continue;
+            fs::path rel(sh);
+            if (rel.is_absolute()) { err = "weight_map shard path must be relative: " + sh; return false; }
+            for (const auto& part : rel) {
+                if (part == "..") { err = "weight_map shard path escapes base_dir: " + sh; return false; }
+            }
+            const fs::path cand = fs::canonical(root_canon / rel, ec);
+            if (ec) { err = "weight_map shard not found: " + sh; return false; }
+            const auto [it_r, it_c] = std::mismatch(root_canon.begin(), root_canon.end(), cand.begin(), cand.end());
+            (void) it_c;
+            if (it_r != root_canon.end()) { err = "weight_map shard escapes base_dir: " + sh; return false; }
+            if (seen.emplace(cand.string(), true).second) shards.push_back(cand);
         }
     } else if (fs::is_regular_file(root / "model.safetensors")) {
         shards.push_back(root / "model.safetensors");
@@ -612,10 +676,13 @@ bool SafetensorsDir::open(const std::string& path, std::string& err) {
     if (shards.empty()) { err = "no .safetensors shards found in " + path; return false; }
 
     for (const fs::path& sp : shards) {
+        std::error_code fec;
+        const uint64_t shard_size = fs::file_size(sp, fec);
+        if (fec || shard_size < 8ull) { err = "invalid shard size: " + sp.string(); return false; }
         std::ifstream in(sp, std::ios::binary);
         if (!in) { err = "cannot open shard " + sp.string(); return false; }
         uint64_t hdr_len = 0;
-        if (!read_u64(in, hdr_len) || hdr_len == 0 || hdr_len > (128ull << 20)) {
+        if (!read_u64(in, hdr_len) || hdr_len == 0 || hdr_len > (128ull << 20) || hdr_len > shard_size - 8ull) {
             err = "invalid safetensors header length in " + sp.string();
             return false;
         }
@@ -645,9 +712,9 @@ bool SafetensorsDir::open(const std::string& path, std::string& err) {
             e.shard_path = sp.string();
             e.ggml_dtype = ggml_dt;
             for (const auto& dv : sh->a) e.shape.push_back(dv.i64());
-            const uint64_t a = static_cast<uint64_t>(offs->a[0].i64());
-            const uint64_t b = static_cast<uint64_t>(offs->a[1].i64());
-            if (b < a) continue;
+            const uint64_t a = offs->a[0].u64();
+            const uint64_t b = offs->a[1].u64();
+            if (b < a || a > shard_size - base_off || (b - a) > (shard_size - base_off) - a) continue;
             e.data_offset = base_off + a;
             e.byte_size = b - a;
             tensors.emplace(kv.first, std::move(e));
@@ -866,7 +933,8 @@ bool LoraSourceMap::load(const std::string& path, float user_scale, const std::s
             auto& pr = pairs[gname];
             pr.file_path = st_p.string();
             pr.from_gguf = false;
-            const uint64_t o0 = static_cast<uint64_t>(offs->a[0].i64()), o1 = static_cast<uint64_t>(offs->a[1].i64());
+            const uint64_t o0 = offs->a[0].u64(), o1 = offs->a[1].u64();
+            if (o1 < o0 || data_base > std::numeric_limits<uint64_t>::max() - o0) continue;
             if (is_a) {
                 pr.rank = static_cast<int32_t>(sh->a[0].i64()); pr.cols = sh->a[1].i64();
                 pr.a_dtype = dt; pr.a_off = data_base + o0; pr.a_bytes = o1 - o0;
@@ -1118,17 +1186,33 @@ bool load_derived_plan(const std::string& path, bool include_export_synth, Deriv
         }
     } else {
         // Option B: .gguf_hdrs sidecar
+        std::error_code sec;
+        const uint64_t sidecar_size = fs::file_size(path, sec);
+        if (sec || sidecar_size < hdr_blob_base) {
+            err = "invalid .gguf_hdrs file size: " + path;
+            return false;
+        }
+        const uint64_t blob_avail = sidecar_size - hdr_blob_base;
         const JsonVal* tarr = meta.get("tensors");
         if (tarr == nullptr || tarr->kind != JsonVal::kArr) {
             err = "missing tensors array in .gguf_hdrs";
             return false;
         }
+        constexpr size_t kMaxSidecarTensors = 1000000u;
+        if (tarr->a.size() > kMaxSidecarTensors) {
+            err = "sidecar tensor count exceeds safety limit";
+            return false;
+        }
         for (const auto& tv : tarr->a) {
             if (tv.kind != JsonVal::kObj) continue;
             const std::string gname = tv.get("name") ? tv.get("name")->str() : "";
-            uint32_t gtype = static_cast<uint32_t>(tv.get("ggml_type") ? tv.get("ggml_type")->i64() : 0);
-            const uint64_t h_off = static_cast<uint64_t>(tv.get("hdr_offset") ? tv.get("hdr_offset")->i64() : 0);
-            const uint64_t h_len = static_cast<uint64_t>(tv.get("hdr_bytes") ? tv.get("hdr_bytes")->i64() : 0);
+            uint32_t gtype = static_cast<uint32_t>(tv.get("ggml_type") ? tv.get("ggml_type")->u64() : 0);
+            const uint64_t h_off = tv.get("hdr_offset") ? tv.get("hdr_offset")->u64() : 0;
+            const uint64_t h_len = tv.get("hdr_bytes") ? tv.get("hdr_bytes")->u64() : 0;
+            if (h_off > blob_avail || h_len > blob_avail - h_off) {
+                err = "sidecar header span out of bounds for " + gname;
+                return false;
+            }
             const bool is_qn = (gname.find(".attn_q_norm.weight") != std::string::npos);
             const bool is_kn = (gname.find(".attn_k_norm.weight") != std::string::npos);
             if (is_qn || is_kn) {
@@ -1162,13 +1246,20 @@ bool load_derived_plan(const std::string& path, bool include_export_synth, Deriv
                 sp.rows = se.shape[0];
                 sp.cols = se.shape[1];
                 sp.gguf_dims = {sp.cols, sp.rows};
-            } else {
+            } else if (se.shape.size() == 1) {
                 sp.rows = 1;
                 sp.cols = se.shape[0];
                 sp.gguf_dims = {sp.cols};
+            } else {
+                err = "unsupported tensor rank for " + hf;
+                return false;
             }
             const size_t rb = local_row_bytes(gtype, sp.cols);
             if (rb == 0) { err = "unsupported quant type for " + gname; return false; }
+            if (sp.rows > 0 && static_cast<uint64_t>(sp.rows) > std::numeric_limits<uint64_t>::max() / static_cast<uint64_t>(rb)) {
+                err = "quantized byte size overflow for " + gname;
+                return false;
+            }
             sp.quant_bytes = static_cast<uint64_t>(sp.rows) * static_cast<uint64_t>(rb);
             sp.hdr_file_offset = hdr_blob_base + h_off;
             sp.hdr_file_bytes = h_len;
@@ -1185,12 +1276,29 @@ DeriveRunner::~DeriveRunner() { release_gpu(); }
 
 void DeriveRunner::release_gpu() {
 #ifdef MOENGINE_GGUF_HAS_CUDA
-    if (d_src_) { cudaFree(d_src_); d_src_ = nullptr; d_src_cap_ = 0; }
-    if (d_merged_) { cudaFree(d_merged_); d_merged_ = nullptr; d_merged_cap_ = 0; }
-    if (d_lora_a_) { cudaFree(d_lora_a_); d_lora_a_ = nullptr; d_lora_a_cap_ = 0; }
-    if (d_lora_b_) { cudaFree(d_lora_b_); d_lora_b_ = nullptr; d_lora_b_cap_ = 0; }
-    if (d_aux_) { cudaFree(d_aux_); d_aux_ = nullptr; d_aux_cap_ = 0; }
-    if (d_dst_) { cudaFree(d_dst_); d_dst_ = nullptr; d_dst_cap_ = 0; }
+    auto safe_free = [](void*& p, size_t& cap) {
+        if (!p) return;
+        int prev_dev = -1;
+        const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+        cudaPointerAttributes attr{};
+        bool switched = false;
+        if (cudaPointerGetAttributes(&attr, p) == cudaSuccess && attr.device >= 0 &&
+            (!have_prev || attr.device != prev_dev)) {
+            if (cudaSetDevice(attr.device) == cudaSuccess) switched = true;
+        }
+        (void) cudaStreamSynchronize(nullptr);
+        (void) cudaFree(p);
+        (void) cudaGetLastError();
+        if (switched && have_prev) (void) cudaSetDevice(prev_dev);
+        p = nullptr;
+        cap = 0;
+    };
+    safe_free(d_src_, d_src_cap_);
+    safe_free(d_merged_, d_merged_cap_);
+    safe_free(d_lora_a_, d_lora_a_cap_);
+    safe_free(d_lora_b_, d_lora_b_cap_);
+    safe_free(d_aux_, d_aux_cap_);
+    safe_free(d_dst_, d_dst_cap_);
 #endif
     h_src_.clear(); h_src_.shrink_to_fit();
     h_aux_.clear(); h_aux_.shrink_to_fit();
@@ -1232,8 +1340,14 @@ bool DeriveRunner::materialize_tensor(const DerivedPlan& plan, const DerivedTens
             }
             return true;
         }
-        if (spec.ggml_type == 30 && sdt == 30 && shift == 0.0f) {
-            std::memcpy(dst, h_src_.data(), n * 2u);
+        if (spec.ggml_type == 30 && sdt == 30) {
+            if (shift == 0.0f) {
+                std::memcpy(dst, h_src_.data(), n * 2u);
+            } else {
+                const auto* p = reinterpret_cast<const uint16_t*>(h_src_.data());
+                auto* out = static_cast<uint16_t*>(dst);
+                for (size_t i = 0; i < n; ++i) out[i] = f32_to_bf16_round(bf16_to_f32(p[i]) + shift);
+            }
             return true;
         }
     }

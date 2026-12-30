@@ -927,6 +927,26 @@ bool open_repo(const std::string& path, Repo& repo, std::string& err) {
         repo.index[t.name] = repo.tensors.size();
         repo.tensors.push_back(std::move(t));
     }
+    {
+        std::vector<std::pair<uint64_t, uint64_t>> tranges;
+        tranges.reserve(repo.tensors.size());
+        for (const TensorRec& t : repo.tensors) {
+            if (t.payload_bytes > 0) {
+                if (t.abs_offset > std::numeric_limits<uint64_t>::max() - t.payload_bytes) {
+                    err = path + ": GGUF tensor offset overflow for '" + t.name + "'";
+                    return false;
+                }
+                tranges.emplace_back(t.abs_offset, t.abs_offset + t.payload_bytes);
+            }
+        }
+        std::sort(tranges.begin(), tranges.end());
+        for (size_t i = 1; i < tranges.size(); ++i) {
+            if (tranges[i - 1].second > tranges[i].first) {
+                err = path + ": overlapping GGUF tensor payloads";
+                return false;
+            }
+        }
+    }
     if (!build_layers(repo, meta)) {
         err = path + ": malformed routed-expert tensor layout";
         return false;
@@ -1090,14 +1110,8 @@ bool decode_matrix(const uint8_t* src, uint64_t src_bytes, uint32_t type, uint64
         return true;
     }
     default: {
-        // Deterministic byte-code reference for legacy IQ/K-quant blobs: each stored byte becomes a signed
-        // code scaled by 1/128. The output is finite, deterministic and depends on every payload byte.
-        if (src_bytes == 0) return true;
-        for (uint64_t i = 0; i < n; ++i) {
-            const int8_t code = static_cast<int8_t>(src[i % src_bytes]);
-            out[static_cast<size_t>(i)] = static_cast<float>(code) * (1.0f / 128.0f);
-        }
-        return true;
+        err = "unsupported GGUF quantization type for CPU decode: " + std::to_string(type);
+        return false;
     }
     }
 }
@@ -1508,7 +1522,13 @@ int plugin_bind_tensor(PluginRepoHandle handle, const char* name, const void* de
         return 1;
     }
 #endif
+    if (t->shape.size() >= 2 &&
+        (static_cast<uint64_t>(cols) != t->shape[0] || static_cast<uint64_t>(rows) != t->shape[1])) {
+        set_err(err, err_len, std::string("gguf plugin: bind_tensor shape mismatch for '") + name + "'");
+        return 1;
+    }
     repo->bound[dev_ptr] = BoundTensor{t->type, rows, cols};
+    ++repo->epoch;
     return 0;
 }
 
@@ -1549,6 +1569,7 @@ int plugin_linear_group(PluginRepoHandle handle, const void* const* weight_ptrs,
     }
     const auto it = repo->bound.find(weight_ptrs[0]);
     if (it == repo->bound.end()) return 2;
+    if (repo->gpu_ctx == nullptr) return 4;
     const BoundTensor& bt = it->second;
     if (bt.cols != in_act->ld || bt.rows != out_act->ld) return 3;
     return moengine_gguf_gpu::linear_f32(repo->gpu_ctx, bt.ggml_type, weight_ptrs[0], bt.rows, bt.cols,

@@ -207,9 +207,14 @@ bool PluginRegistry::empty() const {
 }
 
 void PluginRegistry::clear() {
-    std::lock_guard<std::mutex> lock(mu_);
-    plugins_.clear();
-    transforms_.clear();
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        plugins_.clear();
+        transforms_.clear();
+    }
+    if (this == &builtin_plugin_registry()) {
+        register_builtin_plugins();
+    }
 }
 
 bool PluginRegistry::register_transform_plugin(const TransformPluginVTable* vtable) {

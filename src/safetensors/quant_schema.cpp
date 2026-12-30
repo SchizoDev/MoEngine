@@ -437,7 +437,12 @@ bool canonicalize_global_scale(float raw_scale, bool is_inverted, float& out_sca
         err = "quant_schema: inverted weight_global_scale must be > 0";
         return false;
     }
-    out_scale = 1.0f / raw_scale;
+    const float inv = 1.0f / raw_scale;
+    if (!std::isfinite(inv)) {
+        err = "quant_schema: inverted weight_global_scale overflows to non-finite";
+        return false;
+    }
+    out_scale = inv;
     return true;
 }
 
@@ -606,12 +611,14 @@ bool resolve_module_quant(const ModelConfig& cfg, const ShardIndex& index,
 
     // A parent sharded module (e.g. ngram_embedding) may carry only its shared .weight_scale while weights live in .shard_0.weight.
     if (!e_plain && !e_packed) {
-        if (const TensorEntry* es = index.find(w_scale); es && is_float_scale(es->dtype) &&
-            index.contains(module_prefix + ".shard_0.weight")) {
-            out.kind = ModuleWeightKind::Fp8PerTensor;
-            out.weight_tensor = module_prefix + ".shard_0.weight";
-            out.weight_scale_tensor = es->name;
-            return true;
+        if (const TensorEntry* es = index.find(w_scale); es && is_float_scale(es->dtype)) {
+            if (const TensorEntry* s0 = index.find(module_prefix + ".shard_0.weight");
+                s0 && s0->dtype == Dtype::F8_E4M3) {
+                out.kind = ModuleWeightKind::Fp8PerTensor;
+                out.weight_tensor = s0->name;
+                out.weight_scale_tensor = es->name;
+                return true;
+            }
         }
     }
 
@@ -739,12 +746,17 @@ bool resolve_module_quant(const ModelConfig& cfg, const ShardIndex& index,
     }
 
     if (cfg.quant_schema == QuantSchema::Fp8Block128) {
+        if (cfg.group_size != 0 && cfg.group_size != 128) {
+            err = "quant_schema(fp8_block): unsupported group_size " + std::to_string(cfg.group_size) +
+                  ", expected 128";
+            return false;
+        }
         if (!e_plain || e_plain->dtype != Dtype::F8_E4M3) {
             err = "quant_schema(fp8_block): expected F8_E4M3 '" + w_plain + "'";
             return false;
         }
         const TensorEntry* esi = index.find(w_scale_inv);
-        if (esi && (esi->dtype == Dtype::F32 || esi->dtype == Dtype::BF16)) {
+        if (esi && (esi->dtype == Dtype::F32 || esi->dtype == Dtype::BF16 || esi->dtype == Dtype::F16)) {
             out.kind = ModuleWeightKind::Fp8Block128;
             out.weight_tensor = w_plain;
             out.weight_scale_tensor = w_scale_inv;
