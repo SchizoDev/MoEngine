@@ -2407,6 +2407,216 @@ while True:
     std::printf("serve_cpp Issue #4 HTTP/OpenAI parity tests: PASS\n");
 }
 
+void test_issue5_multimodal_vision_pipeline() {
+    namespace fs = std::filesystem;
+    const std::string dir = (fs::temp_directory_path() / "moengine_serve_cpp_issue5").string();
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    const std::string mock_path = dir + "/mock_vision_engine.py";
+    const std::string state_path = dir + "/vision_state.json";
+    {
+        std::ofstream f(mock_path);
+        f << R"PY(
+import json, os, struct, sys
+
+state_path = sys.argv[1]
+state = {"enc_count": 0, "emb_paths": [], "last_prompt": "", "last_cmd": "", "last_magic": 0, "last_rows": 0}
+def save():
+    with open(state_path, "w") as sf:
+        json.dump(state, sf)
+
+sys.stdout.write("INFO context=4096 batch_slots=2 text_prompt=1 vision=1 vision_in_engine=1 dialect=addressed_atem\n")
+sys.stdout.write("READY 4096 stop\n")
+sys.stdout.flush()
+
+stdin = sys.stdin.buffer
+while True:
+    raw = stdin.readline()
+    if not raw:
+        break
+    line = raw.decode("utf-8", errors="replace").strip()
+    if not line:
+        continue
+    if line == "QUIT":
+        break
+    if line.startswith("ENC "):
+        parts = line.split()
+        in_p, out_p = parts[1], parts[2]
+        with open(in_p, "rb") as f:
+            img = f.read()
+        if not img.startswith(b"\x89PNG"):
+            sys.stdout.write("ENC ERR not a PNG\n")
+            sys.stdout.flush()
+            continue
+        state["enc_count"] += 1
+        n_rows = 4
+        nx, ny, width = 2, 2, 8
+        hdr = struct.pack("<iiiii", 0x31455653, n_rows, nx, ny, width)
+        payload = struct.pack("<" + "f" * (n_rows * width), *([0.25] * (n_rows * width)))
+        with open(out_p, "wb") as f:
+            f.write(hdr + payload)
+        save()
+        sys.stdout.write(f"ENC OK {n_rows} {nx} {ny} 1\n")
+        sys.stdout.flush()
+        continue
+    if line.startswith("BGENIT "):
+        parts = line.split()
+        slot = int(parts[1])
+        emb_p = parts[-2]
+        nbytes = int(parts[-1])
+        prompt = stdin.read(nbytes).decode("utf-8", errors="replace")
+        state["last_cmd"] = line
+        state["last_prompt"] = prompt
+        state["emb_paths"].append(emb_p)
+        if os.path.exists(emb_p):
+            with open(emb_p, "rb") as f:
+                hdr = f.read(20)
+            if len(hdr) == 20:
+                magic, rows, _, _, _ = struct.unpack("<iiiii", hdr)
+                state["last_magic"] = magic
+                state["last_rows"] = rows
+        save()
+        pads = prompt.count("<|patch|>")
+        reply = f"VISION_OK pads={pads} rows={state['last_rows']} enc={state['enc_count']}"
+        sys.stdout.write(f"BADM {slot} {len(prompt)} 0 1.0\n")
+        for ch in reply:
+            sys.stdout.write(f"BT {slot} {ord(ch)}\n")
+        sys.stdout.write(f"BDONE {slot} {len(reply)} 1.0 stop\n")
+        sys.stdout.flush()
+)PY";
+    }
+
+    // Two distinct valid 1x1 PNGs (base64 data URIs).
+    const std::string png1_b64 =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+    const std::string png2_b64 =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYPgPAAEDAQAIicLsAAAAASUVORK5CYII=";
+
+    EngineStartOptions eopts;
+    eopts.served_model_name = "mock-vision";
+    eopts.override_argv = {"/usr/bin/python3", "-u", mock_path, state_path};
+    EngineClient engine;
+    std::string err;
+    if (!engine.start(eopts, err, 15000)) {
+        CHECK(false, "issue5 vision mock start failed: %s", err.c_str());
+        return;
+    }
+    CHECK(engine.info().vision && engine.vision_in_engine(), "EngineInfo parsed vision=1 vision_in_engine=1");
+
+    HttpServerConfig hcfg;
+    hcfg.host = "127.0.0.1";
+    hcfg.port = 0;
+    CHECK(build_security_policy("127.0.0.1", "", {}, {}, hcfg.security, err), "issue5 policy");
+    HttpServer server(engine, hcfg);
+    if (!server.start(err)) {
+        CHECK(false, "issue5 server start failed: %s", err.c_str());
+        return;
+    }
+    const uint16_t port = server.bound_port();
+    auto post_json = [&](const std::string& path, const std::string& body) {
+        return http_exchange(port, "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: " +
+                                       std::to_string(body.size()) + "\r\n\r\n" + body);
+    };
+
+    // 1. First image request encodes via ENC and dispatches BGENIT with 4 expanded <|patch|> tokens
+    {
+        const std::string body =
+            R"({"messages":[{"role":"user","content":[{"type":"text","text":"What color is this?"},{"type":"image_url","image_url":{"url":"data:image/png;base64,)" +
+            png1_b64 + R"("}}]}],"max_tokens":32})";
+        auto r = post_json("/v1/chat/completions", body);
+        CHECK(r.status == 200 && r.body.find("VISION_OK pads=4 rows=4 enc=1") != std::string::npos,
+              "issue5 first vision chat request: status=%d body=%s", r.status, r.body.c_str());
+    }
+
+    // 2. Second request with the SAME image hits the RAM content-hash dedup cache (enc_count stays 1)
+    {
+        const std::string body =
+            R"({"messages":[{"role":"user","content":[{"type":"text","text":"Describe again"},{"type":"image_url","image_url":{"url":"data:image/png;base64,)" +
+            png1_b64 + R"("}}]}],"max_tokens":32})";
+        auto r = post_json("/v1/chat/completions", body);
+        CHECK(r.status == 200 && r.body.find("VISION_OK pads=4 rows=4 enc=1") != std::string::npos,
+              "issue5 cached vision chat request (no re-encode): status=%d body=%s", r.status, r.body.c_str());
+    }
+
+    // 3. /v1/responses with a distinct input_image triggers a 2nd ENC call and expands pads
+    {
+        const std::string body =
+            R"({"input":[{"role":"user","content":[{"type":"input_text","text":"Inspect"},{"type":"input_image","image_url":"data:image/png;base64,)" +
+            png2_b64 + R"("}]}],"max_output_tokens":32})";
+        auto r = post_json("/v1/responses", body);
+        CHECK(r.status == 200 && r.body.find("VISION_OK pads=4 rows=4 enc=2") != std::string::npos,
+              "issue5 /v1/responses input_image: status=%d body=%s", r.status, r.body.c_str());
+    }
+
+    // 4. Verify magic header, prompt pad expansion, and zero leaked temp .emb files
+    {
+        std::ifstream sf(state_path);
+        std::ostringstream ss;
+        ss << sf.rdbuf();
+        moengine::Json st;
+        std::string jerr;
+        CHECK(moengine::parse_json(ss.str(), st, jerr) && st.is_object(), "parse vision_state.json");
+        CHECK(st.get("enc_count") && st.get("enc_count")->i64() == 2, "exactly 2 ENC calls total");
+        CHECK(st.get("last_magic") && st.get("last_magic")->i64() == 0x31455653, "valid kEmbeddingsMagic header");
+        CHECK(st.get("last_prompt") &&
+                  st.get("last_prompt")->s.find("<|image_start|><|patch|><|patch|><|patch|><|patch|><|image_end|>") != std::string::npos,
+              "prompt contains 4 expanded <|patch|> tokens");
+        const moengine::Json* paths = st.get("emb_paths");
+        CHECK(paths && paths->is_array() && paths->items.size() == 3, "3 request emb_paths recorded");
+        if (paths && paths->is_array()) {
+            for (const auto& p : paths->items) {
+                CHECK(!fs::exists(p.s, ec), "temp emb file cleaned up: %s", p.s.c_str());
+            }
+        }
+    }
+
+    server.stop();
+    engine.stop();
+
+    // 5. Non-vision engine refuses image requests with explicit 400 (never silently drops image)
+    const std::string novis_path = dir + "/mock_novision_engine.py";
+    {
+        std::ofstream f(novis_path);
+        f << R"PY(
+import sys
+sys.stdout.write("INFO context=4096 batch_slots=1 text_prompt=1 vision=0 vision_in_engine=0 dialect=chatml\n")
+sys.stdout.write("READY 4096 stop\n")
+sys.stdout.flush()
+for line in sys.stdin:
+    if line.strip() == "QUIT":
+        break
+)PY";
+    }
+    EngineStartOptions nvopts;
+    nvopts.served_model_name = "mock-novision";
+    nvopts.override_argv = {"/usr/bin/python3", "-u", novis_path};
+    EngineClient nv_engine;
+    if (!nv_engine.start(nvopts, err, 15000)) {
+        CHECK(false, "issue5 novision mock start failed: %s", err.c_str());
+        return;
+    }
+    HttpServer nv_server(nv_engine, hcfg);
+    if (!nv_server.start(err)) {
+        CHECK(false, "issue5 novision server start failed: %s", err.c_str());
+        return;
+    }
+    {
+        const std::string body =
+            R"({"messages":[{"role":"user","content":[{"type":"text","text":"See this?"},{"type":"image_url","image_url":{"url":"data:image/png;base64,)" +
+            png1_b64 + R"("}}]}]})";
+        auto r = http_exchange(nv_server.bound_port(),
+                               "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: " +
+                                   std::to_string(body.size()) + "\r\n\r\n" + body);
+        CHECK(r.status == 400 && r.body.find("vision") != std::string::npos,
+              "non-vision engine rejects image with 400: status=%d body=%s", r.status, r.body.c_str());
+    }
+    nv_server.stop();
+    nv_engine.stop();
+    fs::remove_all(dir, ec);
+    std::printf("serve_cpp Issue #5 multimodal vision pipeline tests: PASS\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2424,6 +2634,7 @@ int main() {
     test_1hz_oscilloscope_graphs_and_live_prefill();
     test_slot_affinity_selection();
     test_issue4_http_openai_parity();
+    test_issue5_multimodal_vision_pipeline();
     if (g_fail == 0) {
         std::printf("serve_cpp_test: ALL PASSED\n");
         return 0;

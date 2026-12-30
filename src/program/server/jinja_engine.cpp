@@ -148,6 +148,7 @@ bool validate_and_preprocess_messages(DialectKind dialect, const moengine::Json&
                         } else {
                             if (!load_confined_image_file(url, opts.image_dir, att, out_err)) return false;
                         }
+                        if (opts.out_images) opts.out_images->push_back(std::move(att));
                     }
                     clean_parts.items.push_back(moengine::Json::make_object({
                         {"type", moengine::Json::make_string("image")},

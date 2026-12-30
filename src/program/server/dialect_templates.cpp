@@ -3,6 +3,53 @@
 
 namespace moengine::program::serve_cpp {
 
+std::string dialect_image_pad_token(DialectKind dialect) {
+    switch (dialect) {
+        case DialectKind::InstBracket: return "[IMG]";
+        case DialectKind::AddressedAtem: return "<|patch|>";
+        case DialectKind::OpensourceXml: return "<｜hy_image▁pad:opensource｜>";
+        case DialectKind::ChatML:
+        default: return "<|image_pad|>";
+    }
+}
+
+bool expand_prompt_image_pads(DialectKind dialect, std::string& prompt, const std::vector<int>& pad_counts,
+                              std::string& out_err) {
+    out_err.clear();
+    if (pad_counts.empty()) return true;
+    const std::string pad = dialect_image_pad_token(dialect);
+    std::string expanded;
+    expanded.reserve(prompt.size() + pad.size() * 256);
+    size_t pos = 0;
+    size_t img_idx = 0;
+    while (pos < prompt.size()) {
+        const size_t hit = prompt.find(pad, pos);
+        if (hit == std::string::npos) {
+            expanded.append(prompt, pos, prompt.size() - pos);
+            break;
+        }
+        expanded.append(prompt, pos, hit - pos);
+        if (img_idx >= pad_counts.size()) {
+            out_err = "prompt contains more image placeholders than attached images";
+            return false;
+        }
+        const int n = pad_counts[img_idx++];
+        if (n < 1) {
+            out_err = "vision encoder returned zero image tokens";
+            return false;
+        }
+        for (int k = 0; k < n; ++k) expanded += pad;
+        pos = hit + pad.size();
+    }
+    if (img_idx != pad_counts.size()) {
+        out_err = "prompt image placeholders (" + std::to_string(img_idx) + ") do not match attached images (" +
+                  std::to_string(pad_counts.size()) + ")";
+        return false;
+    }
+    prompt = std::move(expanded);
+    return true;
+}
+
 const char* dialect_name(DialectKind kind) {
     switch (kind) {
         case DialectKind::InstBracket: return "inst_bracket";
@@ -67,7 +114,7 @@ bool render_chat_prompt(DialectKind dialect, const moengine::Json& messages_arr,
         }
         Msg item;
         item.role = role->s;
-        if (!extract_text_content(dialect, m.get("content"), opts.image_dir, item.content, out_err)) return false;
+        if (!extract_text_content(dialect, m.get("content"), opts.image_dir, item.content, out_err, opts.out_images)) return false;
         if (const moengine::Json* rc = m.get("reasoning_content"); rc && rc->is_string()) item.reasoning = rc->s;
         if (const moengine::Json* nm = m.get("name"); nm && nm->is_string()) item.name = nm->s;
         if (const moengine::Json* tid = m.get("tool_call_id"); tid && tid->is_string()) item.tool_call_id = tid->s;

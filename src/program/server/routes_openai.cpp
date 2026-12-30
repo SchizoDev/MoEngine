@@ -189,6 +189,8 @@ void HttpServer::handle_responses(int fd, const HttpRequest& req, const std::str
     popts.tool_choice = body.get("tool_choice");
     popts.response_format = body.get("response_format");
     popts.chat_template_kwargs = body.get("chat_template_kwargs");
+    std::vector<DecodedAttachment> images;
+    popts.out_images = &images;
     if (const moengine::Json* r = body.get("reasoning"); r && r->is_object()) {
         if (const moengine::Json* ef = r->get("effort"); ef && ef->is_string()) popts.reasoning_effort = ef->s;
     }
@@ -211,9 +213,29 @@ void HttpServer::handle_responses(int fd, const HttpRequest& req, const std::str
         send_error(fd, 400, "Bad Request", "invalid_request_error", perr, cors);
         return;
     }
-    if (!used_exact && !render_chat_prompt(target_eng->dialect(), msgs, popts, prompt, dialect_stops, perr)) {
-        send_error(fd, 400, "Bad Request", "invalid_request_error", perr, cors);
-        return;
+    if (!used_exact) {
+        images.clear();
+        if (!render_chat_prompt(target_eng->dialect(), msgs, popts, prompt, dialect_stops, perr)) {
+            send_error(fd, 400, "Bad Request", "invalid_request_error", perr, cors);
+            return;
+        }
+    }
+    struct EmbGuard {
+        std::string path;
+        ~EmbGuard() {
+            if (!path.empty()) {
+                std::error_code ec;
+                std::filesystem::remove(path, ec);
+            }
+        }
+    } emb_guard;
+    if (!images.empty()) {
+        std::string verr;
+        if (!target_eng->prepare_vision_prompt(target_eng->dialect(), images, prompt, emb_guard.path, verr)) {
+            send_error(fd, 400, "Bad Request", "invalid_request_error", verr, cors);
+            return;
+        }
+        samp.embeddings_path = emb_guard.path;
     }
     samp.parse_special = true;
     for (auto& ds : dialect_stops) samp.stop.push_back(std::move(ds));
@@ -792,6 +814,16 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req, const std::s
         }
     }
 
+    struct EmbGuard {
+        std::string path;
+        ~EmbGuard() {
+            if (!path.empty()) {
+                std::error_code ec;
+                std::filesystem::remove(path, ec);
+            }
+        }
+    } emb_guard;
+
     std::string prompt;
     bool allow_tools = false;
     bool allow_thinking = true;
@@ -807,6 +839,8 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req, const std::s
         popts.tool_choice = body.get("tool_choice");
         popts.response_format = body.get("response_format");
         popts.chat_template_kwargs = body.get("chat_template_kwargs");
+        std::vector<DecodedAttachment> images;
+        popts.out_images = &images;
         allow_tools = popts.tools && popts.tools->is_array() && !popts.tools->items.empty() &&
                       !(popts.tool_choice && popts.tool_choice->is_string() && popts.tool_choice->s == "none");
         if (const moengine::Json* re = body.get("reasoning_effort"); re && !re->is_null()) {
@@ -840,9 +874,20 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req, const std::s
             send_error(fd, 400, "Bad Request", "invalid_request_error", perr_msg, cors);
             return;
         }
-        if (!used_exact && !render_chat_prompt(target_eng->dialect(), *msgs, popts, prompt, dialect_stops, perr_msg)) {
-            send_error(fd, 400, "Bad Request", "invalid_request_error", perr_msg, cors);
-            return;
+        if (!used_exact) {
+            images.clear();
+            if (!render_chat_prompt(target_eng->dialect(), *msgs, popts, prompt, dialect_stops, perr_msg)) {
+                send_error(fd, 400, "Bad Request", "invalid_request_error", perr_msg, cors);
+                return;
+            }
+        }
+        if (!images.empty()) {
+            std::string verr;
+            if (!target_eng->prepare_vision_prompt(target_eng->dialect(), images, prompt, emb_guard.path, verr)) {
+                send_error(fd, 400, "Bad Request", "invalid_request_error", verr, cors);
+                return;
+            }
+            samp.embeddings_path = emb_guard.path;
         }
         samp.parse_special = true;
         for (auto& ds : dialect_stops) samp.stop.push_back(std::move(ds));

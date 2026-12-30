@@ -438,6 +438,11 @@ void EngineClient::stop() {
         decode_latch_ = 0.0;
         decode_latch_at_ = 0.0;
     }
+    {
+        std::lock_guard<std::mutex> vlk(vision_cache_mu_);
+        vision_cache_.clear();
+        vision_cache_bytes_ = 0;
+    }
 }
 
 EngineClient::ControlResult EngineClient::sleep_process(int64_t ram_keep_mib,
@@ -746,6 +751,196 @@ EngineClient::ControlResult EngineClient::run_trace_command(std::string& out_pat
     }
     out_err = "engine process disconnected";
     return ControlResult::EngineDown;
+}
+
+EngineClient::ControlResult EngineClient::run_enc_command(const std::string& img_path, const std::string& emb_path,
+                                                          int& out_n_rows, std::string& out_err, int timeout_ms) {
+    out_n_rows = 0;
+    out_err.clear();
+    std::lock_guard<std::mutex> op_lk(enc_op_mu_);
+    if (!alive_.load() || !ready_.load()) {
+        out_err = "engine is not running";
+        return ControlResult::EngineDown;
+    }
+    if (asleep_.load()) {
+        out_err = "engine is asleep";
+        return ControlResult::Refused;
+    }
+    {
+        std::lock_guard<std::mutex> elk(enc_mu_);
+        enc_pending_ = true;
+        enc_done_ = false;
+        enc_reply_line_.clear();
+    }
+    bool wrote = false;
+    {
+        std::lock_guard<std::mutex> wlk(write_mu_);
+        wrote = write_line_locked("ENC " + img_path + " " + emb_path + "\n");
+    }
+    if (!wrote) {
+        std::lock_guard<std::mutex> elk(enc_mu_);
+        enc_pending_ = false;
+        out_err = "failed writing ENC command to engine";
+        return ControlResult::EngineDown;
+    }
+    std::unique_lock<std::mutex> elk(enc_mu_);
+    const bool ok = enc_cv_.wait_for(elk, std::chrono::milliseconds(timeout_ms),
+                                     [&] { return enc_done_ || !alive_.load(); });
+    enc_pending_ = false;
+    if (!ok) {
+        out_err = "vision encoder timed out waiting for ENC reply";
+        return ControlResult::Timeout;
+    }
+    if (enc_reply_line_.rfind("ENC OK ", 0) == 0) {
+        std::istringstream is(enc_reply_line_.substr(7));
+        int n = 0;
+        if ((is >> n) && n > 0) {
+            out_n_rows = n;
+            return ControlResult::Ok;
+        }
+        out_err = "malformed ENC OK reply: " + enc_reply_line_;
+        return ControlResult::Refused;
+    }
+    if (enc_reply_line_.rfind("ENC ERR ", 0) == 0) {
+        out_err = enc_reply_line_.substr(8);
+        return ControlResult::Refused;
+    }
+    if (enc_reply_line_.rfind("ERR ", 0) == 0) {
+        out_err = enc_reply_line_.substr(4);
+        return ControlResult::Refused;
+    }
+    out_err = "engine process disconnected";
+    return ControlResult::EngineDown;
+}
+
+bool EngineClient::prepare_vision_prompt(DialectKind dialect, const std::vector<DecodedAttachment>& images,
+                                         std::string& io_prompt, std::string& out_emb_path, std::string& out_err,
+                                         int timeout_ms) {
+    out_emb_path.clear();
+    out_err.clear();
+    if (images.empty()) return true;
+    if (!alive_.load() || !ready_.load()) {
+        out_err = "engine is not ready";
+        return false;
+    }
+    if (!info_snapshot().vision_in_engine) {
+        out_err = "this model does not have vision enabled (start with --vision)";
+        return false;
+    }
+
+    // Prefer RAM-backed /dev/shm (zero SSD writes, Pillar 4) and fall back to temp_directory_path() only if absent.
+    std::error_code ec;
+    std::filesystem::path tmp_dir("/dev/shm");
+    if (!std::filesystem::is_directory(tmp_dir, ec)) {
+        tmp_dir = std::filesystem::temp_directory_path(ec);
+        if (ec || tmp_dir.empty()) {
+            out_err = "no writable temporary directory for vision embeddings";
+            return false;
+        }
+    }
+    const uint64_t ptr_tag = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(this) & 0xFFFFFFu);
+    auto make_tmp_path = [&](const char* suffix) {
+        const uint64_t seq = vision_tmp_seq_.fetch_add(1);
+        return (tmp_dir / ("moengine_vis_" + std::to_string(ptr_tag) + "_" + std::to_string(seq) + suffix)).string();
+    };
+
+    constexpr size_t kMaxCacheEntries = 32;
+    constexpr size_t kMaxCacheBytes = 64u << 20;  // 64 MiB RAM dedup cache
+
+    std::vector<int> pad_counts;
+    pad_counts.reserve(images.size());
+    std::string combined_records;
+
+    for (const auto& img : images) {
+        if (!img.is_image || img.bytes.empty()) {
+            out_err = "empty or invalid image attachment";
+            return false;
+        }
+        int n_rows = 0;
+        std::string rec_bytes;
+        bool hit = false;
+        {
+            std::lock_guard<std::mutex> vlk(vision_cache_mu_);
+            if (auto it = vision_cache_.find(img.content_hash); it != vision_cache_.end()) {
+                it->second.seq = ++vision_cache_clock_;
+                n_rows = it->second.n_rows;
+                rec_bytes = it->second.record_bytes;
+                hit = true;
+            }
+        }
+        if (!hit) {
+            const std::string in_path = make_tmp_path("_in.bin");
+            const std::string out_path = make_tmp_path("_out.emb");
+            struct FileCleaner {
+                std::string p1, p2;
+                ~FileCleaner() {
+                    std::error_code e;
+                    if (!p1.empty()) std::filesystem::remove(p1, e);
+                    if (!p2.empty()) std::filesystem::remove(p2, e);
+                }
+            } cleaner{in_path, out_path};
+
+            {
+                std::ofstream ofs(in_path, std::ios::binary | std::ios::trunc);
+                if (!ofs || !ofs.write(img.bytes.data(), static_cast<std::streamsize>(img.bytes.size()))) {
+                    out_err = "failed staging image bytes in RAM temp directory";
+                    return false;
+                }
+            }
+            std::string eerr;
+            const auto rc = run_enc_command(in_path, out_path, n_rows, eerr, timeout_ms);
+            if (rc != ControlResult::Ok) {
+                out_err = eerr.empty() ? "vision encode failed" : eerr;
+                return false;
+            }
+            {
+                std::ifstream ifs(out_path, std::ios::binary);
+                if (!ifs) {
+                    out_err = "cannot read encoded image embeddings";
+                    return false;
+                }
+                std::ostringstream ss;
+                ss << ifs.rdbuf();
+                rec_bytes = ss.str();
+            }
+            if (rec_bytes.size() < 20) {
+                out_err = "vision encoder produced truncated embedding record";
+                return false;
+            }
+            if (rec_bytes.size() <= kMaxCacheBytes) {
+                std::lock_guard<std::mutex> vlk(vision_cache_mu_);
+                while (vision_cache_.size() >= kMaxCacheEntries ||
+                       (vision_cache_bytes_ + rec_bytes.size() > kMaxCacheBytes && !vision_cache_.empty())) {
+                    auto oldest = vision_cache_.begin();
+                    for (auto it = vision_cache_.begin(); it != vision_cache_.end(); ++it) {
+                        if (it->second.seq < oldest->second.seq) oldest = it;
+                    }
+                    vision_cache_bytes_ -= oldest->second.record_bytes.size();
+                    vision_cache_.erase(oldest);
+                }
+                vision_cache_bytes_ += rec_bytes.size();
+                vision_cache_[img.content_hash] = CachedVisionEmb{n_rows, rec_bytes, ++vision_cache_clock_};
+            }
+        }
+        pad_counts.push_back(n_rows);
+        combined_records += rec_bytes;
+    }
+
+    if (!expand_prompt_image_pads(dialect, io_prompt, pad_counts, out_err)) {
+        return false;
+    }
+
+    const std::string req_emb_path = make_tmp_path("_req.emb");
+    {
+        std::ofstream ofs(req_emb_path, std::ios::binary | std::ios::trunc);
+        if (!ofs || !ofs.write(combined_records.data(), static_cast<std::streamsize>(combined_records.size()))) {
+            std::filesystem::remove(req_emb_path, ec);
+            out_err = "failed writing request embeddings file";
+            return false;
+        }
+    }
+    out_emb_path = req_emb_path;
+    return true;
 }
 
 bool EngineClient::unload(std::string& out_err) {
@@ -1137,6 +1332,8 @@ void EngineClient::handle_stdout_line(const std::string& line) {
             else if (k == "batch_slots") info_.batch_slots = std::max(1, std::atoi(v.c_str()));
             else if (k == "text_prompt") info_.text_prompt = (v == "1" || v == "true");
             else if (k == "grammar") info_.grammar = (v == "1" || v == "true" || v == "on");
+            else if (k == "vision") info_.vision = (v == "1" || v == "true");
+            else if (k == "vision_in_engine") info_.vision_in_engine = (v == "1" || v == "true");
             else if (k == "kv") info_.kv_dtype = v;
             else if (k == "spill_total") info_.spill_total = std::strtoll(v.c_str(), nullptr, 10);
             else if (k == "expert_slots") info_.expert_slots = std::strtoll(v.c_str(), nullptr, 10);
@@ -1371,6 +1568,17 @@ void EngineClient::handle_stdout_line(const std::string& line) {
             trace_reply_line_ = line;
             trace_done_ = true;
             trace_cv_.notify_all();
+        }
+        return;
+    }
+
+    // In-engine vision encoder replies (`ENC OK ...` / `ENC ERR ...`)
+    if (line.rfind("ENC OK ", 0) == 0 || line.rfind("ENC ERR ", 0) == 0) {
+        std::lock_guard<std::mutex> elk(enc_mu_);
+        if (enc_pending_) {
+            enc_reply_line_ = line;
+            enc_done_ = true;
+            enc_cv_.notify_all();
         }
         return;
     }
@@ -1726,6 +1934,15 @@ void EngineClient::handle_stdout_line(const std::string& line) {
             return;
         }
         {
+            std::lock_guard<std::mutex> elk(enc_mu_);
+            if (enc_pending_ && msg.rfind("ENC:", 0) == 0) {
+                enc_reply_line_ = line;
+                enc_done_ = true;
+                enc_cv_.notify_all();
+                return;
+            }
+        }
+        {
             std::lock_guard<std::mutex> clk(ctrl_mu_);
             if (ctrl_pending_) {
                 ctrl_error_ = msg;
@@ -1795,6 +2012,13 @@ void EngineClient::reader_loop() {
         if (trace_pending_) {
             trace_done_ = true;
             trace_cv_.notify_all();
+        }
+    }
+    {
+        std::lock_guard<std::mutex> elk(enc_mu_);
+        if (enc_pending_) {
+            enc_done_ = true;
+            enc_cv_.notify_all();
         }
     }
 
@@ -1950,14 +2174,23 @@ void EngineClient::dispatch_loop() {
 
         const int max_new = std::max(1, req->sampling.max_tokens);
         const std::string skeys = build_sampling_keys(req->sampling);
+        const bool has_emb = !req->sampling.embeddings_path.empty();
         std::string cmd;
         if (batch_mode) {
             const std::string more_s = more_waiting ? " more=1" : "";
             if (info_.text_prompt) {
-                cmd = "BGENT " + std::to_string(chosen_slot) + " " + std::to_string(max_new) + skeys + more_s + " " +
-                      std::to_string(req->prompt.size()) + "\n" + req->prompt;
+                if (has_emb) {
+                    cmd = "BGENIT " + std::to_string(chosen_slot) + " " + std::to_string(max_new) + skeys + more_s +
+                          " " + req->sampling.embeddings_path + " " + std::to_string(req->prompt.size()) + "\n" +
+                          req->prompt;
+                } else {
+                    cmd = "BGENT " + std::to_string(chosen_slot) + " " + std::to_string(max_new) + skeys + more_s +
+                          " " + std::to_string(req->prompt.size()) + "\n" + req->prompt;
+                }
             } else {
-                cmd = "BGEN " + std::to_string(chosen_slot) + " " + std::to_string(max_new) + skeys + more_s + " ";
+                cmd = std::string(has_emb ? "BGENI " : "BGEN ") + std::to_string(chosen_slot) + " " +
+                      std::to_string(max_new) + skeys + more_s + " ";
+                if (has_emb) cmd += req->sampling.embeddings_path + " ";
                 for (size_t i = 0; i < req->prompt.size(); ++i) {
                     if (i > 0) cmd.push_back(',');
                     cmd += std::to_string(static_cast<unsigned char>(req->prompt[i]));
@@ -1966,10 +2199,16 @@ void EngineClient::dispatch_loop() {
             }
         } else {
             if (info_.text_prompt) {
-                cmd = "GENT " + std::to_string(max_new) + skeys + " " + std::to_string(req->prompt.size()) + "\n" +
-                      req->prompt;
+                if (has_emb) {
+                    cmd = "GENIT " + std::to_string(max_new) + skeys + " " + req->sampling.embeddings_path + " " +
+                          std::to_string(req->prompt.size()) + "\n" + req->prompt;
+                } else {
+                    cmd = "GENT " + std::to_string(max_new) + skeys + " " + std::to_string(req->prompt.size()) + "\n" +
+                          req->prompt;
+                }
             } else {
-                cmd = "GEN " + std::to_string(max_new) + skeys + " ";
+                cmd = std::string(has_emb ? "GENI " : "GEN ") + std::to_string(max_new) + skeys + " ";
+                if (has_emb) cmd += req->sampling.embeddings_path + " ";
                 for (size_t i = 0; i < req->prompt.size(); ++i) {
                     if (i > 0) cmd.push_back(',');
                     cmd += std::to_string(static_cast<unsigned char>(req->prompt[i]));

@@ -307,9 +307,11 @@ int Runtime::init_protocol() {
                 std::istringstream is(head_line);
                 for (std::string w; is >> w;) tk.push_back(w);
             }
-            const size_t lead = tk[0] == "PROMPT" ? 1 : tk[0] == "GENT" ? 2 : 3;   // the command, [the slot,] max_new
+            const bool is_geni = (tk[0] == "GENIT" || tk[0] == "SGENIT" || tk[0] == "BGENIT");
+            const size_t lead = tk[0] == "PROMPT" ? 1 : (tk[0] == "GENT" || tk[0] == "GENIT") ? 2 : 3;   // the command, [the slot,] max_new
             std::string head = tk[0] == "PROMPT" ? tk[0] : tk[0].substr(0, tk[0].size() - 1);
             long long nbytes = -1;
+            std::string emb_path;
             std::string plain_text;
             bool sp = true;   // sp=0: tokenize the payload as plain text (no special tokens; the raw-completion API)
             for (size_t i = 1; i < tk.size(); ++i) {
@@ -317,6 +319,7 @@ int Runtime::init_protocol() {
                 else if (tk[i].rfind("plain=", 0) == 0) plain_text = tk[i].substr(6);
                 else if (tk[i] == "sp=0") sp = false;
                 else if (tk[i].find('=') != std::string::npos) head += " " + tk[i];
+                else if (is_geni && emb_path.empty()) emb_path = tk[i];
                 else if (nbytes < 0) {
                     char* nb_end = nullptr;
                     errno = 0;
@@ -324,8 +327,10 @@ int Runtime::init_protocol() {
                     if (nb_end != tk[i].c_str() && *nb_end == '\0' && errno == 0) nbytes = parsed;
                 }
             }
-            if (tk.size() < lead || nbytes < 0 || nbytes > (1LL << 31)) {
-                line_out = "ERR_GENT bad header: GENT <max_new> [k=v ...] <nbytes> [plain=a:b,...]";
+            if (tk.size() < lead || (is_geni && emb_path.empty()) || nbytes < 0 || nbytes > (1LL << 31)) {
+                line_out = is_geni
+                               ? "ERR_GENT bad header: GENIT <max_new> [k=v ...] <emb_path> <nbytes> [plain=a:b,...]"
+                               : "ERR_GENT bad header: GENT <max_new> [k=v ...] <nbytes> [plain=a:b,...]";
                 return true;
             }
             std::string payload;
@@ -359,7 +364,8 @@ int Runtime::init_protocol() {
             gent_ids[seq] = std::move(tids);
             constexpr size_t kGentIdsMax = 256;
             while (gent_ids.size() > kGentIdsMax) gent_ids.erase(gent_ids.begin());   // cap unclaimed requests
-            line_out = head + " @" + std::to_string(seq);
+            line_out = is_geni ? (head + " " + emb_path + " @" + std::to_string(seq))
+                               : (head + " @" + std::to_string(seq));
             return true;
         };
         while (getline_fd(l)) {
@@ -381,6 +387,7 @@ int Runtime::init_protocol() {
                 continue;
             }
             if (l.rfind("GENT ", 0) == 0 || l.rfind("SGENT ", 0) == 0 || l.rfind("BGENT ", 0) == 0 ||
+                l.rfind("GENIT ", 0) == 0 || l.rfind("SGENIT ", 0) == 0 || l.rfind("BGENIT ", 0) == 0 ||
                 l.rfind("PROMPT ", 0) == 0) {
                 const bool prompt = l.rfind("PROMPT ", 0) == 0;
                 std::string rewritten;
@@ -461,6 +468,7 @@ int Runtime::announce() {
     // answer every request that names one with the stock weights, so the server refuses that start
     std::printf("INFO steer_supported=%d\n", slot_session(0).steer_supported() ? 1 : 0);
     std::printf("INFO lora_supported=%d\n", slot_session(0).lora_supported() ? 1 : 0);
+    std::printf("INFO vision=%d vision_in_engine=%d\n", o.vision ? 1 : 0, o.vision_in_engine ? 1 : 0);
     if (text_tokenizer_note.empty()) std::printf("INFO text_prompt=1\n");
     {
         const auto& tf = moengine::program::grammar::tool_form();

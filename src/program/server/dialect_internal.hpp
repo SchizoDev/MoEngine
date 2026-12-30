@@ -92,7 +92,8 @@ inline std::string dialect_image_placeholder(DialectKind dialect) {
 }
 
 inline bool extract_text_content(DialectKind dialect, const moengine::Json* content, const std::string& image_dir,
-                          std::string& out, std::string& err) {
+                          std::string& out, std::string& err,
+                          std::vector<DecodedAttachment>* out_images = nullptr) {
     out.clear();
     if (!content || content->is_null()) return true;
     if (content->is_string()) {
@@ -135,6 +136,7 @@ inline bool extract_text_content(DialectKind dialect, const moengine::Json* cont
                 } else {
                     if (!load_confined_image_file(url, image_dir, att, err)) return false;
                 }
+                if (out_images) out_images->push_back(std::move(att));
                 out += dialect_image_placeholder(dialect);
             } else if (t == "input_file" || t == "file") {
                 std::string fdata;

@@ -12,6 +12,8 @@
 
 namespace moengine::program::serve_cpp {
 
+struct DecodedAttachment;
+
 enum class DialectKind {
     ChatML,
     InstBracket,
@@ -33,7 +35,16 @@ struct ChatPromptOptions {
     const moengine::Json* tool_choice = nullptr;          // optional OpenAI `tool_choice`
     const moengine::Json* response_format = nullptr;      // optional OpenAI `response_format` object
     const moengine::Json* chat_template_kwargs = nullptr; // optional vLLM/HF `chat_template_kwargs` object
+    std::vector<DecodedAttachment>* out_images = nullptr; // optional collector for decoded image attachments
 };
+
+/// Returns the single image pad token string expected by `parse_image_blocks()` for each dialect.
+std::string dialect_image_pad_token(DialectKind dialect);
+
+/// Expands each single image pad token occurrence in `prompt` to `pad_counts[k]` consecutive copies so
+/// the prompt's pad runs match the encoded image embedding records.
+bool expand_prompt_image_pads(DialectKind dialect, std::string& prompt, const std::vector<int>& pad_counts,
+                              std::string& out_err);
 
 /// Renders OpenAI `messages` (including `system`, `developer`, `user`, `assistant` + `tool_calls`/`reasoning_content`,
 /// and `tool` results) into a model-native prompt string plus dialect stop strings.

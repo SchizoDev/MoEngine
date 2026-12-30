@@ -3,6 +3,7 @@
 
 #include "dialect.hpp"
 #include "jinja_engine.hpp"
+#include "multimodal.hpp"
 #include "moengine/platform/process.hpp"
 #include "moengine/program/tokenizer.hpp"
 
@@ -53,6 +54,8 @@ struct SamplingConfig {
     bool keep_special_tokens = false;
     bool clip = false;
     std::vector<std::string> stop;
+    /// Optional path to a RAM-staged binary vision embeddings record file (for `GENI`/`BGENI`/`GENIT`/`BGENIT`).
+    std::string embeddings_path;
     /// Optional HTTP request metadata used for live dashboard slot/queue display (never sent to engine stdin).
     std::string client_req_id;
     std::string endpoint;
@@ -117,6 +120,8 @@ struct EngineInfo {
     int batch_slots = 1;
     bool text_prompt = false;
     bool grammar = true;
+    bool vision = false;
+    bool vision_in_engine = false;
     std::string kv_dtype;
     int64_t spill_total = 0;
     int64_t expert_slots = 0;
@@ -260,6 +265,18 @@ public:
     /// Sends `TRACE` (safe even while batch slots are decoding) and waits for `TRACE path=...` or `TRACE ERR ...`.
     ControlResult run_trace_command(std::string& out_path, std::string& out_err, int timeout_ms = 15000);
 
+    /// Sends `ENC <img_path> <emb_path>` to encode an image inside the resident engine and returns its grid row count.
+    ControlResult run_enc_command(const std::string& img_path, const std::string& emb_path, int& out_n_rows,
+                                  std::string& out_err, int timeout_ms = 60000);
+
+    /// Encodes all attached images (with RAM content-hash dedup caching), expands per-image pad tokens in `io_prompt`,
+    /// and writes the concatenated request `.emb` file to `/dev/shm` (zero SSD writes). Caller removes `out_emb_path`.
+    bool prepare_vision_prompt(DialectKind dialect, const std::vector<DecodedAttachment>& images,
+                               std::string& io_prompt, std::string& out_emb_path, std::string& out_err,
+                               int timeout_ms = 60000);
+
+    bool vision_in_engine() const { return info_snapshot().vision_in_engine; }
+
     /// Unloads (stops) the supervised engine child while keeping `EngineClient` reloadable via `reload()`.
     bool unload(std::string& out_err);
 
@@ -386,6 +403,26 @@ private:
     bool trace_pending_ = false;
     bool trace_done_ = false;
     std::string trace_reply_line_;
+
+    // Serialized in-engine vision encoding channel (`ENC <in> <out>` -> `ENC OK <rows> <nx> <ny> <ms>` / `ENC ERR ...`)
+    // and bounded RAM-only content-hash dedup cache (cleared on `stop()`).
+    std::mutex enc_op_mu_;
+    std::mutex enc_mu_;
+    std::condition_variable enc_cv_;
+    bool enc_pending_ = false;
+    bool enc_done_ = false;
+    std::string enc_reply_line_;
+
+    struct CachedVisionEmb {
+        int n_rows = 0;
+        std::string record_bytes;
+        uint64_t seq = 0;
+    };
+    std::mutex vision_cache_mu_;
+    std::map<std::string, CachedVisionEmb> vision_cache_;
+    size_t vision_cache_bytes_ = 0;
+    uint64_t vision_cache_clock_ = 0;
+    std::atomic<uint64_t> vision_tmp_seq_{1};
 
     // Protects queue_, bwait_queue_, active_ (solo), admitting_, admitting_slot_, slots_, slot_ends_.
     mutable std::mutex sched_mu_;
