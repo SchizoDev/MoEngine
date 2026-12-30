@@ -80,6 +80,20 @@ inline std::string html_escape_attr(std::string_view in) {
     return out;
 }
 
+inline std::string escape_atem_ctrl(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (i + 1 < s.size() && s[i] == '<' && s[i + 1] == '|') {
+            out += "< |";
+            ++i;
+        } else {
+            out.push_back(s[i]);
+        }
+    }
+    return out;
+}
+
 inline std::string dialect_image_placeholder(DialectKind dialect) {
     switch (dialect) {
         case DialectKind::InstBracket: return "[IMG]";
@@ -93,17 +107,18 @@ inline std::string dialect_image_placeholder(DialectKind dialect) {
 
 inline bool extract_text_content(DialectKind dialect, const moengine::Json* content, const std::string& image_dir,
                           std::string& out, std::string& err,
-                          std::vector<DecodedAttachment>* out_images = nullptr) {
+                          std::vector<DecodedAttachment>* out_images = nullptr,
+                          bool escape_atem_text = false) {
     out.clear();
     if (!content || content->is_null()) return true;
     if (content->is_string()) {
-        out = content->s;
+        out = escape_atem_text ? escape_atem_ctrl(content->s) : content->s;
         return true;
     }
     if (content->is_array()) {
         for (const moengine::Json& part : content->items) {
             if (part.is_string()) {
-                out += part.s;
+                out += escape_atem_text ? escape_atem_ctrl(part.s) : part.s;
                 continue;
             }
             if (!part.is_object()) {
@@ -114,7 +129,7 @@ inline bool extract_text_content(DialectKind dialect, const moengine::Json* cont
             const std::string t = (type && type->is_string()) ? type->s : "";
             if (t == "text" || t == "input_text" || t == "output_text") {
                 const moengine::Json* txt = part.get("text");
-                if (txt && txt->is_string()) out += txt->s;
+                if (txt && txt->is_string()) out += escape_atem_text ? escape_atem_ctrl(txt->s) : txt->s;
             } else if (t == "image_url" || t == "input_image") {
                 std::string url;
                 if (const moengine::Json* iu = part.get("image_url")) {
@@ -155,7 +170,7 @@ inline bool extract_text_content(DialectKind dialect, const moengine::Json* cont
                     return false;
                 }
                 if (!out.empty() && out.back() != '\n') out.push_back('\n');
-                out += att.text_extracted;
+                out += escape_atem_text ? escape_atem_ctrl(att.text_extracted) : att.text_extracted;
             } else {
                 err = "unsupported message content part type '" + t + "'";
                 return false;

@@ -114,7 +114,10 @@ bool render_chat_prompt(DialectKind dialect, const moengine::Json& messages_arr,
         }
         Msg item;
         item.role = role->s;
-        if (!extract_text_content(dialect, m.get("content"), opts.image_dir, item.content, out_err, opts.out_images)) return false;
+        if (!extract_text_content(dialect, m.get("content"), opts.image_dir, item.content, out_err, opts.out_images,
+                                  dialect == DialectKind::AddressedAtem)) {
+            return false;
+        }
         if (const moengine::Json* rc = m.get("reasoning_content"); rc && rc->is_string()) item.reasoning = rc->s;
         if (const moengine::Json* nm = m.get("name"); nm && nm->is_string()) item.name = nm->s;
         if (const moengine::Json* tid = m.get("tool_call_id"); tid && tid->is_string()) item.tool_call_id = tid->s;
@@ -170,25 +173,13 @@ bool render_chat_prompt(DialectKind dialect, const moengine::Json& messages_arr,
     }
 
     if (dialect == DialectKind::AddressedAtem) {
-        auto esc_ctrl = [](const std::string& s) {
-            std::string out;
-            out.reserve(s.size());
-            for (size_t i = 0; i < s.size(); ++i) {
-                if (i + 1 < s.size() && s[i] == '<' && s[i + 1] == '|') {
-                    out += "< |";
-                    ++i;
-                } else {
-                    out.push_back(s[i]);
-                }
-            }
-            return out;
-        };
+        auto esc_ctrl = [](const std::string& s) { return escape_atem_ctrl(s); };
         out_prompt = "<|begin_of_text|>";
         std::string sys;
         for (const auto& m : msgs) {
             if (m.role == "system" || m.role == "developer") {
                 if (!sys.empty()) sys += "\n\n";
-                sys += esc_ctrl(m.content);
+                sys += m.content;
             }
         }
         int strength = 512;
@@ -207,11 +198,11 @@ bool render_chat_prompt(DialectKind dialect, const moengine::Json& messages_arr,
         for (const auto& m : msgs) {
             if (m.role == "system" || m.role == "developer") continue;
             if (m.role == "user") {
-                out_prompt += "<|start|>user<|message|>" + esc_ctrl(m.content) + "<|eot|>";
+                out_prompt += "<|start|>user<|message|>" + m.content + "<|eot|>";
             } else if (m.role == "tool") {
                 const std::string tname = m.name.empty() ? "tool" : m.name;
                 out_prompt += "<|start|>tool " + esc_ctrl(tname) + "<|message|><tool_output name=\"" +
-                              html_escape_attr(tname) + "\">\n" + esc_ctrl(m.content) + "\n</tool_output><|eot|>";
+                              html_escape_attr(tname) + "\">\n" + m.content + "\n</tool_output><|eot|>";
             } else if (m.role == "assistant") {
                 if (!m.reasoning.empty()) {
                     out_prompt += "<|start|>assistant to=self<|message|>" + esc_ctrl(m.reasoning) + "<|eom|>";
@@ -238,7 +229,7 @@ bool render_chat_prompt(DialectKind dialect, const moengine::Json& messages_arr,
                     out_prompt += "<|start|>assistant to=tool<|message|>" + calls + "<|eom|>";
                 }
                 if (!m.content.empty() || !m.tool_calls) {
-                    out_prompt += "<|start|>assistant to=user<|message|>" + esc_ctrl(m.content) + "<|eot|>";
+                    out_prompt += "<|start|>assistant to=user<|message|>" + m.content + "<|eot|>";
                 }
             }
         }

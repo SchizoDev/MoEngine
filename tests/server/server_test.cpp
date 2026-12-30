@@ -1351,17 +1351,25 @@ void test_stage6_multimodal_webui_and_hub() {
     {
         std::ofstream mf(mock_path);
         mf << R"PY(
-import sys
-sys.stdout.write("INFO context=4096 batch_slots=1 text_prompt=1 dialect=chatml eos_ids=0\n")
+import os, struct, sys
+sys.stdout.write("INFO context=4096 batch_slots=1 text_prompt=1 vision=1 vision_in_engine=1 dialect=chatml eos_ids=0\n")
 sys.stdout.write("READY 4096\n")
 sys.stdout.flush()
 for line in sys.stdin:
     line = line.rstrip("\r\n")
     if line == "QUIT": break
-    if line.startswith("GENT "):
-        nbytes = int(line.split()[-1])
+    if line.startswith("ENC "):
+        _, in_p, out_p = line.split()
+        hdr = struct.pack("<iiiii", 0x31455653, 2, 1, 2, 4)
+        with open(out_p, "wb") as f:
+            f.write(hdr + struct.pack("<" + "f" * 8, *([0.0] * 8)))
+        sys.stdout.write("ENC OK 2 1 2 1\n")
+        sys.stdout.flush()
+    elif line.startswith("GENIT ") or line.startswith("GENT "):
+        parts = line.split()
+        nbytes = int(parts[-1])
         prompt = sys.stdin.read(nbytes)
-        ok_img = "<|image_pad|>" in prompt
+        ok_img = ("<|image_pad|><|image_pad|>" in prompt) and (not line.startswith("GENIT ") or os.path.exists(parts[-2]))
         ok_doc = "hello doc" in prompt
         out = f"IMG={int(ok_img)},DOC={int(ok_doc)}"
         for ch in out:
