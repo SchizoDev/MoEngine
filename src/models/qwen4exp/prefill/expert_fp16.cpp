@@ -23,6 +23,19 @@ const uint8_t* Prefill::Run::Chunk::Experts::Group::resident_blob(size_t j) {
 
 bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* blob_dev, int slot) {
     const int32_t e = order[j];
+    const int64_t o0 = m.off[(size_t) e], ne = m.cnt[(size_t) e];
+    if (lay.native) {
+        const auto& f = lay.fmt[(size_t) l];
+        if (f.gu_type == GGML_TYPE_BF16 && f.up_type == GGML_TYPE_BF16 && f.d_type == GGML_TYPE_BF16) {
+            // Native BF16 expert: zero dequantization; run cuBLAS BF16 GEMMs directly on blob_dev ([gate|up] then down)
+            // and release the staging ring slot only after the down GEMM finishes reading blob_dev.
+            m.gemm.bf16(m.Xs + o0 * N, reinterpret_cast<const uint16_t*>(blob_dev), m.GU + o0 * 2 * FF, ne, 2 * FF, N);
+            swiglu_split_bf16(m.GU + o0 * 2 * FF, m.Hh + o0 * FF, ne, m.cs);
+            m.gemm.bf16(m.Hh + o0 * FF, reinterpret_cast<const uint16_t*>(blob_dev + f.down_off), m.Dm + o0 * N, ne, N, FF);
+            if (slot >= 0) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
+            return true;
+        }
+    }
     const int q = (int) (j % DQ);
     if (m.dq_of[q] != (int) j) {
         // The ring buffer holds another expert: dequantize this one, and the resident experts after it whose ring
@@ -87,7 +100,6 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* 
     }
     if (slot >= 0) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
     if (m.dq_live) cudaStreamWaitEvent(m.cs, m.dq_done[q], 0);   // this slot's fp16 weights are made
-    const int64_t o0 = m.off[(size_t) e], ne = m.cnt[(size_t) e];
     m.gemm.f16(m.Xs + o0 * N, m.dq_gu[q], m.GU + o0 * 2 * FF, ne, 2 * FF, N);
     swiglu_interleaved(m.GU + o0 * 2 * FF, m.Hh + o0 * FF, ne, m.cs);
     m.gemm.f16(m.Hh + o0 * FF, m.dq_d[q], m.Dm + o0 * N, ne, N, FF);

@@ -230,11 +230,16 @@ void test_compressed_tensors_experts(const fs::path& root) {
     CHECK(std::memcmp(arena.data(), want.data(), want.size()) == 0);
 }
 
-// ---- (2c) BF16 experts fail fast (both per-expert and fused): no silent on-load PTQ (#264)
+// ---- (2c) BF16 experts load natively (both per-expert 2D and fused 3D): bit-exact copy, zero PTQ (#17)
 void test_bf16_experts(const fs::path& root) {
     const int64_t hidden = 128, ff = 128;
     const size_t n = (size_t) (ff * hidden);
     std::vector<float> gate(n, 0.25f), up(n, 0.5f), down(n, 0.125f);
+    for (size_t i = 0; i < n; ++i) {
+        gate[i] = (float) ((int) (i % 17) - 8) * 0.125f;
+        up[i] = (float) ((int) (i % 13) - 6) * 0.25f;
+        down[i] = (float) ((int) (i % 11) - 5) * 0.0625f;
+    }
     auto to_bf16 = [](const std::vector<float>& v) {
         std::vector<uint8_t> b(v.size() * 2);
         for (size_t i = 0; i < v.size(); ++i) {
@@ -243,40 +248,76 @@ void test_bf16_experts(const fs::path& root) {
         }
         return b;
     };
+    const std::vector<uint8_t> g_bytes = to_bf16(gate);
+    const std::vector<uint8_t> u_bytes = to_bf16(up);
+    const std::vector<uint8_t> d_bytes = to_bf16(down);
     std::vector<SynthTensor> per;
     const std::string base = "model.language_model.layers.0.mlp.experts.0.";
-    per.push_back({base + "gate_proj.weight", "BF16", {ff, hidden}, to_bf16(gate)});
-    per.push_back({base + "up_proj.weight", "BF16", {ff, hidden}, to_bf16(up)});
-    per.push_back({base + "down_proj.weight", "BF16", {hidden, ff}, to_bf16(down)});
+    per.push_back({base + "gate_proj.weight", "BF16", {ff, hidden}, g_bytes});
+    per.push_back({base + "up_proj.weight", "BF16", {ff, hidden}, u_bytes});
+    per.push_back({base + "down_proj.weight", "BF16", {hidden, ff}, d_bytes});
     const fs::path dir_per = root / "bf16_experts_per";
     fs::create_directories(dir_per);
     write_text(dir_per / "config.json", R"({"model_type":"qwen4_moe"})");
     write_safetensors(dir_per / "model.safetensors", per);
 
+    CHECK(direct_expert_type_for_dir(dir_per.string()) == kExpertBf16Type);
+
     DirectMeta meta = small_meta(hidden, ff, 1, 1);
+    const uint64_t blob = direct_expert_blob_bytes(meta, kExpertBf16Type);
+    CHECK(blob == g_bytes.size() + u_bytes.size() + d_bytes.size());
     DirectExpertsReport report;
-    std::vector<uint8_t> arena((size_t) direct_expert_arena_bytes(meta), 0);
+    std::vector<uint8_t> arena((size_t) direct_expert_arena_bytes(meta, kExpertBf16Type), 0);
     std::string err;
     {
         SafetensorsSource src;
         CHECK(src.open_and_bind(dir_per.string(), err));
-        CHECK(!build_direct_experts(src, meta, arena.data(), arena.size(), 1, report, err));
-        CHECK(!err.empty());
+        CHECK(build_direct_experts(src, meta, arena.data(), arena.size(), 1, report, err));
+        if (!err.empty()) std::fprintf(stderr, "  bf16 per experts: %s\n", err.c_str());
+        CHECK(report.expert_type == kExpertBf16Type && report.bf16_source && !report.fp8_source);
+        CHECK(report.experts == 1 && report.bytes == blob);
+        CHECK(std::memcmp(arena.data(), g_bytes.data(), g_bytes.size()) == 0);
+        CHECK(std::memcmp(arena.data() + g_bytes.size(), u_bytes.data(), u_bytes.size()) == 0);
+        CHECK(std::memcmp(arena.data() + g_bytes.size() + u_bytes.size(), d_bytes.data(), d_bytes.size()) == 0);
     }
-    std::vector<float> gu(2 * n, 0.25f);
+
+    // Fused 3-D BF16 experts: [E=2, 2*ff, hidden] + [E=2, hidden, ff]
+    DirectMeta meta2 = small_meta(hidden, ff, 1, 2);
+    std::vector<uint8_t> gu_fused;
+    gu_fused.insert(gu_fused.end(), g_bytes.begin(), g_bytes.end());
+    gu_fused.insert(gu_fused.end(), u_bytes.begin(), u_bytes.end());
+    // Expert 1 has swapped gate/up so we verify slice offsets distinguish experts
+    gu_fused.insert(gu_fused.end(), u_bytes.begin(), u_bytes.end());
+    gu_fused.insert(gu_fused.end(), g_bytes.begin(), g_bytes.end());
+    std::vector<uint8_t> dn_fused;
+    dn_fused.insert(dn_fused.end(), d_bytes.begin(), d_bytes.end());
+    dn_fused.insert(dn_fused.end(), g_bytes.begin(), g_bytes.end());
     std::vector<SynthTensor> fused = {
-        {"model.language_model.layers.0.mlp.experts.gate_up_proj", "BF16", {1, 2 * ff, hidden}, to_bf16(gu)},
-        {"model.language_model.layers.0.mlp.experts.down_proj", "BF16", {1, hidden, ff}, to_bf16(down)},
+        {"model.language_model.layers.0.mlp.experts.gate_up_proj", "BF16", {2, 2 * ff, hidden}, gu_fused},
+        {"model.language_model.layers.0.mlp.experts.down_proj", "BF16", {2, hidden, ff}, dn_fused},
     };
     const fs::path dir_fused = root / "bf16_experts_fused";
     fs::create_directories(dir_fused);
     write_text(dir_fused / "config.json", R"({"model_type":"qwen4_moe"})");
     write_safetensors(dir_fused / "model.safetensors", fused);
+
+    CHECK(direct_expert_type_for_dir(dir_fused.string()) == kExpertBf16Type);
+
+    std::vector<uint8_t> arena2((size_t) direct_expert_arena_bytes(meta2, kExpertBf16Type), 0);
     SafetensorsSource src;
     err.clear();
     CHECK(src.open_and_bind(dir_fused.string(), err));
-    CHECK(!build_direct_experts(src, meta, arena.data(), arena.size(), 1, report, err));
-    CHECK(!err.empty());
+    CHECK(build_direct_experts(src, meta2, arena2.data(), arena2.size(), 2, report, err));
+    if (!err.empty()) std::fprintf(stderr, "  bf16 fused experts: %s\n", err.c_str());
+    CHECK(report.expert_type == kExpertBf16Type && report.bf16_source && report.experts == 2);
+    // Expert 0: [g, u, d]
+    CHECK(std::memcmp(arena2.data(), g_bytes.data(), g_bytes.size()) == 0);
+    CHECK(std::memcmp(arena2.data() + g_bytes.size(), u_bytes.data(), u_bytes.size()) == 0);
+    CHECK(std::memcmp(arena2.data() + 2 * g_bytes.size(), d_bytes.data(), d_bytes.size()) == 0);
+    // Expert 1: [u, g, g]
+    CHECK(std::memcmp(arena2.data() + blob, u_bytes.data(), u_bytes.size()) == 0);
+    CHECK(std::memcmp(arena2.data() + blob + u_bytes.size(), g_bytes.data(), g_bytes.size()) == 0);
+    CHECK(std::memcmp(arena2.data() + blob + 2 * u_bytes.size(), g_bytes.data(), g_bytes.size()) == 0);
 }
 
 // ---- (4) Bit-exact FP8 block-128, FP8 per-tensor, and MXFP8 dense repacking + multi-layer expert probe (#264)
@@ -1176,11 +1217,66 @@ void test_default_zero_ptq(const fs::path& root) {
         write_safetensors(dir_bf / "model.safetensors", tbf);
         SafetensorsSource src_bf;
         CHECK(src_bf.open_and_bind(dir_bf.string(), err));
+        std::vector<uint8_t> arena_bf((size_t) direct_expert_arena_bytes(meta, kExpertBf16Type), 0);
         DirectExpertsReport rep_bf;
         err.clear();
-        CHECK(!build_direct_experts(src_bf, meta, arena.data(), arena.size(), 1, rep_bf, err));
-        CHECK(!err.empty());
+        CHECK(build_direct_experts(src_bf, meta, arena_bf.data(), arena_bf.size(), 1, rep_bf, err));
+        CHECK(rep_bf.expert_type == kExpertBf16Type && rep_bf.bf16_source);
     }
+}
+
+// ---- (10) Dense Qwen4 BF16 checkpoint opens directly without requiring an expert arena (#17)
+void test_dense_bf16_direct_checkpoint(const fs::path& root) {
+    const fs::path dir = root / "dense_qwen4_bf16";
+    fs::create_directories(dir);
+    write_text(dir / "config.json", R"({
+        "model_type": "qwen4",
+        "text_config": {
+            "model_type": "qwen4_text",
+            "hidden_size": 2048,
+            "intermediate_size": 512,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 32,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "linear_conv_kernel_dim": 4,
+            "vocab_size": 128,
+            "max_position_embeddings": 4096,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 1000000.0,
+            "partial_rotary_factor": 0.25,
+            "full_attention_interval": 4,
+            "indexer_n_heads": 4,
+            "indexer_kv_heads": 1,
+            "indexer_head_dim": 128,
+            "indexer_budget": 32,
+            "indexer_compress_ratio": 4,
+            "hc_count": 4,
+            "hc_lowrank": 256,
+            "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"]
+        }
+    })");
+    auto bf16_zeros = [](size_t n) { return std::vector<uint8_t>(n * 2, 0); };
+    std::vector<SynthTensor> t;
+    t.push_back({"model.language_model.layers.0.mlp.gate_proj.weight", "BF16", {512, 2048}, bf16_zeros(512 * 2048)});
+    t.push_back({"model.language_model.layers.0.mlp.up_proj.weight", "BF16", {512, 2048}, bf16_zeros(512 * 2048)});
+    t.push_back({"model.language_model.layers.0.mlp.down_proj.weight", "BF16", {2048, 512}, bf16_zeros(2048 * 512)});
+    write_safetensors(dir / "model.safetensors", t);
+
+    DirectCheckpoint ckpt;
+    DirectOptions opts;
+    opts.read_experts = false;
+    std::string err;
+    CHECK(ckpt.open(dir.string(), opts, false, err));
+    if (!err.empty()) std::fprintf(stderr, "  dense bf16 open: %s\n", err.c_str());
+    CHECK(ckpt.meta().dense());
+    CHECK(ckpt.sections().find("dense") != ckpt.sections().end());
+    CHECK(ckpt.sections().find("dense.index") != ckpt.sections().end());
+    CHECK(ckpt.sections().find("experts.layout") == ckpt.sections().end());
 }
 
 }  // namespace
@@ -1200,6 +1296,7 @@ int main() {
     test_direct_vision(root);
     test_direct_ple(root);
     test_default_zero_ptq(root);
+    test_dense_bf16_direct_checkpoint(root);
 
     fs::remove_all(root, ec);
     if (g_fail != 0) {

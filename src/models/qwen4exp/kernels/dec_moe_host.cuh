@@ -28,8 +28,9 @@ void dec_moe_stage(const DmRouteArgs& a, uint8_t* staging, int64_t stride, int64
 }
 
 bool dec_moe_glue_ok(const NativeExpertLayout& L) {
-    // NVFP4 (40) and FP8_B128 (47) run with raw FP32 activations (zero q8_1 quantization) via native_expert_grouped.
-    if (L.gu_type == 40 || L.gu_type == 47 || L.d_type == 40 || L.d_type == 47) return false;
+    // NVFP4 (40), FP8_B128 (47), and BF16 (30) run with raw FP32 activations (zero q8_1 quantization) via native_expert_grouped.
+    if (L.gu_type == 40 || L.gu_type == 47 || L.gu_type == 30 ||
+        L.d_type == 40 || L.d_type == 47 || L.d_type == 30) return false;
     bool tg = L.gu_type == 16 || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 ||
               L.gu_type == 23 || L.gu_type == 42;
     if (L.up_type != L.gu_type) {

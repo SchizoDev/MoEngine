@@ -125,6 +125,9 @@ public:
     /// Streams `rows` rows of a 2-D tensor from row `row0` into `dst` (contiguous rows of the tensor's own row width), so
     /// a matrix larger than the host wants to hold is read a window at a time.
     bool stream_rows(const TensorBinding& b, int64_t row0, int64_t rows, void* dst, std::string& err) const;
+    /// Streams an arbitrary contiguous byte slice `[byte_offset, byte_offset + nbytes)` of a tensor into `dst`
+    /// (used for 3-D fused expert slices `[experts, rows, cols]` without loading the full tensor).
+    bool stream_slice(const TensorBinding& b, uint64_t byte_offset, uint64_t nbytes, void* dst, std::string& err) const;
 
     /// One line for the loader: the schema, the shards, the tensors and their size per role.
     std::string summary() const;

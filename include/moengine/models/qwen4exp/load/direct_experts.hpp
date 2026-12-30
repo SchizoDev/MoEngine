@@ -27,9 +27,11 @@ namespace moengine::models::qwen4exp::load {
 inline constexpr int kExpertNvfp4Type = 40;
 /// The ggml type id of a bit-exact block-128 FP8 blob (`ggml_type_name` 47: 4-byte F32 scale + 128 E4M3 codes).
 inline constexpr int kExpertFp8B128Type = 47;
+/// The ggml type id of a native BF16 blob (`ggml_type_name` 30: raw 16-bit bfloat16 rows, zero PTQ).
+inline constexpr int kExpertBf16Type = 30;
 
-/// Probes a checkpoint directory's safetensors headers and returns `kExpertFp8B128Type` for native block-128 FP8
-/// experts or `kExpertNvfp4Type` otherwise.
+/// Probes a checkpoint directory's safetensors headers and returns `kExpertFp8B128Type` for native block-128 FP8,
+/// `kExpertBf16Type` for native BF16/F16/F32 experts (2D or fused 3D), or `kExpertNvfp4Type` otherwise.
 int direct_expert_type_for_dir(const std::string& dir);
 
 /// One routed expert's blob: gate | up | down (+ NVFP4 FP32 scale tail when `expert_type == kExpertNvfp4Type`).
@@ -46,14 +48,14 @@ struct DirectExpertsReport {
     int64_t experts = 0;
     uint64_t rows = 0;
     uint64_t bytes = 0;
-    int expert_type = kExpertNvfp4Type; ///< packed ggml type written into the arena (40 NVFP4 or 47 FP8_B128)
+    int expert_type = kExpertNvfp4Type; ///< packed ggml type written into the arena (30 BF16, 40 NVFP4, or 47 FP8_B128)
     bool fp8_source = false;      ///< the checkpoint's experts were block FP8
     bool bf16_source = false;     ///< the checkpoint's experts were BF16/F16/F32
     double seconds = 0.0;
 };
 
 /// Reads every routed expert of the checkpoint into `arena` (the layout's own arrangement), on `threads` workers.
-/// Repacks NVFP4 and block-128 FP8 bit-exactly; refuses on-the-fly weight quantization of BF16/F16/F32 experts.
+/// Repacks NVFP4 and block-128 FP8 bit-exactly, and loads BF16 routed experts natively (2D or fused 3D, zero PTQ).
 bool build_direct_experts(const SafetensorsSource& src, const DirectMeta& meta, uint8_t* arena, uint64_t arena_bytes,
                           int threads, DirectExpertsReport& report, std::string& err);
 

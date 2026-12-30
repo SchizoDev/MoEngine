@@ -61,10 +61,6 @@ bool DirectCheckpoint::open(const std::string& dir, const DirectOptions& opts, b
     if (!source_.open_and_bind(dir, err)) return false;
     if (!meta_.load(source_.index().checkpoint_dir.empty() ? dir : source_.index().checkpoint_dir, err)) return false;
     if (const std::string bad = meta_.validate(); !bad.empty()) { err = "config.json: " + bad; return false; }
-    if (meta_.dense()) {
-        err = "the checkpoint is the dense Qwen4 tower (no experts); the direct loader reads the expert models";
-        return false;
-    }
     if (!tokenizer_.load(dir, tokenizer_spec(meta_), err)) {
         moengine::log::warn("moengine generate", "%s: the tokenizer is not readable (%s)", dir.c_str(), err.c_str());
         err.clear();
@@ -73,7 +69,7 @@ bool DirectCheckpoint::open(const std::string& dir, const DirectOptions& opts, b
     if (fs::is_regular_file(fs::path(dir) / "encoding_qwen4.py")) tokenizer_.chat_protocol = "qwen4";
     if (!adopt_ple_hash(err)) return false;
     if (!build_direct_dense(source_, meta_, dense_, err)) return false;
-    if (opts.read_experts) {
+    if (!meta_.dense() && opts.read_experts) {
         if (!build_direct_experts(source_, meta_, opts.expert_arena, opts.expert_arena_bytes, opts.threads, experts_, err))
             return false;
     }
@@ -98,8 +94,10 @@ bool DirectCheckpoint::open(const std::string& dir, const DirectOptions& opts, b
     sections_.emplace("dense", owned(std::move(dense_.pool)));
     sections_.emplace("dense.index", owned(std::vector<uint8_t>(dense_.index_text.begin(), dense_.index_text.end())));
     sections_.emplace("gguf", owned(std::move(dense_.gguf)));
-    const std::string layout = direct_expert_layout_text(meta_, experts_.expert_type);
-    sections_.emplace("experts.layout", owned(std::vector<uint8_t>(layout.begin(), layout.end())));
+    if (!meta_.dense()) {
+        const std::string layout = direct_expert_layout_text(meta_, experts_.expert_type);
+        sections_.emplace("experts.layout", owned(std::vector<uint8_t>(layout.begin(), layout.end())));
+    }
     if (vision_found) sections_.emplace("vision/mmproj", owned(std::move(mmproj)));
     if (!dflash2.section.empty()) file_sections_.emplace("dflash2", dflash2.section);
     if (!tokenizer_.tokens.empty()) {
@@ -126,17 +124,30 @@ bool DirectCheckpoint::open(const std::string& dir, const DirectOptions& opts, b
                                            dense_.gguf_tensors, extra);
     }
     char buf[320];
-    std::snprintf(buf, sizeof buf,
-                  "%s: %lld layers, %lld experts (%lld used), %s, dense pool %.2f GiB in %llu tensors, served payload "
-                  "%.2f GiB, schema %s",
-                  dir.c_str(), (long long) meta_.layers, (long long) meta_.experts, (long long) meta_.used,
-                  tokenizer_.summary().c_str(), (double) sections_["dense"]->size() / 1073741824.0,
-                  (unsigned long long) dense_.dense_tensors, (double) sections_["gguf"]->size() / 1073741824.0,
-                  source_.schema_name());
+    if (meta_.dense()) {
+        std::snprintf(buf, sizeof buf,
+                      "%s: %lld layers, dense (ff %lld), %s, dense pool %.2f GiB in %llu tensors, served payload "
+                      "%.2f GiB, schema %s",
+                      dir.c_str(), (long long) meta_.layers, (long long) meta_.dense_ff,
+                      tokenizer_.summary().c_str(), (double) sections_["dense"]->size() / 1073741824.0,
+                      (unsigned long long) dense_.dense_tensors, (double) sections_["gguf"]->size() / 1073741824.0,
+                      source_.schema_name());
+    } else {
+        std::snprintf(buf, sizeof buf,
+                      "%s: %lld layers, %lld experts (%lld used), %s, dense pool %.2f GiB in %llu tensors, served payload "
+                      "%.2f GiB, schema %s",
+                      dir.c_str(), (long long) meta_.layers, (long long) meta_.experts, (long long) meta_.used,
+                      tokenizer_.summary().c_str(), (double) sections_["dense"]->size() / 1073741824.0,
+                      (unsigned long long) dense_.dense_tensors, (double) sections_["gguf"]->size() / 1073741824.0,
+                      source_.schema_name());
+    }
     summary_ = buf;
-    if (opts.read_experts) {
-        const char* how = experts_.expert_type == kExpertFp8B128Type ? "block FP8 repacked natively (FP8_B128)"
-                                                                     : "ModelOpt NVFP4 repacked";
+    if (!meta_.dense() && opts.read_experts) {
+        const char* how = experts_.expert_type == kExpertFp8B128Type
+                              ? "block FP8 repacked natively (FP8_B128)"
+                              : experts_.expert_type == kExpertBf16Type
+                                    ? "BF16 copied natively (zero PTQ)"
+                                    : "ModelOpt NVFP4 repacked";
         std::snprintf(buf, sizeof buf, "experts packed: %lld blobs, %.2f GiB, %s, %.1f s (%d threads)",
                       (long long) experts_.experts, (double) experts_.bytes / 1073741824.0, how,
                       experts_.seconds, opts.threads);
