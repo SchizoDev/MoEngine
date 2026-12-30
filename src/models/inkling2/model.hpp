@@ -81,6 +81,7 @@ struct DsparkWeights;
 
 class InklingModel final : public model::LoadedModel {
 public:
+    InklingModel();
     ~InklingModel() override;
 
     const model::ModelDesc& desc() const override { return desc_; }

@@ -280,6 +280,8 @@ bool load_f32_tensor_host(const st::ShardIndex& index, const std::string& name, 
 
 }  // namespace
 
+InklingModel::InklingModel() = default;
+
 InklingModel::~InklingModel() {
     drain_all_sessions();
     wait_dma_host();
@@ -665,7 +667,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     if (req.spec >= 2 && meta_.mtp.present) {
         auto ds = std::make_unique<DsparkWeights>();
         std::string derr;
-        if (!ds->load(req.path, meta_, lm_head_, derr)) {
+        if (!ds->load(source_->checkpoint->dir(), meta_, lm_head_, derr)) {
             return {model::Status::Error, derr};
         }
         spec_window_ = std::min(req.spec, ds->block_size);

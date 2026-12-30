@@ -93,7 +93,7 @@ bool DsparkWeights::load(const std::string& checkpoint_dir, const Inkling2Meta& 
     }
 
     st::ShardIndex idx;
-    if (!idx.open_single(mtp_path.string(), err)) return false;
+    if (!idx.open(mtp_path.string(), err)) return false;
 
     const Inkling2MtpConfig& mc = meta.mtp;
     num_layers = mc.num_hidden_layers;
@@ -210,8 +210,8 @@ bool DsparkWeights::load(const std::string& checkpoint_dir, const Inkling2Meta& 
             err = "inkling2 dspark: tensor '" + name + "' dtype/size mismatch";
             return false;
         }
-        if (cudaMemcpy(static_cast<uint8_t*>(dev_arena) + dst_off, raw.data(), raw.size(),
-                       cudaMemcpyHostToDevice) != cudaSuccess) {  // sync-ok: one-time DSpark load in plan()
+        const cudaError_t ce = cudaMemcpy(static_cast<uint8_t*>(dev_arena) + dst_off, raw.data(), raw.size(), cudaMemcpyHostToDevice);  // sync-ok: one-time DSpark load
+        if (ce != cudaSuccess) {
             err = "inkling2 dspark: cudaMemcpy failed for '" + name + "'";
             return false;
         }
@@ -289,9 +289,9 @@ bool DsparkWeights::load(const std::string& checkpoint_dir, const Inkling2Meta& 
             }
             for (int c = 0; c < 4; ++c) fw[static_cast<size_t>(r) * 4 + c] /= sum;
         }
-        if (cudaMemcpy(ptr_f32(off_alpha), fw.data(), fw.size() * 4u, cudaMemcpyHostToDevice) != cudaSuccess) {  // sync-ok: one-time load
+        if (cudaMemcpy(ptr_f32(off_alpha), fw.data(), fw.size() * 4u, cudaMemcpyHostToDevice) != cudaSuccess) {  // sync-ok: one-time DSpark load
             release();
-            err = "inkling2 dspark: cudaMemcpy(fuse_alpha) failed";
+            err = "inkling2 dspark: fuse_alpha upload failed";
             return false;
         }
     }
@@ -315,10 +315,10 @@ bool DsparkWeights::load(const std::string& checkpoint_dir, const Inkling2Meta& 
             std::memcpy(w_ctx.data() + static_cast<size_t>(r) * (2 * H),
                         src + static_cast<size_t>(r) * cols + (2 * R), static_cast<size_t>(2 * H) * 2u);
         }
-        if (cudaMemcpy(ptr_u16(off_rnn_st), w_st.data(), w_st.size() * 2u, cudaMemcpyHostToDevice) != cudaSuccess ||  // sync-ok: one-time load
-            cudaMemcpy(ptr_u16(off_rnn_ctx), w_ctx.data(), w_ctx.size() * 2u, cudaMemcpyHostToDevice) != cudaSuccess) {  // sync-ok: one-time load
+        if (cudaMemcpy(ptr_u16(off_rnn_st), w_st.data(), w_st.size() * 2u, cudaMemcpyHostToDevice) != cudaSuccess ||  // sync-ok: one-time DSpark load
+            cudaMemcpy(ptr_u16(off_rnn_ctx), w_ctx.data(), w_ctx.size() * 2u, cudaMemcpyHostToDevice) != cudaSuccess) {  // sync-ok: one-time DSpark load
             release();
-            err = "inkling2 dspark: cudaMemcpy(rnn_proj) failed";
+            err = "inkling2 dspark: rnn_proj upload failed";
             return false;
         }
         std::vector<float> rb;
@@ -326,9 +326,9 @@ bool DsparkWeights::load(const std::string& checkpoint_dir, const Inkling2Meta& 
             release();
             return false;
         }
-        if (cudaMemcpy(ptr_f32(off_rnn_bias), rb.data(), rb.size() * 4u, cudaMemcpyHostToDevice) != cudaSuccess) {  // sync-ok: one-time load
+        if (cudaMemcpy(ptr_f32(off_rnn_bias), rb.data(), rb.size() * 4u, cudaMemcpyHostToDevice) != cudaSuccess) {  // sync-ok: one-time DSpark load
             release();
-            err = "inkling2 dspark: cudaMemcpy(rnn_bias) failed";
+            err = "inkling2 dspark: rnn_bias upload failed";
             return false;
         }
     }
