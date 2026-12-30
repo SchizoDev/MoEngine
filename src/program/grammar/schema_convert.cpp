@@ -1056,14 +1056,14 @@ struct SchemaConverter::Impl {
 
             const size_t n_opt = optional_props.size();
             std::vector<std::string> rest_rules(n_opt);
-            for (size_t idx = n_opt; idx-- > 0;) {
+            for (size_t idx = n_opt; idx-- > 1;) {
                 const OptProp& p = optional_props[idx];
                 const std::string comma_ref = "( \",\" space " + p.kv_rule + " )";
                 std::string body = comma_ref + (p.is_additional ? "*" : "?");
                 if (idx + 1 < n_opt) {
                     body += " " + rest_rules[idx + 1];
                 }
-                rest_rules[idx] = add_rule(name + (name.empty() ? "" : "-") + p.name + "-rest", body);
+                rest_rules[idx] = add_rule(name + (name.empty() ? "" : "-") + optional_props[idx - 1].name + "-rest", body);
             }
             for (size_t i = 0; i < n_opt; i++) {
                 if (i > 0) rule += " | ";
