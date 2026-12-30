@@ -391,7 +391,7 @@ int serve_cpp_subcommand(int argc, char** argv) {
     moengine::log::info("moengine serve", "%s", ready_msg);
     server.push_log(ready_msg);
 
-    while (!g_stop_requested.load() && router.any_alive_or_unloaded()) {
+    while (!g_stop_requested.load() && router.should_keep_running()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 

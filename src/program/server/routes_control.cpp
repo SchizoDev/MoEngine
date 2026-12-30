@@ -351,8 +351,14 @@ void HttpServer::handle_load_unload(int fd, const HttpRequest& req, const std::s
         if (!router_->load_model(target_model, err)) {
             push_log("load failed: " + err, "ctrl", "err");
             const bool nf = err.find("not found") != std::string::npos;
-            send_error(fd, nf ? 404 : 503, nf ? "Not Found" : "Service Unavailable",
-                       nf ? "not_found_error" : "server_error", err, cors);
+            const bool busy = err.find("is busy") != std::string::npos;
+            if (nf) {
+                send_error(fd, 404, "Not Found", "not_found_error", err, cors);
+            } else if (busy) {
+                send_error(fd, 409, "Conflict", "conflict", err, cors, "Retry-After: 2\r\n");
+            } else {
+                send_error(fd, 503, "Service Unavailable", "server_error", err, cors);
+            }
             return;
         }
         push_log("loaded " + active_engine_ref().model_name(), "ctrl", "info");

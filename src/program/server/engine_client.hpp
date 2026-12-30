@@ -201,6 +201,10 @@ public:
     int batch_slots() const { return info_.batch_slots; }
     int active_slots() const;
     int queue_depth() const;
+    /// True if any generation request is active, admitting, queued, waiting on KV, or running vision `ENC`.
+    bool is_busy() const;
+    /// Best-effort estimate of this engine child's host RAM footprint in MiB from its reported `READY`/`INFO` telemetry.
+    int64_t estimated_ram_mib() const;
 
     struct SlotSnapshot {
         int id = 0;
@@ -279,6 +283,9 @@ public:
 
     /// Unloads (stops) the supervised engine child while keeping `EngineClient` reloadable via `reload()`.
     bool unload(std::string& out_err);
+
+    /// Unconditionally stops an idle/parked or failed child and marks it unloaded (never fails due to busy checks).
+    void force_unload();
 
     /// Reloads (starts) the supervised engine child using the initial `EngineStartOptions`.
     bool reload(std::string& out_err);
@@ -407,7 +414,7 @@ private:
     // Serialized in-engine vision encoding channel (`ENC <in> <out>` -> `ENC OK <rows> <nx> <ny> <ms>` / `ENC ERR ...`)
     // and bounded RAM-only content-hash dedup cache (cleared on `stop()`).
     std::mutex enc_op_mu_;
-    std::mutex enc_mu_;
+    mutable std::mutex enc_mu_;
     std::condition_variable enc_cv_;
     bool enc_pending_ = false;
     bool enc_done_ = false;

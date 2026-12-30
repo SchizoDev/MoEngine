@@ -92,7 +92,8 @@ private:
     void send_text(int fd, int status, const std::string& reason, const std::string& content_type,
                    const std::string& body, const std::string& cors_origin = {});
     void send_error(int fd, int status, const std::string& reason, const std::string& type,
-                    const std::string& message, const std::string& cors_origin = {});
+                    const std::string& message, const std::string& cors_origin = {},
+                    const std::string& extra_headers = {});
     bool send_sse_headers(int fd, const std::string& cors_origin);
     bool send_sse_data(int fd, const std::string& payload);
     bool send_sse_event(int fd, const std::string& event_name, const std::string& payload);

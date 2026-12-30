@@ -2651,6 +2651,226 @@ for line in sys.stdin:
     std::printf("serve_cpp Issue #5 multimodal vision pipeline tests: PASS\n");
 }
 
+void test_issue16_swap_drain_lease_and_resilience() {
+    const std::string mock_path = "/tmp/moengine_issue16_mock.py";
+    const std::string events_path = "/tmp/moengine_issue16_events.log";
+    (void) std::remove(events_path.c_str());
+    {
+        std::ofstream mf(mock_path);
+        mf << R"PY(
+import sys, time
+name = sys.argv[1]
+ev = sys.argv[2]
+def log(msg):
+    with open(ev, "a") as f:
+        f.write(f"{name}:{msg}\n")
+log("START")
+sys.stdout.write("INFO context=4096 batch_slots=1 text_prompt=1 dialect=chatml eos_ids=0 ram_experts_bytes=4294967296\n")
+sys.stdout.write("READY 4096\n")
+sys.stdout.flush()
+for line in sys.stdin:
+    s = line.rstrip("\r\n")
+    if s == "QUIT":
+        log("QUIT")
+        break
+    elif s.startswith("SLEEP"):
+        log("SLEEP")
+        sys.stdout.write("VRAM vram_free_mib=22000 expert_slots=0 parked_mib=4096\n")
+        sys.stdout.flush()
+    elif s == "WAKE":
+        log("WAKE")
+        sys.stdout.write("VRAM vram_free_mib=18000 expert_slots=100\n")
+        sys.stdout.flush()
+    elif s.startswith("CACHE TRIM"):
+        log("CACHE_TRIM")
+        sys.stdout.write("CACHE conversations=0 ram_mib=0 prefix_mib=0\n")
+        sys.stdout.flush()
+    elif s.startswith("CACHE BUDGET"):
+        sys.stdout.write("CACHE budget_mib=4096\n")
+        sys.stdout.flush()
+    elif s.startswith("GENT "):
+        parts = s.split()
+        nbytes = int(parts[-1])
+        prompt = sys.stdin.read(nbytes)
+        if "SLOW" in prompt:
+            time.sleep(0.25)
+        out = f"FROM:{name}"
+        for ch in out:
+            sys.stdout.write(f"TOK {ord(ch)}\n")
+        sys.stdout.write(f"DONE {len(out)} 4 1.0 1.0 stop\n")
+        sys.stdout.flush()
+)PY";
+    }
+
+    // 1. Bounded drain succeeds when an in-flight request finishes within swap_drain_timeout_ms.
+    {
+        ServeConfig rcfg;
+        rcfg.host = "127.0.0.1";
+        rcfg.port = 0;
+        rcfg.ram_floor_mib = 4096;
+        rcfg.model_cache_mib = 16384;
+        rcfg.swap_drain_timeout_ms = 2000;
+        {
+            ModelEntryConfig a;
+            a.model_path = "/tmp/alpha16";
+            a.served_name = "alpha";
+            a.park = true;
+            a.override_argv = {"/usr/bin/python3", "-u", mock_path, "alpha", events_path};
+            rcfg.models.push_back(std::move(a));
+
+            ModelEntryConfig b;
+            b.model_path = "/tmp/beta16";
+            b.served_name = "beta";
+            b.park = true;
+            b.override_argv = {"/usr/bin/python3", "-u", mock_path, "beta", events_path};
+            rcfg.models.push_back(std::move(b));
+
+            ModelEntryConfig broken;
+            broken.model_path = "/tmp/broken16";
+            broken.served_name = "broken";
+            broken.park = false;
+            broken.override_argv = {"/usr/bin/python3", "-c", "import sys; sys.exit(2)"};
+            rcfg.models.push_back(std::move(broken));
+        }
+
+        std::atomic<int64_t> sim_avail_ram{32768};
+        ModelRouter router(rcfg);
+        router.set_avail_ram_fn([&] { return sim_avail_ram.load(); });
+        std::string err;
+        CHECK(router.start_default(err), "issue16 start_default: %s", err.c_str());
+
+        HttpServerConfig hcfg;
+        hcfg.host = "127.0.0.1";
+        hcfg.port = 0;
+        CHECK(build_security_policy("127.0.0.1", "", {}, {}, hcfg.security, err), "issue16 policy");
+        HttpServer server(router, hcfg);
+        CHECK(server.start(err), "issue16 server start: %s", err.c_str());
+        const uint16_t port = server.bound_port();
+
+        auto post_chat = [&](const std::string& model, const std::string& content) {
+            const std::string body = R"({"model":")" + model + R"(","messages":[{"role":"user","content":")" + content + R"("}]})";
+            return http_exchange(
+                port, "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: " +
+                          std::to_string(body.size()) + "\r\n\r\n" + body);
+        };
+
+        // Fire a 250ms request on alpha, then immediately request beta -> swap must drain and succeed!
+        RawHttpReply slow_r, swap_r;
+        std::thread t_slow([&] { slow_r = post_chat("alpha", "SLOW"); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        std::thread t_swap([&] { swap_r = post_chat("beta", "fast"); });
+        t_slow.join();
+        t_swap.join();
+        CHECK(slow_r.status == 200 && slow_r.body.find("FROM:alpha") != std::string::npos,
+              "issue16 slow alpha req failed: status=%d body=%s", slow_r.status, slow_r.body.c_str());
+        CHECK(swap_r.status == 200 && swap_r.body.find("FROM:beta") != std::string::npos,
+              "issue16 drained swap to beta failed: status=%d body=%s", swap_r.status, swap_r.body.c_str());
+        CHECK(router.parked_count() == 1, "issue16 expected alpha parked after swap, got %zu", router.parked_count());
+
+        // 2. While beta holds an active ModelLease (pre-generate/ENC), busy RAM guard evicts parked alpha at ram_floor_mib!
+        {
+            ModelLease lease;
+            std::string lerr;
+            CHECK(router.acquire_model("beta", lease, lerr) && lease, "issue16 acquire beta lease: %s", lerr.c_str());
+            sim_avail_ram.store(3500);  // below 4096 floor, above 2048 idle evict_floor
+            router.guard_once();
+            CHECK(router.parked_count() == 0,
+                  "issue16 expected parked alpha evicted immediately while beta is busy below ram_floor_mib");
+        }
+        sim_avail_ram.store(32768);
+
+        // 3. Failed swap to broken child must NEVER force-shutdown multi-model supervisor (`should_keep_running()`).
+        {
+            auto r = post_chat("broken", "hi");
+            CHECK(r.status == 503, "issue16 broken model should return 503, got %d", r.status);
+            CHECK(router.should_keep_running(), "issue16 multi-model router must stay alive after failed model load");
+        }
+
+        // 4. Re-load alpha cleanly after failed swap.
+        {
+            auto r = post_chat("alpha", "recovered");
+            CHECK(r.status == 200 && r.body.find("FROM:alpha") != std::string::npos,
+                  "issue16 recovery to alpha after broken swap: status=%d body=%s", r.status, r.body.c_str());
+        }
+
+        server.stop();
+        router.stop_all();
+    }
+
+    // 5. Drain timeout returns 409 Conflict + Retry-After and leaves outgoing model untouched (no dual-GPU load).
+    {
+        ServeConfig rcfg;
+        rcfg.host = "127.0.0.1";
+        rcfg.port = 0;
+        rcfg.ram_floor_mib = 4096;
+        rcfg.model_cache_mib = 16384;
+        rcfg.swap_drain_timeout_ms = 120;
+        {
+            ModelEntryConfig a;
+            a.model_path = "/tmp/alpha16b";
+            a.served_name = "alpha";
+            a.park = true;
+            a.override_argv = {"/usr/bin/python3", "-u", mock_path, "alpha", events_path};
+            rcfg.models.push_back(std::move(a));
+
+            ModelEntryConfig b;
+            b.model_path = "/tmp/beta16b";
+            b.served_name = "beta";
+            b.park = true;
+            b.override_argv = {"/usr/bin/python3", "-u", mock_path, "beta", events_path};
+            rcfg.models.push_back(std::move(b));
+        }
+
+        ModelRouter router(rcfg);
+        std::string err;
+        CHECK(router.start_default(err), "issue16 timeout start_default: %s", err.c_str());
+
+        HttpServerConfig hcfg;
+        hcfg.host = "127.0.0.1";
+        hcfg.port = 0;
+        CHECK(build_security_policy("127.0.0.1", "", {}, {}, hcfg.security, err), "issue16 timeout policy");
+        HttpServer server(router, hcfg);
+        CHECK(server.start(err), "issue16 timeout server start: %s", err.c_str());
+        const uint16_t port = server.bound_port();
+
+        ModelLease pin;
+        CHECK(router.acquire_model("alpha", pin, err) && pin, "issue16 pin alpha lease: %s", err.c_str());
+
+        // Swap via /v1/chat/completions while alpha lease is pinned -> 409 Conflict + Retry-After: 2
+        {
+            const std::string body = R"({"model":"beta","messages":[{"role":"user","content":"hi"}]})";
+            auto r = http_exchange(
+                port, "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: " +
+                          std::to_string(body.size()) + "\r\n\r\n" + body);
+            CHECK(r.status == 409 && r.body.find("is busy") != std::string::npos,
+                  "issue16 busy chat swap expected 409, got status=%d body=%s", r.status, r.body.c_str());
+            CHECK(r.headers.find("Retry-After: 2") != std::string::npos,
+                  "issue16 busy chat swap missing Retry-After header: %s", r.headers.c_str());
+        }
+        // Swap via /models/load while alpha lease is pinned -> 409 Conflict + beta never started!
+        {
+            const std::string body = R"({"model":"beta"})";
+            auto r = http_exchange(
+                port, "POST /models/load HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: " +
+                          std::to_string(body.size()) + "\r\n\r\n" + body);
+            CHECK(r.status == 409 && r.body.find("is busy") != std::string::npos,
+                  "issue16 busy /models/load expected 409, got status=%d body=%s", r.status, r.body.c_str());
+            EngineClient* beta = router.find_engine("beta");
+            CHECK(beta && !beta->alive(), "issue16 beta must NOT have started while alpha is busy");
+            EngineClient* alpha = router.find_engine("alpha");
+            CHECK(alpha && alpha->alive() && !alpha->asleep(), "issue16 alpha must stay active and awake on drain timeout");
+        }
+
+        pin.release();
+        server.stop();
+        router.stop_all();
+    }
+
+    (void) std::remove(mock_path.c_str());
+    (void) std::remove(events_path.c_str());
+    std::printf("serve_cpp Issue #16 swap drain, ModelLease, and lifecycle resilience tests: PASS\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2669,6 +2889,7 @@ int main() {
     test_slot_affinity_selection();
     test_issue4_http_openai_parity();
     test_issue5_multimodal_vision_pipeline();
+    test_issue16_swap_drain_lease_and_resilience();
     if (g_fail == 0) {
         std::printf("serve_cpp_test: ALL PASSED\n");
         return 0;

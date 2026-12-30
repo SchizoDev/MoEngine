@@ -1,4 +1,4 @@
-// src/program/server/router.cpp - Multi-model router, SLEEP/WAKE RAM parking, and RAM guard.
+// src/program/server/router.cpp - Multi-model router, bounded swap drain, SLEEP/WAKE RAM parking, and RAM guard.
 #include "router.hpp"
 
 #include "moengine/log.hpp"
@@ -16,6 +16,43 @@ double mono_now_s() {
     return std::chrono::duration<double>(clock::now().time_since_epoch()).count();
 }
 }  // namespace
+
+ModelLease::~ModelLease() {
+    release();
+}
+
+ModelLease::ModelLease(ModelLease&& other) noexcept
+    : router_(other.router_), idx_(other.idx_), engine_(other.engine_), modifier_(std::move(other.modifier_)) {
+    other.router_ = nullptr;
+    other.idx_ = -1;
+    other.engine_ = nullptr;
+    other.modifier_ = {};
+}
+
+ModelLease& ModelLease::operator=(ModelLease&& other) noexcept {
+    if (this != &other) {
+        release();
+        router_ = other.router_;
+        idx_ = other.idx_;
+        engine_ = other.engine_;
+        modifier_ = std::move(other.modifier_);
+        other.router_ = nullptr;
+        other.idx_ = -1;
+        other.engine_ = nullptr;
+        other.modifier_ = {};
+    }
+    return *this;
+}
+
+void ModelLease::release() {
+    if (router_ && idx_ >= 0) {
+        router_->release_lease(idx_);
+    }
+    router_ = nullptr;
+    idx_ = -1;
+    engine_ = nullptr;
+    modifier_ = {};
+}
 
 ModelRouter::ModelRouter(EngineClient& external_engine) : external_mode_(true) {
     Entry e;
@@ -46,13 +83,30 @@ ModelRouter::~ModelRouter() {
     stop_all();
 }
 
+void ModelRouter::release_lease(int idx) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (idx >= 0 && static_cast<size_t>(idx) < entries_.size()) {
+            if (entries_[static_cast<size_t>(idx)].in_flight_leases > 0) {
+                --entries_[static_cast<size_t>(idx)].in_flight_leases;
+            }
+        }
+    }
+    lease_cv_.notify_all();
+}
+
 void ModelRouter::set_avail_ram_fn(std::function<int64_t()> fn) {
     std::lock_guard<std::mutex> lk(mu_);
     avail_ram_fn_ = std::move(fn);
 }
 
 int64_t ModelRouter::query_avail_ram_mib() const {
-    if (avail_ram_fn_) return avail_ram_fn_();
+    std::function<int64_t()> fn;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        fn = avail_ram_fn_;
+    }
+    if (fn) return fn();
     return static_cast<int64_t>(moengine::platform::available_memory() >> 20);
 }
 
@@ -102,51 +156,78 @@ int ModelRouter::find_index_locked(const std::string& name, ResolvedModifier* ou
     return -1;
 }
 
+void ModelRouter::reap_dead_parked_locked() {
+    for (auto& e : entries_) {
+        if (e.parked && (!e.ptr || !e.ptr->alive())) {
+            e.parked = false;
+            e.parked_mib = 0;
+        }
+    }
+}
+
 bool ModelRouter::start_default(std::string& err) {
     if (external_mode_) return true;
-    std::lock_guard<std::mutex> lk(mu_);
+    std::lock_guard<std::mutex> swap_lk(swap_mu_);
     if (entries_.empty()) {
         err = "no models configured";
         return false;
     }
     auto& e = entries_[0];
     if (!e.ptr->start(build_start_opts(e.cfg), err, cfg_.startup_timeout_ms)) return false;
-    active_idx_ = 0;
-    e.last_used_seq = ++use_seq_;
-    e.last_used_ts = mono_now_s();
-    e.parked = false;
-    recompute_active_cache_budget_locked();
+    const int64_t est_ram = e.ptr->estimated_ram_mib();
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        active_idx_ = 0;
+        e.last_used_seq = ++use_seq_;
+        e.last_used_ts = mono_now_s();
+        e.parked = false;
+        e.parked_mib = 0;
+        if (est_ram > e.last_known_ram_mib) e.last_known_ram_mib = est_ram;
+    }
+    recompute_active_cache_budget_swap_locked();
     return true;
 }
 
-void ModelRouter::recompute_active_cache_budget_locked() {
+void ModelRouter::recompute_active_cache_budget_swap_locked() {
     if (external_mode_ || cfg_.ram_floor_mib <= 0) return;
-    if (active_idx_ < 0 || static_cast<size_t>(active_idx_) >= entries_.size()) return;
-    auto& act = entries_[static_cast<size_t>(active_idx_)];
-    if (!act.ptr || !act.ptr->alive() || !act.ptr->ready() || act.ptr->asleep()) return;
-    if (act.ptr->active_slots() > 0) return;
-    const auto& raw = act.ptr->info().raw;
-    if (raw.find("ram_ledger_usable_mib") == raw.end() && raw.find("host_kv_budget_mib") == raw.end()) return;
+    EngineClient* act_ptr = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (active_idx_ < 0 || static_cast<size_t>(active_idx_) >= entries_.size()) return;
+        act_ptr = entries_[static_cast<size_t>(active_idx_)].ptr;
+    }
+    if (!act_ptr || !act_ptr->alive() || !act_ptr->ready() || act_ptr->asleep()) return;
+    if (act_ptr->is_busy()) return;
+    const EngineInfo snap = act_ptr->info_snapshot();
+    if (snap.raw.find("ram_ledger_usable_mib") == snap.raw.end() &&
+        snap.raw.find("host_kv_budget_mib") == snap.raw.end()) {
+        return;
+    }
     const int64_t avail = query_avail_ram_mib();
     if (avail <= 0) return;
     const int64_t headroom = std::max<int64_t>(0, avail - cfg_.ram_floor_mib);
-    const int64_t used_host = std::max<int64_t>(0, act.ptr->info().host_kv_used_mib + act.ptr->info().swap_preempt_mib);
+    const int64_t used_host = std::max<int64_t>(0, snap.host_kv_used_mib + snap.swap_preempt_mib);
     int64_t new_cap = used_host + headroom;
     if (cfg_.model_cache_mib > 0) new_cap = std::min<int64_t>(new_cap, cfg_.model_cache_mib);
     std::map<std::string, std::string> kv;
     std::string cerr;
-    (void) act.ptr->run_control_command("CACHE BUDGET " + std::to_string(std::max<int64_t>(0, new_cap)),
+    (void) act_ptr->run_control_command("CACHE BUDGET " + std::to_string(std::max<int64_t>(0, new_cap)),
                                         "CACHE ", kv, cerr, 5000);
 }
 
 void ModelRouter::stop_all() {
     stop_ram_guard();
     if (external_mode_) return;
-    std::lock_guard<std::mutex> lk(mu_);
+    std::lock_guard<std::mutex> swap_lk(swap_mu_);
     for (auto& e : entries_) {
         if (e.owned) e.owned->stop();
-        e.parked = false;
-        e.parked_mib = 0;
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto& e : entries_) {
+            e.parked = false;
+            e.parked_mib = 0;
+        }
     }
 }
 
@@ -155,7 +236,7 @@ void ModelRouter::start_ram_guard() {
     if (guard_running_.exchange(true)) return;
     guard_thread_ = std::thread([this] {
         while (guard_running_.load()) {
-            for (int i = 0; i < 20 && guard_running_.load(); ++i) {
+            for (int i = 0; i < 5 && guard_running_.load(); ++i) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
             if (!guard_running_.load()) break;
@@ -169,25 +250,29 @@ void ModelRouter::stop_ram_guard() {
     if (guard_thread_.joinable()) guard_thread_.join();
 }
 
-void ModelRouter::evict_lru_parked_locked(int64_t needed_free_mib, int64_t budget_cap_mib, int exclude_idx) {
+void ModelRouter::evict_lru_parked_swap_locked(int64_t needed_free_mib, int64_t budget_cap_mib, int exclude_idx) {
     for (;;) {
         int64_t total_parked = 0;
         std::vector<ResidentObject> objs;
         std::map<std::string, int> obj_to_idx;
-        for (size_t i = 0; i < entries_.size(); ++i) {
-            if (static_cast<int>(i) == exclude_idx) continue;
-            const auto& e = entries_[i];
-            if (e.parked && e.ptr && e.ptr->alive()) {
-                const int64_t pmib = std::max<int64_t>(1, e.parked_mib);
-                total_parked += pmib;
-                ResidentObject ro;
-                ro.obj_id = "park:" + std::to_string(i);
-                ro.model_id = e.cfg.served_name;
-                ro.kind = ObjectKind::WeightRamSlab;
-                ro.bytes_used = pmib << 20;
-                ro.last_access_ts = e.last_used_ts;
-                objs.push_back(ro);
-                obj_to_idx[ro.obj_id] = static_cast<int>(i);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            reap_dead_parked_locked();
+            for (size_t i = 0; i < entries_.size(); ++i) {
+                if (static_cast<int>(i) == exclude_idx) continue;
+                const auto& e = entries_[i];
+                if (e.parked && e.ptr && e.ptr->alive()) {
+                    const int64_t pmib = std::max<int64_t>(1, e.parked_mib);
+                    total_parked += pmib;
+                    ResidentObject ro;
+                    ro.obj_id = "park:" + std::to_string(i);
+                    ro.model_id = e.cfg.served_name;
+                    ro.kind = ObjectKind::WeightRamSlab;
+                    ro.bytes_used = pmib << 20;
+                    ro.last_access_ts = e.last_used_ts;
+                    objs.push_back(ro);
+                    obj_to_idx[ro.obj_id] = static_cast<int>(i);
+                }
             }
         }
         if (objs.empty()) break;
@@ -209,62 +294,100 @@ void ModelRouter::evict_lru_parked_locked(int64_t needed_free_mib, int64_t budge
                             "arbitrator evicting parked model %s (vd=%.3f, prio=%.1f, avail=%lld MiB, floor=%lld MiB)",
                             ve.cfg.served_name.c_str(), actions.front().value_density, ve.cfg.priority,
                             static_cast<long long>(avail), static_cast<long long>(needed_free_mib));
-        std::string uerr;
-        (void) ve.ptr->unload(uerr);
-        ve.parked = false;
-        ve.parked_mib = 0;
+        ve.ptr->force_unload();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            ve.parked = false;
+            ve.parked_mib = 0;
+        }
         arbitrator_evictions_.fetch_add(1);
     }
 }
 
 void ModelRouter::guard_once() {
-    std::lock_guard<std::mutex> lk(mu_);
+    std::unique_lock<std::mutex> swap_lk(swap_mu_, std::try_to_lock);
+    if (!swap_lk.owns_lock()) return;  // swap in progress; skip this tick
     if (cfg_.ram_floor_mib <= 0) return;
-    int64_t avail = query_avail_ram_mib();
-    if (avail >= cfg_.ram_floor_mib) return;
 
-    // 1. KV-last step: try batch-safe CACHE TRIM on active idle model first (zero disk writes).
-    if (active_idx_ >= 0 && static_cast<size_t>(active_idx_) < entries_.size()) {
-        auto& act = entries_[static_cast<size_t>(active_idx_)];
-        if (act.ptr && act.ptr->alive() && act.ptr->ready() && !act.ptr->asleep()) {
-            const int64_t trim_mib = std::max<int64_t>(1024, (cfg_.ram_floor_mib - avail) + 512);
-            std::map<std::string, std::string> kv;
-            std::string cerr;
-            const auto rc = act.ptr->run_control_command(
-                "CACHE TRIM " + std::to_string(trim_mib), "CACHE ", kv, cerr, 15000);
-            if (rc == EngineClient::ControlResult::Ok) {
-                avail = query_avail_ram_mib();
-                if (avail >= cfg_.ram_floor_mib) return;
-            }
+    int act_idx = -1;
+    EngineClient* act_ptr = nullptr;
+    bool act_has_leases = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        reap_dead_parked_locked();
+        act_idx = active_idx_;
+        if (act_idx >= 0 && static_cast<size_t>(act_idx) < entries_.size()) {
+            act_ptr = entries_[static_cast<size_t>(act_idx)].ptr;
+            act_has_leases = entries_[static_cast<size_t>(act_idx)].in_flight_leases > 0;
         }
     }
 
-    // 2. Final resort: evict LRU parked model only below evict_floor (2 GiB buffer when active model present).
-    const bool has_active = (active_idx_ >= 0 && static_cast<size_t>(active_idx_) < entries_.size() &&
-                             entries_[static_cast<size_t>(active_idx_)].ptr->alive());
+    int64_t avail = query_avail_ram_mib();
+    if (avail >= cfg_.ram_floor_mib) return;
+
+    const bool has_active = act_ptr && act_ptr->alive();
+    const bool act_busy = has_active && (act_has_leases || act_ptr->is_busy());
+
+    // 1. KV-last step: try batch-safe CACHE TRIM on active idle model first (zero disk writes).
+    if (has_active && !act_busy && act_ptr->ready() && !act_ptr->asleep()) {
+        const int64_t trim_mib = std::max<int64_t>(1024, (cfg_.ram_floor_mib - avail) + 512);
+        std::map<std::string, std::string> kv;
+        std::string cerr;
+        const auto rc = act_ptr->run_control_command(
+            "CACHE TRIM " + std::to_string(trim_mib), "CACHE ", kv, cerr, 5000);
+        if (rc == EngineClient::ControlResult::Ok) {
+            avail = query_avail_ram_mib();
+            if (avail >= cfg_.ram_floor_mib) return;
+        }
+    }
+
+    // 2. Evict LRU parked models: immediately at `ram_floor_mib` when active model is busy (e.g. long prefill
+    // growing host KV faster than the 2 GiB buffer), or below `evict_floor` when active model is idle.
     const int64_t evict_floor =
-        (has_active && cfg_.ram_floor_mib > 3072) ? std::max<int64_t>(1024, cfg_.ram_floor_mib - 2048) : cfg_.ram_floor_mib;
+        (has_active && !act_busy && cfg_.ram_floor_mib > 3072)
+            ? std::max<int64_t>(1024, cfg_.ram_floor_mib - 2048)
+            : cfg_.ram_floor_mib;
     if (avail < evict_floor) {
         size_t before_parked = 0;
-        for (const auto& e : entries_) if (e.parked && e.ptr && e.ptr->alive()) ++before_parked;
-        evict_lru_parked_locked(evict_floor, cfg_.model_cache_mib, active_idx_);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (const auto& e : entries_) if (e.parked && e.ptr && e.ptr->alive()) ++before_parked;
+        }
+        evict_lru_parked_swap_locked(evict_floor, cfg_.model_cache_mib, act_idx);
         size_t after_parked = 0;
-        for (const auto& e : entries_) if (e.parked && e.ptr && e.ptr->alive()) ++after_parked;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (const auto& e : entries_) if (e.parked && e.ptr && e.ptr->alive()) ++after_parked;
+        }
         if (after_parked < before_parked) {
-            recompute_active_cache_budget_locked();
+            recompute_active_cache_budget_swap_locked();
         }
     }
 }
 
-bool ModelRouter::park_or_unload_locked(Entry& e) {
+bool ModelRouter::park_or_unload_swap_locked(int idx, std::string& out_err) {
+    auto& e = entries_[static_cast<size_t>(idx)];
     if (!e.ptr || !e.ptr->alive()) {
+        std::lock_guard<std::mutex> lk(mu_);
         e.parked = false;
         e.parked_mib = 0;
         return true;
     }
+
+    const int64_t est_ram = e.ptr->estimated_ram_mib();
+    if (est_ram > 0) {
+        std::lock_guard<std::mutex> lk(mu_);
+        e.last_known_ram_mib = std::max(e.last_known_ram_mib, est_ram);
+    }
+
     if (!e.cfg.park || cfg_.model_cache_mib <= 0) {
         std::string uerr;
-        (void) e.ptr->unload(uerr);
+        if (!e.ptr->unload(uerr)) {
+            out_err = "failed to unload active model '" + e.cfg.served_name + "': " + uerr;
+            moengine::log::error("moengine serve", "%s", out_err.c_str());
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(mu_);
         e.parked = false;
         e.parked_mib = 0;
         return true;
@@ -283,76 +406,215 @@ bool ModelRouter::park_or_unload_locked(Entry& e) {
     std::string serr;
     const auto rc = e.ptr->sleep_process(e.cfg.park_ram_mib, kv, serr);
     if (rc == EngineClient::ControlResult::Ok) {
-        e.parked = true;
-        e.parked_mib = 1024;
+        int64_t pmib = std::max<int64_t>(1024, est_ram);
         if (auto it = kv.find("parked_mib"); it != kv.end()) {
             const long long v = std::strtoll(it->second.c_str(), nullptr, 10);
-            if (v > 0) e.parked_mib = v;
+            if (v > 0) pmib = v;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            e.parked = true;
+            e.parked_mib = pmib;
+            e.last_known_ram_mib = std::max(e.last_known_ram_mib, pmib);
         }
         moengine::log::info("moengine serve", "parked model %s in RAM via SLEEP + CUDA checkpoint",
                             e.cfg.served_name.c_str());
         return true;
     }
+
+    if (rc == EngineClient::ControlResult::Busy) {
+        out_err = "active model '" + e.cfg.served_name + "' is busy; retry swap shortly";
+        return false;
+    }
+
     moengine::log::warn("moengine serve", "SLEEP failed for %s (%s); unloading instead",
                         e.cfg.served_name.c_str(), serr.c_str());
     std::string uerr;
-    (void) e.ptr->unload(uerr);
-    e.parked = false;
-    e.parked_mib = 0;
+    if (!e.ptr->unload(uerr)) {
+        out_err = "failed to unload active model '" + e.cfg.served_name + "' after SLEEP failed: " + uerr;
+        moengine::log::error("moengine serve", "%s", out_err.c_str());
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        e.parked = false;
+        e.parked_mib = 0;
+    }
     return true;
 }
 
-bool ModelRouter::activate_model(const std::string& requested_model, EngineClient*& out_engine, std::string& out_err,
-                                 ResolvedModifier* out_modifier) {
+bool ModelRouter::activate_or_acquire(const std::string& requested_model, bool take_lease, ModelLease* out_lease,
+                                      EngineClient*& out_engine, std::string& out_err,
+                                      ResolvedModifier* out_modifier) {
     out_engine = nullptr;
     if (out_modifier) *out_modifier = {};
+    if (out_lease) out_lease->release();
+
     if (external_mode_) {
+        if (take_lease && out_lease) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                ++entries_[0].in_flight_leases;
+            }
+            *out_lease = ModelLease(this, 0, entries_[0].ptr, {});
+        }
         out_engine = entries_[0].ptr;
         return true;
     }
 
-    std::lock_guard<std::mutex> lk(mu_);
-    const int idx = find_index_locked(requested_model, out_modifier);
-    if (idx < 0) {
-        out_err = "model '" + requested_model + "' not found";
-        return false;
-    }
-    auto& target = entries_[static_cast<size_t>(idx)];
-    if (idx == active_idx_ && target.ptr->alive() && target.ptr->ready() && !target.ptr->asleep()) {
-        target.last_used_seq = ++use_seq_;
-        target.last_used_ts = mono_now_s();
-        out_engine = target.ptr;
-        return true;
+    // Fast path: target is already active, ready, awake, and no swap is in flight.
+    {
+        std::unique_lock<std::mutex> lk(mu_);
+        lease_cv_.wait(lk, [&] { return !swapping_; });
+        ResolvedModifier mod;
+        const int idx = find_index_locked(requested_model, &mod);
+        if (idx < 0) {
+            out_err = "model '" + requested_model + "' not found";
+            return false;
+        }
+        auto& target = entries_[static_cast<size_t>(idx)];
+        if (idx == active_idx_ && target.ptr->alive() && target.ptr->ready() && !target.ptr->asleep()) {
+            target.last_used_seq = ++use_seq_;
+            target.last_used_ts = mono_now_s();
+            if (take_lease && out_lease) {
+                ++target.in_flight_leases;
+                *out_lease = ModelLease(this, idx, target.ptr, mod);
+            }
+            if (out_modifier) *out_modifier = mod;
+            out_engine = target.ptr;
+            return true;
+        }
     }
 
-    // Wait briefly if outgoing model has active slots (bounded drain), then park/unload outgoing.
-    if (active_idx_ >= 0 && active_idx_ != idx) {
-        auto& outgoing = entries_[static_cast<size_t>(active_idx_)];
-        if (outgoing.ptr->active_slots() > 0) {
+    // Slow path: serialize swap/wake/cold-load under `swap_mu_` while keeping `mu_` free during blocking IPC.
+    std::lock_guard<std::mutex> swap_lk(swap_mu_);
+
+    ResolvedModifier mod;
+    int idx = -1;
+    int outgoing_idx = -1;
+    bool target_parked = false;
+    int64_t target_parked_mib = 0;
+    int64_t target_known_ram_mib = 0;
+    {
+        std::unique_lock<std::mutex> lk(mu_);
+        reap_dead_parked_locked();
+        idx = find_index_locked(requested_model, &mod);
+        if (idx < 0) {
+            out_err = "model '" + requested_model + "' not found";
+            return false;
+        }
+        auto& target = entries_[static_cast<size_t>(idx)];
+        if (idx == active_idx_ && target.ptr->alive() && target.ptr->ready() && !target.ptr->asleep()) {
+            target.last_used_seq = ++use_seq_;
+            target.last_used_ts = mono_now_s();
+            if (take_lease && out_lease) {
+                ++target.in_flight_leases;
+                *out_lease = ModelLease(this, idx, target.ptr, mod);
+            }
+            if (out_modifier) *out_modifier = mod;
+            out_engine = target.ptr;
+            return true;
+        }
+        // Enter swap barrier: new fast-path requests wait until swap finishes or aborts.
+        swapping_ = true;
+        outgoing_idx = active_idx_;
+        target_parked = target.parked;
+        target_parked_mib = target.parked_mib;
+        target_known_ram_mib = target.last_known_ram_mib;
+    }
+
+    struct SwapGuard {
+        ModelRouter* self;
+        ~SwapGuard() {
+            {
+                std::lock_guard<std::mutex> lk(self->mu_);
+                self->swapping_ = false;
+            }
+            self->lease_cv_.notify_all();
+        }
+    } swap_guard{this};
+
+    // 1. Bounded drain of the outgoing model before parking/unloading it (Issue #16).
+    if (outgoing_idx >= 0 && outgoing_idx != idx) {
+        auto& outgoing = entries_[static_cast<size_t>(outgoing_idx)];
+        const int drain_ms = std::max(0, cfg_.swap_drain_timeout_ms);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(drain_ms);
+        bool drained = false;
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            for (;;) {
+                const bool busy = (outgoing.in_flight_leases > 0) ||
+                                  (outgoing.ptr && outgoing.ptr->alive() && outgoing.ptr->is_busy());
+                if (!busy) {
+                    drained = true;
+                    break;
+                }
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) break;
+                const auto step = std::min(deadline - now,
+                                           std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                               std::chrono::milliseconds(25)));
+                lease_cv_.wait_for(lk, step, [&] {
+                    return outgoing.in_flight_leases == 0 &&
+                           (!outgoing.ptr || !outgoing.ptr->alive() || !outgoing.ptr->is_busy());
+                });
+            }
+        }
+        if (!drained) {
             out_err = "active model '" + outgoing.cfg.served_name + "' is busy; retry swap shortly";
             return false;
         }
-        (void) park_or_unload_locked(outgoing);
+        if (!park_or_unload_swap_locked(outgoing_idx, out_err)) {
+            return false;
+        }
     }
 
-    // Enforce RAM floor and model-cache budget before waking/loading target, accounting for wake headroom (#296).
-    const int64_t wake_headroom = (target.parked && target.parked_mib > 0) ? (target.parked_mib / 4) : 0;
-    evict_lru_parked_locked(cfg_.ram_floor_mib + wake_headroom, cfg_.model_cache_mib, idx);
+    auto& target = entries_[static_cast<size_t>(idx)];
+    const bool target_alive_asleep = target_parked && target.ptr->alive() && target.ptr->asleep();
 
-    // Wake parked model or cold-load it. On wake refusal, evict older parked models and retry before unloading (#296).
-    if (target.parked && target.ptr->alive() && target.ptr->asleep()) {
+    // 2. Enforce RAM floor and model-cache budget before waking or cold-loading target.
+    // For cold loads, reserve the target's known RAM footprint (when previously observed) so a large MoE
+    // model does not cold-load on top of a parked model and trigger the Linux OOM killer.
+    const int64_t pre_headroom = target_alive_asleep
+                                     ? (target_parked_mib > 0 ? (target_parked_mib / 4) : 0)
+                                     : (target_known_ram_mib > 0 ? target_known_ram_mib : 1024);
+    evict_lru_parked_swap_locked(cfg_.ram_floor_mib + pre_headroom, cfg_.model_cache_mib, idx);
+
+    // 3. Wake parked model or cold-load it. On wake refusal, evict older parked models and retry before cold-loading.
+    if (target_alive_asleep) {
         for (;;) {
+            if (!target.ptr->alive()) {
+                moengine::log::warn("moengine serve", "parked model %s exited before WAKE; cold-loading",
+                                    target.cfg.served_name.c_str());
+                break;
+            }
             std::map<std::string, std::string> wkv;
             std::string werr;
             const auto rc = target.ptr->wake_process(wkv, werr);
             if (rc == EngineClient::ControlResult::Ok) {
-                target.parked = false;
-                target.parked_mib = 0;
-                target.last_used_seq = ++use_seq_;
-                target.last_used_ts = mono_now_s();
-                active_idx_ = idx;
+                const int64_t est_ram = target.ptr->estimated_ram_mib();
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    target.parked = false;
+                    target.parked_mib = 0;
+                    if (est_ram > target.last_known_ram_mib) target.last_known_ram_mib = est_ram;
+                    target.last_used_seq = ++use_seq_;
+                    target.last_used_ts = mono_now_s();
+                    active_idx_ = idx;
+                }
+                if (cfg_.ram_floor_mib > 0 && query_avail_ram_mib() < cfg_.ram_floor_mib) {
+                    evict_lru_parked_swap_locked(cfg_.ram_floor_mib, cfg_.model_cache_mib, idx);
+                }
+                recompute_active_cache_budget_swap_locked();
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    if (take_lease && out_lease) {
+                        ++target.in_flight_leases;
+                        *out_lease = ModelLease(this, idx, target.ptr, mod);
+                    }
+                }
+                if (out_modifier) *out_modifier = mod;
                 out_engine = target.ptr;
-                recompute_active_cache_budget_locked();
                 moengine::log::info("moengine serve", "woke parked model %s via CUDA restore + WAKE",
                                     target.cfg.served_name.c_str());
                 return true;
@@ -364,16 +626,21 @@ bool ModelRouter::activate_model(const std::string& requested_model, EngineClien
             }
             int victim = -1;
             uint64_t oldest = UINT64_MAX;
-            for (size_t i = 0; i < entries_.size(); ++i) {
-                if (static_cast<int>(i) == idx) continue;
-                const auto& pe = entries_[i];
-                if (pe.parked && pe.ptr && pe.ptr->alive() && pe.last_used_seq < oldest) {
-                    oldest = pe.last_used_seq;
-                    victim = static_cast<int>(i);
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                reap_dead_parked_locked();
+                for (size_t i = 0; i < entries_.size(); ++i) {
+                    if (static_cast<int>(i) == idx) continue;
+                    const auto& pe = entries_[i];
+                    if (pe.parked && pe.ptr && pe.ptr->alive() && pe.last_used_seq < oldest) {
+                        oldest = pe.last_used_seq;
+                        victim = static_cast<int>(i);
+                    }
                 }
             }
             if (victim < 0) {
-                moengine::log::warn("moengine serve", "WAKE failed for %s (%s) with no other parked models to evict; cold-loading",
+                moengine::log::warn("moengine serve",
+                                    "WAKE failed for %s (%s) with no other parked models to evict; cold-loading",
                                     target.cfg.served_name.c_str(), werr.c_str());
                 break;
             }
@@ -381,31 +648,39 @@ bool ModelRouter::activate_model(const std::string& requested_model, EngineClien
             moengine::log::warn("moengine serve",
                                 "WAKE of %s failed (%s); evicting parked model %s and retrying wake",
                                 target.cfg.served_name.c_str(), werr.c_str(), ve.cfg.served_name.c_str());
-            std::string uerr;
-            (void) ve.ptr->unload(uerr);
-            ve.parked = false;
-            ve.parked_mib = 0;
+            ve.ptr->force_unload();
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                ve.parked = false;
+                ve.parked_mib = 0;
+            }
         }
-        std::string uerr;
-        (void) target.ptr->unload(uerr);
-        target.parked = false;
-        target.parked_mib = 0;
+        target.ptr->force_unload();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            target.parked = false;
+            target.parked_mib = 0;
+        }
     }
 
+    // 4. Cold-load target if not running/ready.
     if (!target.ptr->alive() || !target.ptr->ready()) {
         for (;;) {
             if (target.ptr->start(build_start_opts(target.cfg), out_err, cfg_.startup_timeout_ms)) {
                 break;
             }
-            // If cold-load failed (e.g. tight RAM/VRAM) while another model is parked in RAM, evict oldest and retry.
             int victim = -1;
             uint64_t oldest = UINT64_MAX;
-            for (size_t i = 0; i < entries_.size(); ++i) {
-                if (static_cast<int>(i) == idx) continue;
-                const auto& pe = entries_[i];
-                if (pe.parked && pe.ptr && pe.ptr->alive() && pe.last_used_seq < oldest) {
-                    oldest = pe.last_used_seq;
-                    victim = static_cast<int>(i);
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                reap_dead_parked_locked();
+                for (size_t i = 0; i < entries_.size(); ++i) {
+                    if (static_cast<int>(i) == idx) continue;
+                    const auto& pe = entries_[i];
+                    if (pe.parked && pe.ptr && pe.ptr->alive() && pe.last_used_seq < oldest) {
+                        oldest = pe.last_used_seq;
+                        victim = static_cast<int>(i);
+                    }
                 }
             }
             if (victim < 0) {
@@ -417,20 +692,53 @@ bool ModelRouter::activate_model(const std::string& requested_model, EngineClien
             moengine::log::warn("moengine serve",
                                 "load of %s failed (%s); evicting parked model %s and retrying",
                                 target.cfg.served_name.c_str(), out_err.c_str(), ve.cfg.served_name.c_str());
-            std::string uerr;
-            (void) ve.ptr->unload(uerr);
-            ve.parked = false;
-            ve.parked_mib = 0;
+            ve.ptr->force_unload();
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                ve.parked = false;
+                ve.parked_mib = 0;
+            }
         }
     }
-    target.parked = false;
-    target.parked_mib = 0;
-    target.last_used_seq = ++use_seq_;
-    target.last_used_ts = mono_now_s();
-    active_idx_ = idx;
+
+    const int64_t est_ram = target.ptr->estimated_ram_mib();
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        target.parked = false;
+        target.parked_mib = 0;
+        if (est_ram > target.last_known_ram_mib) target.last_known_ram_mib = est_ram;
+        target.last_used_seq = ++use_seq_;
+        target.last_used_ts = mono_now_s();
+        active_idx_ = idx;
+    }
+
+    // 5. Post-load RAM floor check: if cold-loading pushed available RAM below floor while another model
+    // sits parked in RAM, evict parked models immediately before budgeting host KV.
+    if (cfg_.ram_floor_mib > 0 && query_avail_ram_mib() < cfg_.ram_floor_mib) {
+        evict_lru_parked_swap_locked(cfg_.ram_floor_mib, cfg_.model_cache_mib, idx);
+    }
+    recompute_active_cache_budget_swap_locked();
+
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (take_lease && out_lease) {
+            ++target.in_flight_leases;
+            *out_lease = ModelLease(this, idx, target.ptr, mod);
+        }
+    }
+    if (out_modifier) *out_modifier = mod;
     out_engine = target.ptr;
-    recompute_active_cache_budget_locked();
     return true;
+}
+
+bool ModelRouter::acquire_model(const std::string& requested_model, ModelLease& out_lease, std::string& out_err) {
+    EngineClient* eng = nullptr;
+    return activate_or_acquire(requested_model, /*take_lease=*/true, &out_lease, eng, out_err, nullptr);
+}
+
+bool ModelRouter::activate_model(const std::string& requested_model, EngineClient*& out_engine, std::string& out_err,
+                                 ResolvedModifier* out_modifier) {
+    return activate_or_acquire(requested_model, /*take_lease=*/false, nullptr, out_engine, out_err, out_modifier);
 }
 
 EngineClient* ModelRouter::find_engine(const std::string& requested_model) const {
@@ -453,47 +761,83 @@ bool ModelRouter::load_model(const std::string& name, std::string& out_err) {
 }
 
 bool ModelRouter::unload_model(const std::string& name, std::string& out_err) {
-    std::lock_guard<std::mutex> lk(mu_);
-    const int idx = find_index_locked(name);
-    if (idx < 0) {
-        out_err = "model '" + name + "' not found";
-        return false;
+    std::lock_guard<std::mutex> swap_lk(swap_mu_);
+    int idx = -1;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        idx = find_index_locked(name);
+        if (idx < 0) {
+            out_err = "model '" + name + "' not found";
+            return false;
+        }
+        if (entries_[static_cast<size_t>(idx)].in_flight_leases > 0) {
+            out_err = "cannot unload while requests are running";
+            return false;
+        }
     }
     auto& e = entries_[static_cast<size_t>(idx)];
     if (!e.ptr->unload(out_err)) return false;
-    e.parked = false;
-    e.parked_mib = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        e.parked = false;
+        e.parked_mib = 0;
+    }
     return true;
 }
 
 bool ModelRouter::sleep_model(const std::string& name, int64_t ram_keep_mib,
                               std::map<std::string, std::string>& out_kv, std::string& out_err) {
-    std::lock_guard<std::mutex> lk(mu_);
-    const int idx = find_index_locked(name);
-    if (idx < 0) {
-        out_err = "model '" + name + "' not found";
-        return false;
+    std::lock_guard<std::mutex> swap_lk(swap_mu_);
+    int idx = -1;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        idx = find_index_locked(name);
+        if (idx < 0) {
+            out_err = "model '" + name + "' not found";
+            return false;
+        }
+        if (entries_[static_cast<size_t>(idx)].in_flight_leases > 0) {
+            out_err = "SLEEP: not while requests are active";
+            return false;
+        }
     }
     auto& e = entries_[static_cast<size_t>(idx)];
     const auto rc = e.ptr->sleep_process(ram_keep_mib, out_kv, out_err);
     if (rc != EngineClient::ControlResult::Ok) return false;
-    e.parked = true;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        e.parked = true;
+        if (auto it = out_kv.find("parked_mib"); it != out_kv.end()) {
+            const long long v = std::strtoll(it->second.c_str(), nullptr, 10);
+            if (v > 0) {
+                e.parked_mib = v;
+                e.last_known_ram_mib = std::max(e.last_known_ram_mib, e.parked_mib);
+            }
+        }
+    }
     return true;
 }
 
 bool ModelRouter::wake_model(const std::string& name, std::map<std::string, std::string>& out_kv, std::string& out_err) {
-    std::lock_guard<std::mutex> lk(mu_);
-    const int idx = find_index_locked(name);
-    if (idx < 0) {
-        out_err = "model '" + name + "' not found";
-        return false;
+    std::lock_guard<std::mutex> swap_lk(swap_mu_);
+    int idx = -1;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        idx = find_index_locked(name);
+        if (idx < 0) {
+            out_err = "model '" + name + "' not found";
+            return false;
+        }
     }
     auto& e = entries_[static_cast<size_t>(idx)];
     const auto rc = e.ptr->wake_process(out_kv, out_err);
     if (rc != EngineClient::ControlResult::Ok) return false;
-    e.parked = false;
-    e.parked_mib = 0;
-    active_idx_ = idx;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        e.parked = false;
+        e.parked_mib = 0;
+        active_idx_ = idx;
+    }
     return true;
 }
 
@@ -548,6 +892,16 @@ size_t ModelRouter::parked_count() const {
 
 bool ModelRouter::any_alive_or_unloaded() const {
     std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& e : entries_) {
+        if (e.ptr && (e.ptr->alive() || e.ptr->unloaded_by_control())) return true;
+    }
+    return false;
+}
+
+bool ModelRouter::should_keep_running() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!external_mode_ && entries_.size() > 1) return true;
+    if (swapping_) return true;
     for (const auto& e : entries_) {
         if (e.ptr && (e.ptr->alive() || e.ptr->unloaded_by_control())) return true;
     }
