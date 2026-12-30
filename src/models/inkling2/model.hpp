@@ -43,6 +43,7 @@ struct LayerWeights {
     //   q_side_proj: stacked [wq_du(3072), wr_du(384), gate_attn(3072), attn_sink_proj(24)] = [6552, 2304]
     //   k_proj: [1024, 2304], v_proj: [1024, 2304], o_proj: [2304, 3072]
     //   full layers also have k_sconv_proj [32, 2304], v_sconv_proj [32, 2304]
+    Bf16Matrix qkv_proj;       ///< local layers only: contiguous [q_side_proj, k_proj, v_proj] = [8600, 2304]
     Bf16Matrix q_side_proj;
     Bf16Matrix k_proj;
     Bf16Matrix v_proj;
@@ -140,6 +141,7 @@ public:
     void register_session(InklingSession* s);
     void unregister_session(InklingSession* s);
     void drain_all_sessions();
+    void invalidate_graphs();
 
     // Shared DMA stream + events for async expert cache promotion
     void* dma_stream() const { return dma_stream_; }

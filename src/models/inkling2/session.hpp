@@ -33,6 +33,7 @@ public:
 
     model::Result init(InklingSession* shared_owner = nullptr);
     void drain_stream();
+    void invalidate_decode_graphs();
 
     int batch_rows() const override { return kMaxBatchRows; }
     bool batch_ready() const override { return true; }
@@ -78,7 +79,7 @@ protected:
     int64_t batch_context() const override { return max_ctx_; }
     model::BatchShared& batch_shared() override { return model_.batch_shared(); }
     cudaStream_t batch_stream() const override { return static_cast<cudaStream_t>(stream_); }
-    bool batch_captured() const override { return false; }
+    bool batch_captured() const override;
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override;
     bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key,
                      std::string& err) override;
@@ -104,6 +105,9 @@ private:
 
     void bf16_linear(const float* x, const Bf16Matrix& w, float* y, int T);
     void run_moe_layer(const LayerWeights& lw, const float* x_f32, float* out_f32, int T, bool is_prefill);
+    model::Result stage_forward_inputs(const std::vector<SegSpec>& segs, int total_T, int& out_max_splits);
+    void launch_forward_body(const std::vector<SegSpec>& segs, int total_T, int max_splits_launch,
+                             bool compute_logits, int head_row0, int head_n, bool is_prefill);
     model::Result run_forward(const std::vector<SegSpec>& segs, bool compute_logits, int head_row0, int head_n,
                               bool is_prefill);
 
@@ -149,7 +153,13 @@ private:
     int lp_cap_rows_ = 0;
     int32_t* d_sample_out_ = nullptr;
     int32_t* h_sample_out_ = nullptr;
-    std::vector<int32_t> batch_drawn_;
+
+    // Decode CUDA graphs (c=1) and staged batch state (for BatchSession captured graphs)
+    model::GraphLru<core::CapturedGraph> decode_graphs_{32};
+    model::GraphLru<uint8_t> decode_seen_{64};
+    std::vector<SegSpec> batch_segs_;
+    int batch_total_T_ = 0;
+    int batch_max_splits_ = 0;
 
     // Shared scratch buffers (owned by slot 0)
     InklingSession* shared_owner_ = nullptr;

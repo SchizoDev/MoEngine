@@ -1,6 +1,7 @@
 // src/models/inkling2/session_forward.cpp - InklingSession 48-visit looped forward, sampling, and BatchSession hooks.
 // Authored by Gemini (Antigravity); faithful to official vLLM Inkling2LoopModel.
 #include "models/inkling2/session_internal.hpp"
+#include "moengine/core/diag.hpp"
 
 namespace moengine::models::inkling2 {
 namespace {
@@ -11,37 +12,41 @@ inline void check_cu(cudaError_t e, const char* what, std::string& err) {
     }
 }
 
+inline void check_cb(cublasStatus_t st, const char* what, std::string& err) {
+    if (st != CUBLAS_STATUS_SUCCESS && err.empty()) {
+        err = std::string("inkling2: ") + what + " failed (cublasStatus=" + std::to_string(static_cast<int>(st)) + ")";
+    }
+}
+
+inline int splits_launch_bucket(int max_n_keys) {
+    if (max_n_keys <= 256) return 1;
+    if (max_n_keys <= 1024) return 8;
+    if (max_n_keys <= 2048) return 16;
+    if (max_n_keys <= 4096) return 32;
+    return 64;
+}
+
 }  // namespace
 
-model::Result InklingSession::run_forward(const std::vector<SegSpec>& segs, bool compute_logits,
-                                          int head_row0, int head_n, bool is_prefill) {
-    if (segs.empty()) return {};
-    int total_T = 0;
-    for (const auto& s : segs) total_T += s.n_tokens;
-    if (total_T <= 0) return {};
-
+model::Result InklingSession::stage_forward_inputs(const std::vector<SegSpec>& segs, int total_T,
+                                                   int& out_max_splits) {
     if (!ensure_shared_scratch(total_T)) {
-        return {model::Status::Refused, "inkling2: out of VRAM for forward scratch (T=" + std::to_string(total_T) + ")"};
+        return {model::Status::Refused,
+                "inkling2: out of VRAM for forward scratch (T=" + std::to_string(total_T) + ")"};
     }
 
     cuda_err_.clear();
     cudaStream_t cu = static_cast<cudaStream_t>(stream_);
-    const Inkling2Meta& m = model_.meta();
-    const int H = m.hidden_size;
-    const int n_heads = m.num_attention_heads;
-    const int n_kv = m.num_key_value_heads;
-    const int hd = m.head_dim;
-    const int d_rel = m.d_rel;
-    const int q_dim = n_heads * hd;
-    const int q_side = q_dim + n_heads * d_rel + q_dim + n_heads;
-    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
 
     // Reset forward-only SConv rings whenever a fresh conversation begins at pos == 0.
+    int max_n_keys = 0;
     for (const auto& s : segs) {
         if (s.pos == 0) s.session->reset_conv_rings();
+        max_n_keys = std::max(max_n_keys, static_cast<int>(s.pos + s.n_tokens));
     }
+    out_max_splits = splits_launch_bucket(max_n_keys);
 
-    // Stage tokens & positions on host -> H2D.
+    // Stage tokens & positions on host -> H2D (device buffers read by kernels / captured graphs).
     int cur_row = 0;
     for (const auto& s : segs) {
         for (int i = 0; i < s.n_tokens; ++i) {
@@ -58,6 +63,25 @@ model::Result InklingSession::run_forward(const std::vector<SegSpec>& segs, bool
              "pos H2D", cuda_err_);
 
     model_.sync_expert_tables(stream_);
+    if (!cuda_err_.empty()) {
+        return {model::Status::Error, cuda_err_};
+    }
+    return {};
+}
+
+void InklingSession::launch_forward_body(const std::vector<SegSpec>& segs, int total_T, int max_splits_launch,
+                                         bool compute_logits, int head_row0, int head_n, bool is_prefill) {
+    cudaStream_t cu = static_cast<cudaStream_t>(stream_);
+    const Inkling2Meta& m = model_.meta();
+    const int H = m.hidden_size;
+    const int n_heads = m.num_attention_heads;
+    const int n_kv = m.num_key_value_heads;
+    const int hd = m.head_dim;
+    const int d_rel = m.d_rel;
+    const int q_dim = n_heads * hd;
+    const int kv_dim = n_kv * hd;
+    const int q_side = q_dim + n_heads * d_rel + q_dim + n_heads;
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
 
     // 1. Token embedding + embed_norm -> stack[0] (BF16).
     kernels::embed_norm_bf16(model_.embed_tokens_dev(), d_tokens_, model_.embed_norm(),
@@ -157,8 +181,7 @@ model::Result InklingSession::run_forward(const std::vector<SegSpec>& segs, bool
                 float* hid_s = d_ctrl_hid_f32_ + static_cast<size_t>(cs) * total_T * m.gate_rank;
                 float* gf_s = d_ctrl_gf_f32_ + static_cast<size_t>(cs) * total_T * (2 * H);
                 bf16_linear(pair_s, lw.ctrl_down[cs], hid_s, total_T);
-                kernels::f32_to_bf16(hid_s, d_gemm_act_bf16_, static_cast<int64_t>(total_T) * m.gate_rank, stream_);
-                kernels::bf16_to_f32(d_gemm_act_bf16_, hid_s, static_cast<int64_t>(total_T) * m.gate_rank, stream_);
+                kernels::round_bf16_inplace_f32(hid_s, static_cast<int64_t>(total_T) * m.gate_rank, stream_);
                 bf16_linear(hid_s, lw.ctrl_gf[cs], gf_s, total_T);
             }
             kernels::ctrl_blend_rms_norm(dest_attn, lw.is_local, d_messages_f32_, d_ctrl_gf_f32_,
@@ -190,21 +213,38 @@ model::Result InklingSession::run_forward(const std::vector<SegSpec>& segs, bool
             x_v = lw.is_local ? x_q : (d_sub_in_f32_ + 2ull * static_cast<size_t>(total_T) * H);
         }
 
-        // 2b. Attention projections (verbatim BF16).
-        bf16_linear(x_q, lw.q_side_proj, d_yq_, total_T);
-        bf16_linear(x_k, lw.k_proj, d_yk_, total_T);
-        bf16_linear(x_v, lw.v_proj, d_yv_, total_T);
-        if (!lw.is_local) {
-            bf16_linear(x_k, lw.k_sconv_proj, d_k_dyn_, total_T);
-            bf16_linear(x_v, lw.v_sconv_proj, d_v_dyn_, total_T);
+        // 2b. Attention projections (verbatim BF16). Fuse QKV on local layers when x_q == x_k == x_v.
+        const bool fuse_qkv = lw.is_local && (x_k == x_q) && (x_v == x_q) && (lw.qkv_proj.data != nullptr);
+        int ldq = q_side;
+        const float* yk_ptr = d_yk_;
+        const float* yv_ptr = d_yv_;
+        int ldk = kv_dim;
+        int ldv = kv_dim;
+        if (fuse_qkv) {
+            bf16_linear(x_q, lw.qkv_proj, d_yq_, total_T);
+            ldq = q_side + 2 * kv_dim;
+            yk_ptr = d_yq_ + q_side;
+            yv_ptr = d_yq_ + q_side + kv_dim;
+            ldk = ldq;
+            ldv = ldq;
+        } else {
+            bf16_linear(x_q, lw.q_side_proj, d_yq_, total_T);
+            bf16_linear(x_k, lw.k_proj, d_yk_, total_T);
+            bf16_linear(x_v, lw.v_proj, d_yv_, total_T);
+            if (!lw.is_local) {
+                bf16_linear(x_k, lw.k_sconv_proj, d_k_dyn_, total_T);
+                bf16_linear(x_v, lw.v_sconv_proj, d_v_dyn_, total_T);
+            }
         }
 
         // 2c. Attention prologue (SConv + K clip + V norm -> KV cache + Q/R clip + tau) & relative bias.
         kernels::AttnPrepareArgs pa;
         pa.yq = d_yq_;
-        pa.ldq = q_side;
-        pa.yk = d_yk_;
-        pa.yv = d_yv_;
+        pa.ldq = ldq;
+        pa.yk = yk_ptr;
+        pa.ldk = ldk;
+        pa.yv = yv_ptr;
+        pa.ldv = ldv;
         pa.k_dyn = lw.is_local ? nullptr : d_k_dyn_;
         pa.v_dyn = lw.is_local ? nullptr : d_v_dyn_;
         pa.k_conv = lw.k_conv;
@@ -230,8 +270,21 @@ model::Result InklingSession::run_forward(const std::vector<SegSpec>& segs, bool
         pa.r_out = d_r_prep_;
         kernels::attn_prepare(pa, total_T, stream_);
 
-        kernels::compute_rel_bias(d_r_prep_, lw.rel_proj_t, total_T, n_heads, d_rel, m.rel_extent,
-                                  d_rel_bias_, stream_);
+        if (total_T > kMaxBatchRows) {
+            // Prefill: [T*H, 16] x [16, 1024] via exact FP32 cuBLAS GEMM + BF16 rounding.
+            const float alpha = 1.0f, beta = 0.0f;
+            check_cb(cublasSgemm(static_cast<cublasHandle_t>(cublas_), CUBLAS_OP_T, CUBLAS_OP_N,
+                                 m.rel_extent, total_T * n_heads, d_rel, &alpha,
+                                 lw.rel_proj_t, d_rel,
+                                 d_r_prep_, d_rel,
+                                 &beta, d_rel_bias_, m.rel_extent),
+                     "cublasSgemm(rel_bias)", cuda_err_);
+            kernels::round_bf16_inplace_f32(d_rel_bias_,
+                                            static_cast<int64_t>(total_T) * n_heads * m.rel_extent, stream_);
+        } else {
+            kernels::compute_rel_bias(d_r_prep_, lw.rel_proj_t, total_T, n_heads, d_rel, m.rel_extent,
+                                      d_rel_bias_, stream_);
+        }
 
         // 2d. Attention core + fused gate + sink.
         kernels::AttnRunArgs ra;
@@ -239,7 +292,7 @@ model::Result InklingSession::run_forward(const std::vector<SegSpec>& segs, bool
         ra.q_bf16 = d_q_prep_bf16_;
         ra.rel_bias = d_rel_bias_;
         ra.yq = d_yq_;
-        ra.ldq = q_side;
+        ra.ldq = ldq;
         ra.gate_off = q_dim + n_heads * d_rel;
         ra.sink_off = q_dim + n_heads * d_rel + q_dim;
         ra.pos = d_pos_;
@@ -251,6 +304,7 @@ model::Result InklingSession::run_forward(const std::vector<SegSpec>& segs, bool
         ra.H = n_heads;
         ra.H_kv = n_kv;
         ra.D = hd;
+        ra.max_splits_launch = max_splits_launch;
         ra.scale = attn_scale;
         ra.scratch = d_attn_scratch_;
         ra.out_f32 = d_attn_raw_;
@@ -291,8 +345,7 @@ model::Result InklingSession::run_forward(const std::vector<SegSpec>& segs, bool
             kernels::ctrl_pair_rms_norm(d_sub_in_f32_, false, msg3, 1, total_T, H, 1e-6f,
                                         nullptr, d_ctrl_pair_f32_, stream_);
             bf16_linear(d_ctrl_pair_f32_, lw.ctrl_down[3], d_ctrl_hid_f32_, total_T);
-            kernels::f32_to_bf16(d_ctrl_hid_f32_, d_gemm_act_bf16_, static_cast<int64_t>(total_T) * m.gate_rank, stream_);
-            kernels::bf16_to_f32(d_gemm_act_bf16_, d_ctrl_hid_f32_, static_cast<int64_t>(total_T) * m.gate_rank, stream_);
+            kernels::round_bf16_inplace_f32(d_ctrl_hid_f32_, static_cast<int64_t>(total_T) * m.gate_rank, stream_);
             bf16_linear(d_ctrl_hid_f32_, lw.ctrl_gf[3], d_ctrl_gf_f32_, total_T);
             kernels::ctrl_blend_rms_norm(d_sub_in_f32_, false, msg3, d_ctrl_gf_f32_, lw.mlp_norm, false,
                                          1, total_T, H, m.rms_norm_eps, d_sub_in_bf16_, d_sub_in_f32_, stream_);
@@ -321,6 +374,74 @@ model::Result InklingSession::run_forward(const std::vector<SegSpec>& segs, bool
         kernels::logit_softcap_f32(d_logits_, static_cast<int64_t>(head_n) * m.unpadded_vocab_size,
                                    m.final_logit_softcapping, stream_);
         last_logits_rows_ = head_n;
+    }
+}
+
+model::Result InklingSession::run_forward(const std::vector<SegSpec>& segs, bool compute_logits,
+                                          int head_row0, int head_n, bool is_prefill) {
+    if (segs.empty()) return {};
+    int total_T = 0;
+    for (const auto& s : segs) total_T += s.n_tokens;
+    if (total_T <= 0) return {};
+
+    int max_splits_launch = 0;
+    if (model::Result st = stage_forward_inputs(segs, total_T, max_splits_launch); !st.ok()) return st;
+
+    const bool can_graph = !is_prefill && segs.size() == 1 && segs[0].session == this &&
+                           total_T <= kMaxBatchRows && model_.all_experts_resident() &&
+                           (moengine::core::exp_flag("inkling_graph", 1.0) != 0.0);
+
+    if (!can_graph) {
+        launch_forward_body(segs, total_T, max_splits_launch, compute_logits, head_row0, head_n, is_prefill);
+    } else {
+        model::GraphLru<core::CapturedGraph>::Key gkey = {
+            static_cast<uint64_t>(total_T),
+            static_cast<uint64_t>(max_splits_launch),
+            static_cast<uint64_t>(compute_logits ? 1 : 0),
+            static_cast<uint64_t>(head_row0),
+            static_cast<uint64_t>(head_n),
+        };
+        std::string gerr;
+        if (core::CapturedGraph* g = decode_graphs_.find(gkey)) {
+            if (!g->launch(stream_, gerr)) {
+                return {model::Status::Error, "inkling2: decode graph launch failed: " + gerr};
+            }
+            if (compute_logits && head_n > 0) last_logits_rows_ = head_n;
+        } else if (uint8_t* seen = decode_seen_.find(gkey); seen == nullptr) {
+            decode_seen_.insert(std::move(gkey), uint8_t(model::BatchShared::kSeenOnce));
+            launch_forward_body(segs, total_T, max_splits_launch, compute_logits, head_row0, head_n, is_prefill);
+        } else if (*seen == model::BatchShared::kGraphless ||
+                   model::batch_capture_held().load(std::memory_order_relaxed)) {
+            launch_forward_body(segs, total_T, max_splits_launch, compute_logits, head_row0, head_n, is_prefill);
+        } else {
+            // Run this step eagerly first, then capture the identical body for subsequent steps.
+            launch_forward_body(segs, total_T, max_splits_launch, compute_logits, head_row0, head_n, is_prefill);
+            if (!cuda_err_.empty()) {
+                return {model::Status::Error, cuda_err_};
+            }
+            core::CapturedGraph fresh;
+            if (!fresh.begin(stream_, gerr)) {
+                return {model::Status::Error, "inkling2: decode graph begin failed: " + gerr};
+            }
+            launch_forward_body(segs, total_T, max_splits_launch, compute_logits, head_row0, head_n, is_prefill);
+            if (!cuda_err_.empty()) {
+                cudaGraph_t dropped = nullptr;
+                cudaStreamEndCapture(static_cast<cudaStream_t>(stream_), &dropped);
+                if (dropped) cudaGraphDestroy(dropped);
+                (void) cudaGetLastError();
+                return {model::Status::Error, cuda_err_};
+            }
+            if (!fresh.end(stream_, gerr)) {
+                if (fresh.status() == cudaErrorMemoryAllocation) {
+                    (void) cudaGetLastError();
+                    *seen = model::BatchShared::kGraphless;
+                } else {
+                    return {model::Status::Error, "inkling2: decode graph end failed: " + gerr};
+                }
+            } else {
+                decode_graphs_.insert(std::move(gkey), std::move(fresh));
+            }
+        }
     }
 
     if (!cuda_err_.empty()) {
@@ -523,6 +644,10 @@ model::Result InklingSession::resample_row(int row, const float* bias, int32_t& 
 
 // ---- BatchSession hooks (width-invariant concurrent decode across active slots) ----
 
+bool InklingSession::batch_captured() const {
+    return model_.all_experts_resident() && (moengine::core::exp_flag("inkling_graph", 1.0) != 0.0);
+}
+
 bool InklingSession::batch_reserve(const model::DecodeRequest& r, std::string& err) {
     model::Result res = ensure_kv_capacity(r.pos + r.n_tokens);
     if (!res.ok()) {
@@ -532,68 +657,34 @@ bool InklingSession::batch_reserve(const model::DecodeRequest& r, std::string& e
     return true;
 }
 
-bool InklingSession::batch_stage(const model::BatchView& /*v*/, model::GraphLru<core::CapturedGraph>::Key& /*key*/,
-                                 std::string& /*err*/) {
-    return true;
-}
-
-bool InklingSession::batch_forward(const model::BatchView& v, std::string& err) {
-    std::vector<SegSpec> segs;
-    segs.reserve(static_cast<size_t>(v.n));
+bool InklingSession::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key,
+                                 std::string& err) {
+    batch_segs_.clear();
+    batch_segs_.reserve(static_cast<size_t>(v.n));
     int total_rows = 0;
     for (int i = 0; i < v.n; ++i) {
         auto* ss = static_cast<InklingSession*>(v.ss[i]);
-        segs.push_back(SegSpec{ss, v.reqs[i].tokens, v.reqs[i].n_tokens, v.reqs[i].pos});
+        batch_segs_.push_back(SegSpec{ss, v.reqs[i].tokens, v.reqs[i].n_tokens, v.reqs[i].pos});
         total_rows += v.reqs[i].n_tokens;
     }
-    model::Result res = run_forward(segs, /*compute_logits=*/true, 0, total_rows, /*is_prefill=*/false);
+    batch_total_T_ = total_rows;
+    model::Result res = stage_forward_inputs(batch_segs_, batch_total_T_, batch_max_splits_);
     if (!res.ok()) {
         err = res.message;
         return false;
     }
-    // Sample every row on leader stream for batch_draw().
-    const int V = model_.meta().unpadded_vocab_size;
-    batch_drawn_.assign(static_cast<size_t>(total_rows), 0);
-    for (int i = 0; i < v.n; ++i) {
-        auto* ss = static_cast<InklingSession*>(v.ss[i]);
-        const int row0 = v.w.segs[static_cast<size_t>(i)].row0;
-        const int rows = v.w.segs[static_cast<size_t>(i)].rows;
-        if (v.head[i] <= 0) continue;
-        const int n_draw = v.reqs[i].row_tokens ? rows : 1;
-        const int draw_row0 = v.reqs[i].row_tokens ? row0 : (row0 + rows - 1);
+    key.push_back(static_cast<uint64_t>(batch_max_splits_));
+    return true;
+}
 
-        moengine::kernels::SamplerParams sp =
-            v.reqs[i].sampling ? *v.reqs[i].sampling : moengine::kernels::SamplerParams{.greedy = true};
-        const int32_t* hist_dev = nullptr;
-        int hist_len = 0;
-        if (v.reqs[i].history != nullptr && v.reqs[i].history_len > 0) {
-            hist_len = v.reqs[i].history_len;
-            const size_t total_hist = static_cast<size_t>(n_draw) * static_cast<size_t>(hist_len);
-            if (total_hist > ss->history_cap_) {
-                if (ss->d_history_) cudaFree(ss->d_history_);
-                ss->history_cap_ = total_hist;
-                if (cudaMalloc(&ss->d_history_, ss->history_cap_ * sizeof(int32_t)) != cudaSuccess) {
-                    err = "batch history alloc failed";
-                    return false;
-                }
-            }
-            cudaMemcpyAsync(ss->d_history_, v.reqs[i].history, total_hist * sizeof(int32_t),
-                            cudaMemcpyHostToDevice, v.stream);
-            hist_dev = ss->d_history_;
-        }
-        sp.logit_bias = ss->has_logit_bias_ ? ss->d_logit_bias_ : nullptr;
-        if (!sp.greedy && sp.temperature > 0.0f &&
-            moengine::kernels::sampler_list_len(sp.top_k, V) > moengine::kernels::kSamplerNarrowMax) {
-            if (!moengine::kernels::sampler_wide_reserve(V, v.stream)) {
-                err = "batch sampler wide reserve failed";
-                return false;
-            }
-        }
-        moengine::kernels::sample_tokens(d_logits_ + static_cast<size_t>(draw_row0) * V, n_draw, V, hist_dev, hist_len,
-                                         sp, d_sample_out_ + draw_row0, v.stream);
+bool InklingSession::batch_forward(const model::BatchView& /*v*/, std::string& err) {
+    cuda_err_.clear();
+    launch_forward_body(batch_segs_, batch_total_T_, batch_max_splits_, /*compute_logits=*/true, 0, batch_total_T_,
+                        /*is_prefill=*/false);
+    if (!cuda_err_.empty()) {
+        err = cuda_err_;
+        return false;
     }
-    cudaMemcpyAsync(h_sample_out_, d_sample_out_, static_cast<size_t>(total_rows) * sizeof(int32_t),
-                    cudaMemcpyDeviceToHost, v.stream);
     return true;
 }
 
@@ -602,7 +693,7 @@ void InklingSession::batch_take(const model::BatchView& v, int i) {
     const int row0 = v.w.segs[static_cast<size_t>(i)].row0;
     const int rows = v.w.segs[static_cast<size_t>(i)].rows;
     logit_row_base_ = row0;
-    last_logits_rows_ = leader->last_logits_rows_;
+    last_logits_rows_ = leader->batch_total_T_;
     if (v.reqs[i].logits != nullptr) {
         const int V = model_.meta().unpadded_vocab_size;
         const int last_row = row0 + rows - 1;
@@ -611,11 +702,44 @@ void InklingSession::batch_take(const model::BatchView& v, int i) {
     }
 }
 
-const int32_t* InklingSession::batch_draw(const model::BatchView& v, int i, std::string& /*err*/) {
+const int32_t* InklingSession::batch_draw(const model::BatchView& v, int i, std::string& err) {
     auto* leader = static_cast<InklingSession*>(v.ss[0]);
+    const int V = model_.meta().unpadded_vocab_size;
     const int row0 = v.w.segs[static_cast<size_t>(i)].row0;
     const int rows = v.w.segs[static_cast<size_t>(i)].rows;
+    const int n_draw = v.reqs[i].row_tokens ? rows : 1;
     const int draw_row0 = v.reqs[i].row_tokens ? row0 : (row0 + rows - 1);
+
+    moengine::kernels::SamplerParams sp =
+        v.reqs[i].sampling ? *v.reqs[i].sampling : moengine::kernels::SamplerParams{.greedy = true};
+    const int32_t* hist_dev = nullptr;
+    int hist_len = 0;
+    if (v.reqs[i].history != nullptr && v.reqs[i].history_len > 0) {
+        hist_len = v.reqs[i].history_len;
+        const size_t total_hist = static_cast<size_t>(n_draw) * static_cast<size_t>(hist_len);
+        if (total_hist > history_cap_) {
+            if (d_history_) cudaFree(d_history_);
+            history_cap_ = total_hist;
+            if (cudaMalloc(&d_history_, history_cap_ * sizeof(int32_t)) != cudaSuccess) {
+                err = "batch history alloc failed";
+                return nullptr;
+            }
+        }
+        cudaMemcpyAsync(d_history_, v.reqs[i].history, total_hist * sizeof(int32_t), cudaMemcpyHostToDevice, v.stream);
+        hist_dev = d_history_;
+    }
+    sp.logit_bias = has_logit_bias_ ? d_logit_bias_ : nullptr;
+    if (!sp.greedy && sp.temperature > 0.0f &&
+        moengine::kernels::sampler_list_len(sp.top_k, V) > moengine::kernels::kSamplerNarrowMax) {
+        if (!moengine::kernels::sampler_wide_reserve(V, v.stream)) {
+            err = "batch sampler wide reserve failed";
+            return nullptr;
+        }
+    }
+    moengine::kernels::sample_tokens(leader->d_logits_ + static_cast<size_t>(draw_row0) * V, n_draw, V, hist_dev,
+                                     hist_len, sp, leader->d_sample_out_ + draw_row0, v.stream);
+    cudaMemcpyAsync(leader->h_sample_out_ + draw_row0, leader->d_sample_out_ + draw_row0,
+                    static_cast<size_t>(n_draw) * sizeof(int32_t), cudaMemcpyDeviceToHost, v.stream);
     return leader->h_sample_out_ + draw_row0;
 }
 

@@ -62,6 +62,7 @@ void InklingSession::kv_trim(int64_t positions) {
     const uint64_t row_b = static_cast<uint64_t>(m.num_key_value_heads * m.head_dim) * elem_b;
     const uint64_t keep_b = static_cast<uint64_t>(std::max<int64_t>(0, positions)) * row_b;
     drain_stream();
+    model_.invalidate_graphs();
     for (int i = 0; i < m.n_full_visits; ++i) {
         full_k_[static_cast<size_t>(i)]->trim(keep_b);
         full_v_[static_cast<size_t>(i)]->trim(keep_b);

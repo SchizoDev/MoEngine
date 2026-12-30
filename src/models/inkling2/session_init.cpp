@@ -12,8 +12,9 @@ inline size_t align_up(size_t v, size_t a = 256) { return (v + a - 1) & ~(a - 1)
 InklingSession::InklingSession(InklingModel& model, int64_t max_ctx) : model_(model), max_ctx_(max_ctx) {}
 
 InklingSession::~InklingSession() {
-    model_.unregister_session(this);
     drain_stream();
+    invalidate_decode_graphs();
+    model_.unregister_session(this);
     if (!shared_owner_) {
         free_shared_scratch();
     }
@@ -38,6 +39,11 @@ void InklingSession::drain_stream() {
         // sync-ok: drain compute stream before VMM shrink/drain/teardown
         cudaStreamSynchronize(static_cast<cudaStream_t>(stream_));
     }
+}
+
+void InklingSession::invalidate_decode_graphs() {
+    decode_graphs_.clear();
+    decode_seen_.clear();
 }
 
 void InklingSession::reset_conv_rings() {
@@ -82,7 +88,7 @@ bool InklingSession::alloc_shared_scratch(int T) {
     const size_t o_cpair = res(3ull * static_cast<size_t>(T) * (2 * H) * sizeof(float));
     const size_t o_chid = res(3ull * static_cast<size_t>(T) * std::max(1, m.gate_rank) * sizeof(float));
     const size_t o_cgf = res(3ull * static_cast<size_t>(T) * (2 * H) * sizeof(float));
-    const size_t o_yq = res(static_cast<size_t>(T) * q_side * sizeof(float));
+    const size_t o_yq = res(static_cast<size_t>(T) * (q_side + 2 * kv_dim) * sizeof(float));
     const size_t o_yk = res(static_cast<size_t>(T) * kv_dim * sizeof(float));
     const size_t o_yv = res(static_cast<size_t>(T) * kv_dim * sizeof(float));
     const size_t o_kdyn = res(static_cast<size_t>(T) * (n_kv * 4) * sizeof(float));
@@ -215,7 +221,7 @@ bool InklingSession::ensure_shared_scratch(int T) {
         return true;
     }
     const int target = std::min(kSubChunk, std::max(T, kBaseScratch));
-    model_.drain_all_sessions();
+    model_.invalidate_graphs();
     if (!owner->alloc_shared_scratch(target)) {
         // Shed elastic experts to make room for prefill scratch if needed.
         model_.lend_vram_for_kv(256ull << 20, /*allow_below_min=*/false);

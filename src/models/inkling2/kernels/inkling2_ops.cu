@@ -502,6 +502,18 @@ __global__ void round_bf16_inplace_f32_kernel(float* __restrict__ data, int64_t 
     if (idx < n) data[idx] = round_bf16_f32_d(data[idx]);
 }
 
+__global__ void round_bf16_inplace_f32x4_kernel(float4* __restrict__ data, int64_t n4) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n4) {
+        float4 v = data[idx];
+        v.x = round_bf16_f32_d(v.x);
+        v.y = round_bf16_f32_d(v.y);
+        v.z = round_bf16_f32_d(v.z);
+        v.w = round_bf16_f32_d(v.w);
+        data[idx] = v;
+    }
+}
+
 }  // namespace
 
 void embed_norm_bf16(const uint16_t* table, const int32_t* tokens, const float* norm_w,
@@ -611,6 +623,13 @@ void bf16_to_f32(const uint16_t* src, float* dst, int64_t n, void* stream) {
 void round_bf16_inplace_f32(float* data, int64_t n, void* stream) {
     if (n <= 0) return;
     const int threads = 256;
+    if ((n & 3) == 0 && (reinterpret_cast<uintptr_t>(data) & 15u) == 0) {
+        const int64_t n4 = n >> 2;
+        const int blocks = static_cast<int>((n4 + threads - 1) / threads);
+        round_bf16_inplace_f32x4_kernel<<<blocks, threads, 0, static_cast<cudaStream_t>(stream)>>>(
+            reinterpret_cast<float4*>(data), n4);
+        return;
+    }
     const int blocks = static_cast<int>((n + threads - 1) / threads);
     round_bf16_inplace_f32_kernel<<<blocks, threads, 0, static_cast<cudaStream_t>(stream)>>>(data, n);
 }

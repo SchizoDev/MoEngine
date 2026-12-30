@@ -314,8 +314,12 @@ void InklingModel::register_session(InklingSession* s) {
 }
 
 void InklingModel::unregister_session(InklingSession* s) {
-    std::lock_guard<std::mutex> lk(cache_mu_);
-    sessions_.erase(std::remove(sessions_.begin(), sessions_.end(), s), sessions_.end());
+    {
+        std::lock_guard<std::mutex> lk(cache_mu_);
+        sessions_.erase(std::remove(sessions_.begin(), sessions_.end(), s), sessions_.end());
+    }
+    batch_shared_.graphs.clear();
+    batch_shared_.seen.clear();
 }
 
 void InklingModel::drain_all_sessions() {
@@ -327,6 +331,22 @@ void InklingModel::drain_all_sessions() {
     for (InklingSession* s : snap) {
         if (s) s->drain_stream();
     }
+}
+
+void InklingModel::invalidate_graphs() {
+    std::vector<InklingSession*> snap;
+    {
+        std::lock_guard<std::mutex> lk(cache_mu_);
+        snap = sessions_;
+    }
+    for (InklingSession* s : snap) {
+        if (s) {
+            s->drain_stream();
+            s->invalidate_decode_graphs();
+        }
+    }
+    batch_shared_.graphs.clear();
+    batch_shared_.seen.clear();
 }
 
 void InklingModel::wait_dma_host() {
@@ -472,12 +492,24 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         const bool is_core = meta_.is_core_layer(l);
         LayerOffsets& o = loffs[static_cast<size_t>(l)];
 
-        o.q_side = ab.reserve_stacked_bf16(
-            {p + "attn.wq_du.weight", p + "attn.wr_du.weight", p + "attn.gate_attn.weight", p + "attn.attn_sink_proj.weight"},
-            {static_cast<int64_t>(q_dim) * H, static_cast<int64_t>(n_heads * d_rel) * H,
-             static_cast<int64_t>(q_dim) * H, static_cast<int64_t>(n_heads) * H});
-        o.k_proj = ab.reserve_bf16(p + "attn.wk_dv.weight", static_cast<int64_t>(kv_dim) * H);
-        o.v_proj = ab.reserve_bf16(p + "attn.wv_dv.weight", static_cast<int64_t>(kv_dim) * H);
+        if (is_local) {
+            // Stack q_side + k_proj + v_proj contiguously so pass 0 / prelude / coda can run one fused QKV projection.
+            o.q_side = ab.reserve_stacked_bf16(
+                {p + "attn.wq_du.weight", p + "attn.wr_du.weight", p + "attn.gate_attn.weight",
+                 p + "attn.attn_sink_proj.weight", p + "attn.wk_dv.weight", p + "attn.wv_dv.weight"},
+                {static_cast<int64_t>(q_dim) * H, static_cast<int64_t>(n_heads * d_rel) * H,
+                 static_cast<int64_t>(q_dim) * H, static_cast<int64_t>(n_heads) * H,
+                 static_cast<int64_t>(kv_dim) * H, static_cast<int64_t>(kv_dim) * H});
+            o.k_proj = o.q_side + static_cast<uint64_t>(q_side_rows) * static_cast<uint64_t>(H) * 2ull;
+            o.v_proj = o.k_proj + static_cast<uint64_t>(kv_dim) * static_cast<uint64_t>(H) * 2ull;
+        } else {
+            o.q_side = ab.reserve_stacked_bf16(
+                {p + "attn.wq_du.weight", p + "attn.wr_du.weight", p + "attn.gate_attn.weight", p + "attn.attn_sink_proj.weight"},
+                {static_cast<int64_t>(q_dim) * H, static_cast<int64_t>(n_heads * d_rel) * H,
+                 static_cast<int64_t>(q_dim) * H, static_cast<int64_t>(n_heads) * H});
+            o.k_proj = ab.reserve_bf16(p + "attn.wk_dv.weight", static_cast<int64_t>(kv_dim) * H);
+            o.v_proj = ab.reserve_bf16(p + "attn.wv_dv.weight", static_cast<int64_t>(kv_dim) * H);
+        }
         o.o_proj = ab.reserve_bf16(p + "attn.wo_ud.weight", static_cast<int64_t>(H) * q_dim);
 
         if (is_local) {
@@ -558,6 +590,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         w.sub_idx = w.is_mxfp8 ? meta_.layer_to_mxfp8_idx[static_cast<size_t>(l)]
                                : meta_.layer_to_nvfp4_idx[static_cast<size_t>(l)];
 
+        w.qkv_proj = w.is_local ? Bf16Matrix{ptr_bf16(o.q_side), q_side_rows + 2 * kv_dim, H} : Bf16Matrix{};
         w.q_side_proj = Bf16Matrix{ptr_bf16(o.q_side), q_side_rows, H};
         w.k_proj = Bf16Matrix{ptr_bf16(o.k_proj), kv_dim, H};
         w.v_proj = Bf16Matrix{ptr_bf16(o.v_proj), kv_dim, H};
@@ -756,42 +789,54 @@ model::Result InklingModel::attach(const model::LoadRequest& req,
 
 bool InklingModel::lend_vram_for_kv(uint64_t need_bytes, bool allow_below_min) {
     if (need_bytes == 0) return true;
-    std::lock_guard<std::mutex> lk(cache_mu_);
     uint64_t freed = 0;
-    // Shed from NVFP4 cache first (smaller per-slot CPU miss cost than MXFP8).
-    if (meta_.n_nvfp4_layers > 0 && nvfp4_vram_.backed() > 0) {
-        const uint64_t before = nvfp4_vram_.backed();
-        nvfp4_cache_.shrink_by_bytes(need_bytes, nvfp4_vram_, allow_below_min);
-        freed += (before - nvfp4_vram_.backed());
-        nvfp4_cache_.sync_device_table(dma_stream_);
+    {
+        std::lock_guard<std::mutex> lk(cache_mu_);
+        // Shed from NVFP4 cache first (smaller per-slot CPU miss cost than MXFP8).
+        if (meta_.n_nvfp4_layers > 0 && nvfp4_vram_.backed() > 0) {
+            const uint64_t before = nvfp4_vram_.backed();
+            nvfp4_cache_.shrink_by_bytes(need_bytes, nvfp4_vram_, allow_below_min);
+            freed += (before - nvfp4_vram_.backed());
+            nvfp4_cache_.sync_device_table(dma_stream_);
+        }
+        if (freed < need_bytes && meta_.n_mxfp8_layers > 0 && mxfp8_vram_.backed() > 0) {
+            const uint64_t before = mxfp8_vram_.backed();
+            mxfp8_cache_.shrink_by_bytes(need_bytes - freed, mxfp8_vram_, allow_below_min);
+            freed += (before - mxfp8_vram_.backed());
+            mxfp8_cache_.sync_device_table(dma_stream_);
+        }
+        wait_dma_host();
     }
-    if (freed < need_bytes && meta_.n_mxfp8_layers > 0 && mxfp8_vram_.backed() > 0) {
-        const uint64_t before = mxfp8_vram_.backed();
-        mxfp8_cache_.shrink_by_bytes(need_bytes - freed, mxfp8_vram_, allow_below_min);
-        freed += (before - mxfp8_vram_.backed());
-        mxfp8_cache_.sync_device_table(dma_stream_);
-    }
-    wait_dma_host();
+    if (freed > 0) invalidate_graphs();
     return freed > 0;
 }
 
 void InklingModel::regrow_expert_caches() {
     if (asleep_ || diag_tier_vram_ == 0) return;
-    std::lock_guard<std::mutex> lk(cache_mu_);
-    if (meta_.n_mxfp8_layers > 0 && mxfp8_cache_.active_slots() < mxfp8_cache_.max_slots()) {
-        mxfp8_cache_.regrow(mxfp8_vram_, vram_reserve_);
-        if (mxfp8_host_arena_) mxfp8_cache_.restore_shed(mxfp8_host_arena_, mxfp8_layer_bytes_, dma_stream_);
-        mxfp8_cache_.sync_device_table(dma_stream_);
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lk(cache_mu_);
+        if (meta_.n_mxfp8_layers > 0 && mxfp8_cache_.active_slots() < mxfp8_cache_.max_slots()) {
+            const int before = mxfp8_cache_.active_slots();
+            mxfp8_cache_.regrow(mxfp8_vram_, vram_reserve_);
+            if (mxfp8_host_arena_) mxfp8_cache_.restore_shed(mxfp8_host_arena_, mxfp8_layer_bytes_, dma_stream_);
+            mxfp8_cache_.sync_device_table(dma_stream_);
+            if (mxfp8_cache_.active_slots() != before) changed = true;
+        }
+        if (meta_.n_nvfp4_layers > 0 && nvfp4_cache_.active_slots() < nvfp4_cache_.max_slots()) {
+            const int before = nvfp4_cache_.active_slots();
+            nvfp4_cache_.regrow(nvfp4_vram_, vram_reserve_);
+            if (nvfp4_host_arena_) nvfp4_cache_.restore_shed(nvfp4_host_arena_, nvfp4_layer_bytes_, dma_stream_);
+            nvfp4_cache_.sync_device_table(dma_stream_);
+            if (nvfp4_cache_.active_slots() != before) changed = true;
+        }
+        wait_dma_host();
     }
-    if (meta_.n_nvfp4_layers > 0 && nvfp4_cache_.active_slots() < nvfp4_cache_.max_slots()) {
-        nvfp4_cache_.regrow(nvfp4_vram_, vram_reserve_);
-        if (nvfp4_host_arena_) nvfp4_cache_.restore_shed(nvfp4_host_arena_, nvfp4_layer_bytes_, dma_stream_);
-        nvfp4_cache_.sync_device_table(dma_stream_);
-    }
-    wait_dma_host();
+    if (changed) invalidate_graphs();
 }
 
 model::Result InklingModel::set_low_memory(bool low, int64_t& expert_slots) {
+    invalidate_graphs();
     std::lock_guard<std::mutex> lk(cache_mu_);
     asleep_ = low;
     if (low) {
