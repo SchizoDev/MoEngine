@@ -37,6 +37,18 @@ MoEngine serves Thinking Machines Lab's official Hugging Face `.safetensors` che
 
 When context grows toward `1,048,576`, the dual `core::ElasticExpertCache` sheds 32 MiB expert extents to pinned host RAM on demand so pooled BF16 KV pages can grow without static KV over-allocation.
 
+## Verified Performance (RTX 5090 Laptop 24 GiB, `sm_120`, 175 W, BF16 KV)
+
+| Workload | Initial Baseline | Optimized (PR 1) | Pillar 7 Target | Notes |
+| --- | --- | --- | --- | --- |
+| `c=1` decode (`conv.ids`, 200 tok) | `64.7 tok/s` | **`93.76 tok/s`** (`95.1 tok/s` live HTTP) | `≥ 90–100 tok/s` | **+44.9%**; 48-visit CUDA graph + fused QKV + 128-bit BF16 warp GEMV |
+| `c=4` batch (`batch_identity.py`, 128 tok/slot) | `117.5 tok/s` | **`184.4 tok/s`** end-to-end | — | All 4 slots `BATCH IDENTICAL`, `0` experts in RAM |
+| `c=8` batch (`batch_identity.py`, 128 tok/slot) | — | **`252.3 tok/s`** steady-state (`223.0` incl. 8 prefills) | `≥ 250–450+ tok/s` | All 8 slots `BATCH IDENTICAL`, `0` experts in RAM |
+| `c=16` batch (`batch_identity.py`, 128 tok/slot) | OOM | **`287.1 tok/s`** steady-state (`244.1` incl. 16 prefills) | `≥ 250–450+ tok/s` | All 16 slots `BATCH IDENTICAL`, `0` experts in RAM |
+| `2K` prefill (`2,047` tokens) | `3,270 tok/s` | **`4,794–4,816 tok/s`** | `≥ 4,500–6,000 tok/s` | **+47.3%**; `kSubChunk=2048` + register-`P` TC FlashAttention |
+| `8K` prefill (`8,191` tokens) | `3,046 tok/s` | **`5,148–5,221 tok/s`** | `≥ 4,500–6,000 tok/s` | **+71.4%** |
+| `41K` needle (`40,850` tokens live HTTP) | — | **`4,122.6 tok/s`** prefill, `64.2 tok/s` decode | — | Exact needle retrieved, `0` `.bcs` SSD files |
+
 ## Example Serving Configuration
 
 ```json
