@@ -434,11 +434,11 @@ void EngineClient::stop() {
             }
             moengine::platform::child_close(proc_.child);
         }
+        if (reader_thread_.joinable()) reader_thread_.join();
         if (proc_.out_fd >= 0) {
             moengine::platform::close_fd(proc_.out_fd);
             proc_.out_fd = -1;
         }
-        if (reader_thread_.joinable()) reader_thread_.join();
     }
     alive_.store(false);
     ready_.store(false);
