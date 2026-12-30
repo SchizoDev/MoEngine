@@ -46,18 +46,26 @@ model::Result InklingSession::stage_forward_inputs(const std::vector<SegSpec>& s
     }
     out_max_splits = splits_launch_bucket(max_n_keys);
 
-    // Stage tokens & positions on host -> H2D (device buffers read by kernels / captured graphs).
+    // Stage tokens (or precomputed vision embeddings) & positions on host -> H2D.
+    const bool use_embeds = (segs.size() == 1 && segs[0].emb_rows != nullptr);
     int cur_row = 0;
     for (const auto& s : segs) {
         for (int i = 0; i < s.n_tokens; ++i) {
-            h_tokens_[cur_row + i] = s.tokens[i];
+            h_tokens_[cur_row + i] = s.tokens ? s.tokens[i] : 0;
             h_pos_[cur_row + i] = static_cast<int32_t>(s.pos + i);
         }
         cur_row += s.n_tokens;
     }
-    check_cu(cudaMemcpyAsync(d_tokens_, h_tokens_, static_cast<size_t>(total_T) * sizeof(int32_t),
-                             cudaMemcpyHostToDevice, cu),
-             "tokens H2D", cuda_err_);
+    if (use_embeds) {
+        const size_t emb_bytes =
+            static_cast<size_t>(total_T) * static_cast<size_t>(model_.meta().hidden_size) * sizeof(float);
+        check_cu(cudaMemcpyAsync(d_proj_out_, segs[0].emb_rows, emb_bytes, cudaMemcpyHostToDevice, cu),
+                 "vision embeds H2D", cuda_err_);
+    } else {
+        check_cu(cudaMemcpyAsync(d_tokens_, h_tokens_, static_cast<size_t>(total_T) * sizeof(int32_t),
+                                 cudaMemcpyHostToDevice, cu),
+                 "tokens H2D", cuda_err_);
+    }
     check_cu(cudaMemcpyAsync(d_pos_, h_pos_, static_cast<size_t>(total_T) * sizeof(int32_t),
                              cudaMemcpyHostToDevice, cu),
              "pos H2D", cuda_err_);
@@ -83,10 +91,14 @@ void InklingSession::launch_forward_body(const std::vector<SegSpec>& segs, int t
     const int q_side = q_dim + n_heads * d_rel + q_dim + n_heads;
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
 
-    // 1. Token embedding + embed_norm -> stack[0] (BF16).
-    kernels::embed_norm_bf16(model_.embed_tokens_dev(), d_tokens_, model_.embed_norm(),
-                             total_T, H, m.unpadded_vocab_size, m.rms_norm_eps,
-                             d_stack_bf16_[0], nullptr, stream_);
+    // 1. Token embedding + embed_norm -> stack[0] (BF16); vision embeddings bypass embed_norm (exact vLLM model.py).
+    if (segs.size() == 1 && segs[0].emb_rows != nullptr) {
+        kernels::f32_to_bf16(d_proj_out_, d_stack_bf16_[0], static_cast<int64_t>(total_T) * H, stream_);
+    } else {
+        kernels::embed_norm_bf16(model_.embed_tokens_dev(), d_tokens_, model_.embed_norm(),
+                                 total_T, H, m.unpadded_vocab_size, m.rms_norm_eps,
+                                 d_stack_bf16_[0], nullptr, stream_);
+    }
 
     const auto& layers = model_.layers();
     const bool capture_taps = model_.dspark_enabled() && (d_dspark_taps_[0] != nullptr);
@@ -618,6 +630,47 @@ model::Result InklingSession::prefill_chunk(const model::PrefillRequest& r) {
     // sync-ok: prefill chunk completion barrier before returning to serve loop
     if (cudaStreamSynchronize(static_cast<cudaStream_t>(stream_)) != cudaSuccess) {
         return {model::Status::Error, "inkling2: prefill stream sync failed"};
+    }
+    return {};
+}
+
+model::Result InklingSession::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
+                                           model::ImageGrid& grid) {
+    return model_.encode_image(data, bytes, rows, n_rows, grid);
+}
+
+void InklingSession::images_done() {
+    model_.images_done();
+}
+
+model::Result InklingSession::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid /*grid*/) {
+    if (!model_.vision_enabled()) {
+        return {model::Status::NotImplemented, "inkling2: started without --vision"};
+    }
+    if (n_rows <= 0 || rows == nullptr) return {};
+    if (model::Result kv = ensure_kv_capacity(pos + n_rows); !kv.ok()) return kv;
+
+    const int H = model_.meta().hidden_size;
+    int step_chunk = std::min(kSubChunk, n_rows);
+    if (step_chunk > chunk_cap()) {
+        while (step_chunk > kBaseScratch && !ensure_shared_scratch(step_chunk)) {
+            step_chunk = std::max(kBaseScratch, step_chunk / 2);
+        }
+    }
+    for (int off = 0; off < n_rows; off += step_chunk) {
+        const int tn = std::min(step_chunk, n_rows - off);
+        std::vector<SegSpec> segs = {
+            SegSpec{this, nullptr, tn, pos + off, rows + static_cast<size_t>(off) * static_cast<size_t>(H)}};
+        model::Result res = run_forward(segs, /*compute_logits=*/false, 0, 0, /*is_prefill=*/true);
+        if (!res.ok()) return res;
+        if (model_.dspark_enabled()) {
+            dspark_commit_taps(0, tn, pos + off);
+            if (!cuda_err_.empty()) return {model::Status::Error, cuda_err_};
+        }
+    }
+    // sync-ok: vision embeddings prefill barrier before returning to serve loop
+    if (cudaStreamSynchronize(static_cast<cudaStream_t>(stream_)) != cudaSuccess) {
+        return {model::Status::Error, "inkling2: prefill_embeddings stream sync failed"};
     }
     return {};
 }

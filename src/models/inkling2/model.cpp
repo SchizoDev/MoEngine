@@ -2,6 +2,7 @@
 // Authored by Gemini (Antigravity); faithful to official vLLM Inkling2LoopModel.
 #include "models/inkling2/model.hpp"
 #include "models/inkling2/dspark.hpp"
+#include "models/inkling2/vision.hpp"
 
 #include "moengine/core/diag.hpp"
 #include "moengine/log.hpp"
@@ -303,6 +304,19 @@ InklingModel::~InklingModel() {
         dev_weights_ = nullptr;
     }
     dspark_.reset();
+    vision_.reset();
+}
+
+model::Result InklingModel::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
+                                         model::ImageGrid& grid) {
+    if (!vision_) {
+        return {model::Status::NotImplemented, "inkling2: started without --vision"};
+    }
+    return vision_->encode_image(data, bytes, *this, rows, n_rows, grid);
+}
+
+void InklingModel::images_done() {
+    if (vision_) vision_->release_vram(*this);
 }
 
 uint64_t InklingModel::host_arena_bytes() const {
@@ -672,6 +686,20 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         }
         spec_window_ = std::min(req.spec, ds->block_size);
         dspark_ = std::move(ds);
+    }
+
+    // 5. Optional inkling2v vision tower (`model.visual.*`, staged in host RAM, 0.00 GiB idle VRAM).
+    vision_.reset();
+    if (req.vision || req.vision_ssd) {
+        if (!meta_.vision.present) {
+            return {model::Status::Error, "inkling2: --vision requested, but config.json has no vision_config"};
+        }
+        auto vis = std::make_unique<InklingVisionEncoder>();
+        std::string verr;
+        if (!vis->stage(meta_, index, verr)) {
+            return {model::Status::Error, verr};
+        }
+        vision_ = std::move(vis);
     }
     return {};
 }

@@ -49,6 +49,10 @@ public:
     void set_draft_launch_hook(const std::function<void()>* hook) override { draft_launch_hook_ = hook; }
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
+    model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
+                               model::ImageGrid& grid) override;
+    void images_done() override;
+    model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid) override;
     model::Result copy_logits(int row, float* out) override;
     model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
     model::Result set_logit_bias(const float* bias) override;
@@ -100,6 +104,7 @@ private:
         const int32_t* tokens = nullptr;
         int n_tokens = 0;
         int64_t pos = 0;
+        const float* emb_rows = nullptr;
     };
 
     model::Result ensure_kv_capacity(int64_t need_tokens);
