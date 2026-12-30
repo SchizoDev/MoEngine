@@ -17,6 +17,7 @@
 #include <fstream>
 #include <limits>
 #include <sstream>
+#include <stdexcept>
 
 namespace moengine::program::serve_cpp {
 
@@ -61,7 +62,12 @@ HttpServer::HttpServer(ModelRouter& router, HttpServerConfig cfg)
       hist_prefill_(60, 0.0) {}
 
 EngineClient& HttpServer::active_engine_ref() const {
-    return *router_->active_engine();
+    EngineClient* eng = router_ ? router_->active_engine() : nullptr;
+    if (!eng) {
+        moengine::log::error("moengine serve", "active_engine_ref called with no engine registered");
+        throw std::runtime_error("active_engine_ref called with no engine registered");
+    }
+    return *eng;
 }
 
 HttpServer::~HttpServer() {
@@ -249,7 +255,7 @@ int HttpServer::parse_http_request(int fd, size_t max_body_bytes, int timeout_ms
             err_msg = "malformed HTTP request line";
             return 400;
         }
-        if (out.version.rfind("HTTP/", 0) != 0) {
+        if (out.version != "HTTP/1.0" && out.version != "HTTP/1.1") {
             err_msg = "invalid HTTP version";
             return 400;
         }
@@ -291,6 +297,12 @@ int HttpServer::parse_http_request(int fd, size_t max_body_bytes, int timeout_ms
                     return 400;
                 }
                 has_te = true;
+            } else if (name == "host" || name == "authorization" || name == "x-api-key" ||
+                       name == "origin" || name == "expect" || name == "content-type") {
+                if (out.headers.count(name) > 0) {
+                    err_msg = "duplicate singleton header: " + name;
+                    return 400;
+                }
             }
             out.headers[name] = val;
             if (nxt == std::string::npos) break;
@@ -328,7 +340,7 @@ int HttpServer::parse_http_request(int fd, size_t max_body_bytes, int timeout_ms
     };
 
     if (chunked) {
-        if (to_lower(trim_ws(out.header("expect"))) == "100-continue" && body_rem.empty()) {
+        if (out.version == "HTTP/1.1" && to_lower(trim_ws(out.header("expect"))) == "100-continue" && body_rem.empty()) {
             static constexpr std::string_view kContinue = "HTTP/1.1 100 Continue\r\n\r\n";
             (void) moengine::platform::tcp_write_all(fd, kContinue.data(), kContinue.size());
         }
@@ -452,7 +464,7 @@ int HttpServer::parse_http_request(int fd, size_t max_body_bytes, int timeout_ms
         }
         const size_t cl = static_cast<size_t>(cl_ull);
         out.body = std::move(body_rem);
-        if (to_lower(trim_ws(out.header("expect"))) == "100-continue" && out.body.size() < cl) {
+        if (out.version == "HTTP/1.1" && to_lower(trim_ws(out.header("expect"))) == "100-continue" && out.body.size() < cl) {
             static constexpr std::string_view kContinue = "HTTP/1.1 100 Continue\r\n\r\n";
             (void) moengine::platform::tcp_write_all(fd, kContinue.data(), kContinue.size());
         }
@@ -551,6 +563,12 @@ void HttpServer::accept_loop() {
             }
             continue;
         }
+        static constexpr int kMaxConcurrentHandlers = 256;
+        if (active_handlers_.load() >= kMaxConcurrentHandlers) {
+            send_error(conn.fd, 503, "Service Unavailable", "server_error", "too many concurrent connections", "");
+            moengine::platform::tcp_close(conn.fd);
+            continue;
+        }
         active_handlers_.fetch_add(1);
         std::lock_guard<std::mutex> lk(conns_mu_);
         const uint64_t hid = next_handler_id_++;
@@ -574,9 +592,16 @@ void HttpServer::handle_connection(moengine::platform::TcpConn conn) {
     int fd = conn.fd;
     const std::string peer_ip = conn.peer_ip;
     struct CloseGuard {
+        HttpServer* srv;
         int& fd;
-        ~CloseGuard() { moengine::platform::tcp_close(fd); }
-    } guard{fd};
+        ~CloseGuard() {
+            {
+                std::lock_guard<std::mutex> lk(srv->conns_mu_);
+                srv->active_fds_.erase(fd);
+            }
+            moengine::platform::tcp_close(fd);
+        }
+    } guard{this, fd};
 
     HttpRequest req;
     std::string perr;
@@ -670,6 +695,12 @@ void HttpServer::handle_connection(moengine::platform::TcpConn conn) {
             send_error(fd, 415, "Unsupported Media Type", "invalid_request_error", "send application/json", cors);
             return;
         }
+    }
+
+    // Fail closed with 503 instead of dereferencing a null engine pointer in downstream routes.
+    if (!router_ || !router_->active_engine()) {
+        send_error(fd, 503, "Service Unavailable", "server_error", "no engine registered", cors);
+        return;
     }
 
     // GET / HEAD routes

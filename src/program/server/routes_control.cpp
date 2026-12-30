@@ -292,7 +292,13 @@ void HttpServer::handle_sleep_wake(int fd, const HttpRequest& req, const std::st
             send_error(fd, 400, "Bad Request", "invalid_request_error", "body must be a JSON object", cors);
             return;
         }
-        if (const moengine::Json* mv = body.get("model"); mv && mv->is_string()) target_model = mv->s;
+        if (const moengine::Json* mv = body.get("model"); mv && !mv->is_null()) {
+            if (!mv->is_string()) {
+                send_error(fd, 400, "Bad Request", "invalid_request_error", "model: expected string", cors);
+                return;
+            }
+            target_model = mv->s;
+        }
         if (!wake) {
             if (const moengine::Json* rk = body.get("ram_keep_mib"); rk && !rk->is_null()) {
                 if (!rk->is_int() || rk->i64() < 0) {

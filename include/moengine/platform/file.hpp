@@ -126,4 +126,15 @@ int64_t file_time_now();
 /// Bytes this process may still write on the volume that holds `path`; 0 when the OS does not say.
 uint64_t disk_free_bytes(const std::string& path);
 
+/// Creates a new owner-only (`0600`) file exclusively (`O_EXCL`) and writes `len` bytes to it. False if the file
+/// already exists or any write/close fails.
+bool write_exclusive_private_file(const std::string& path, const void* data, size_t len);
+
+/// Opens (or creates, mode `0600`) `path` and acquires an exclusive advisory lock (`flock(LOCK_EX)`).
+/// Returns the lock fd (`>= 0`) on success, or `-1` on failure. Release with `close_lock_file`.
+int open_lock_file_exclusive(const std::string& path);
+
+/// Unlocks and closes a descriptor obtained from `open_lock_file_exclusive` (no-op if `< 0`).
+void close_lock_file(int fd);
+
 }  // namespace moengine::platform

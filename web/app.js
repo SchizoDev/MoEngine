@@ -288,7 +288,7 @@
     const sleepModGb = num(rp?.sleeping_models) ? gib(rp.sleeping_models) : 0;
     const sleepKvGb = num(rp?.sleeping_kv) ? gib(rp.sleeping_kv) : 0;
     const pageCacheGb = num(rp?.page_cache) ? gib(rp.page_cache) : gib(hw.ram_cached || 0);
-    // Invariant: when rp.other is present from router.py, sleeping_models and sleeping_kv are already deducted.
+    // Invariant: when rp.other is present from router.cpp, sleeping_models and sleeping_kv are already deducted.
     const otherGb = num(rp?.other)
       ? (num(rp.conversation) ? gib(rp.other) : Math.max(0, gib(rp.other) - convGb))
       : Math.max(0, used - hostExp - hostEmb - hostVis - convGb - sleepModGb - sleepKvGb);
@@ -405,7 +405,9 @@
 
     if (pendingAct && (
       (pendingAct.path === "v1/unload" && (!isLoaded || (pendingAct.modelId && cur?.id !== pendingAct.modelId))) ||
-      ((pendingAct.path === "v1/load" || pendingAct.path === "wake") && isLoaded && (!pendingAct.modelId || cur?.id === pendingAct.modelId))
+      ((pendingAct.path === "v1/load" || pendingAct.path === "wake") &&
+        (isLoaded || curSt === "failed" || curSt === "error" || (pendingAct.path === "v1/load" && isAsleep)) &&
+        (!pendingAct.modelId || cur?.id === pendingAct.modelId))
     )) {
       pendingAct = null;
     }
@@ -694,7 +696,7 @@
       return `<button type="button" class="req-row ${err ? "err" : ""}" data-req="${esc(rid)}" data-req-mon="${esc(monId)}">
         <div class="req-r1">
           <span class="${err ? "req-err" : ""}" title="${esc(rid)}">${esc(rid)}</span>
-          <span style="color:${err ? "var(--crimson)" : "var(--phosphor)"}">${err ? String(stCode || "ERR") : (num(r.decode_tok_s) ? r.decode_tok_s.toFixed(1) : "—")}</span>
+          <span style="color:${err ? "var(--crimson)" : "var(--phosphor)"}">${err ? esc(String(stCode || "ERR")) : (num(r.decode_tok_s) ? r.decode_tok_s.toFixed(1) : "—")}</span>
         </div>
         <div class="req-r2">
           <span>${r.time ? clock(r.time) : "—"} · /${esc(shortEp(r.endpoint || r.path))}</span>
@@ -891,7 +893,7 @@
           ${vb.weights.length ? vb.weights.map(w => row(w)).join("") : weightsEmpty}
           <div class="mem-sec"><span>KV CACHE &amp; STATE (CLICK SLOT)</span><b>${vb.kvKnown ? `${vb.vKv.toFixed(1)}G` : "—"}</b></div>
           ${vb.kvSlots.map(sl => row(sl, `data-open-slot="${sl.id}"`)).join("")}
-          ${vb.kvIdle > 0.01 ? row({ name: "Idle / Reserved KV Pages", detail: esc(vb.kvFmt), gb: vb.kvIdle, color: "var(--cyan)", muted: true }) : (!vb.kvKnown ? row({ name: "KV cache size unavailable", detail: "engine did not report KV allocation", gb: null, color: "var(--unlit)", muted: true }) : "")}
+          ${vb.kvIdle > 0.01 ? row({ name: "Idle / Reserved KV Pages", detail: vb.kvFmt, gb: vb.kvIdle, color: "var(--cyan)", muted: true }) : (!vb.kvKnown ? row({ name: "KV cache size unavailable", detail: "engine did not report KV allocation", gb: null, color: "var(--unlit)", muted: true }) : "")}
           <div class="mem-sec"><span>RUNTIME &amp; OVERHEAD</span><b>${vb.vOth.toFixed(1)}G</b></div>
           ${vb.overhead.map(o => row(o)).join("")}
           ${row({ name: "Free VRAM Headroom", detail: "available", gb: vb.free, color: "var(--unlit)", muted: true })}
@@ -1366,7 +1368,7 @@
   $("#btn-unload").addEventListener("click", () => {
     const cur = activeModel();
     if (!cur) return;
-    const isAsleep = !!cur.asleep || M?.live?.state === "asleep";
+    const isAsleep = effectiveState(cur) === "asleep" || M?.live?.state === "asleep";
     control(isAsleep ? "wake" : "v1/unload", cur.id);
   });
   $("#btn-theme").addEventListener("click", () => {
@@ -1502,6 +1504,7 @@
       M = null;
       $("#status-led").className = "led" + (st === "locked" ? " warn" : "");
       $("#status-text").textContent = st === "locked" ? "LOCKED" : "OFFLINE";
+      draw();
     }
   });
 

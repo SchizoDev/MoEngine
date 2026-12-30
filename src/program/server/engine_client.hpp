@@ -390,6 +390,8 @@ private:
 
     mutable std::mutex info_mu_;
     mutable std::mutex state_mu_;
+    std::mutex join_mu_;
+    std::mutex lifecycle_mu_;
     std::condition_variable state_cv_;
 
     std::mutex write_mu_;

@@ -85,6 +85,7 @@ int serve_cpp_subcommand(int argc, char** argv) {
     std::string cli_engine_bin;
     std::string cli_engine_log;
     std::string cli_hub = "hf";
+    bool has_cli_hub = false;
     std::string cli_download_dir;
     std::string cli_revision;
     std::string cli_web_dir;
@@ -194,6 +195,7 @@ int serve_cpp_subcommand(int argc, char** argv) {
             if (!need_val(cli_engine_log)) return 2;
         } else if (a == "--hub") {
             if (!need_val(cli_hub)) return 2;
+            has_cli_hub = true;
             if (cli_hub != "hf" && cli_hub != "modelscope") {
                 moengine::log::error("moengine serve", "--hub: expected 'hf' or 'modelscope'");
                 return 2;
@@ -235,7 +237,7 @@ int serve_cpp_subcommand(int argc, char** argv) {
     if (!cli_engine_log.empty()) cfg.engine_log = cli_engine_log;
     if (!cli_web_dir.empty()) cfg.web_dir = cli_web_dir;
     if (!cli_image_dir.empty()) cfg.image_dir = cli_image_dir;
-    if (!cfg.hub.empty() && cli_hub == "hf") cli_hub = cfg.hub;
+    if (!has_cli_hub && !cfg.hub.empty()) cli_hub = cfg.hub;
     if (!cli_download_dir.empty()) cfg.download_dir = cli_download_dir;
     if (cli_download_dir.empty() && !cfg.download_dir.empty()) cli_download_dir = cfg.download_dir;
     if (cli_revision.empty() && !cfg.revision.empty()) cli_revision = cfg.revision;

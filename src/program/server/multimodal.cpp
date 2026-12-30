@@ -149,6 +149,10 @@ bool validate_image_payload(DecodedAttachment& att, std::string& err) {
         }
 #endif
     }
+    if (!got) {
+        err = "unable to parse image dimensions for MIME type '" + att.mime + "'";
+        return false;
+    }
     if (got) {
         if (w <= 0 || h <= 0 || w > kMaxImageDim || h > kMaxImageDim) {
             err = "image dimensions exceed limit (" + std::to_string(kMaxImageDim) + "x" + std::to_string(kMaxImageDim) + ")";
@@ -310,7 +314,12 @@ bool parse_data_uri(std::string_view uri, DecodedAttachment& out, std::string& e
     }
     const std::string meta = to_lower_copy(uri.substr(5, comma - 5));
     const std::string_view payload = uri.substr(comma + 1);
-    const bool is_b64 = (meta.find(";base64") != std::string::npos);
+    static constexpr size_t kMaxDataUriPayloadBytes = 64u << 20;
+    if (payload.size() > kMaxDataUriPayloadBytes) {
+        err = "data: URI payload exceeds size limit";
+        return false;
+    }
+    const bool is_b64 = (meta.size() >= 7 && meta.compare(meta.size() - 7, 7, ";base64") == 0);
     std::string mime = meta;
     if (const size_t semi = mime.find(';'); semi != std::string::npos) mime.resize(semi);
     if (mime.empty()) mime = "text/plain";

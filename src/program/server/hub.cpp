@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include "moengine/platform/file.hpp"
 #include <vector>
 
 namespace moengine::program::serve_cpp {
@@ -125,7 +126,8 @@ bool parse_repo_and_rev(std::string rest, const std::string& default_rev,
 #ifdef MOENGINE_HAS_CURL
 
 bool is_wanted_hub_file(const std::string& rel) {
-    if (rel.empty() || rel.find("..") != std::string::npos || rel[0] == '/') return false;
+    if (rel.empty() || rel.find("..") != std::string::npos || rel[0] == '/' ||
+        rel.find('\\') != std::string::npos) return false;
     if (rel.rfind(".git/", 0) == 0) return false;
     const std::string low = to_lower_str(rel);
     auto ends = [&](std::string_view suf) {
@@ -212,6 +214,22 @@ bool curl_download_file_atomic(const std::string& url, const std::string& token,
         return false;
     }
     const std::filesystem::path part = dst.string() + ".part";
+    const std::filesystem::path lock_path = dst.string() + ".part.lock";
+    struct PartLockGuard {
+        int fd = -1;
+        ~PartLockGuard() { moengine::platform::close_lock_file(fd); }
+    } part_lock;
+    part_lock.fd = moengine::platform::open_lock_file_exclusive(lock_path.string());
+    if (part_lock.fd < 0) {
+        err = "cannot acquire download lock " + lock_path.string();
+        return false;
+    }
+    // Re-check dst after acquiring the lock in case another worker finished downloading it.
+    if (std::filesystem::is_regular_file(dst, ec)) {
+        if (expected_size <= 0 || static_cast<int64_t>(std::filesystem::file_size(dst, ec)) == expected_size) {
+            return true;
+        }
+    }
     int64_t resume_from = 0;
     if (std::filesystem::is_regular_file(part, ec)) {
         resume_from = static_cast<int64_t>(std::filesystem::file_size(part, ec));
@@ -264,7 +282,7 @@ bool curl_download_file_atomic(const std::string& url, const std::string& token,
 
     const bool status_ok = (resume_from > 0) ? (status == 206) : (status == 200);
     if (rc != CURLE_OK || !status_ok) {
-        if (status == 416) {
+        if (status == 416 || (resume_from > 0 && status == 200)) {
             std::filesystem::remove(part, ec);
         }
         err = "download failed (" + std::to_string(status) + ", " + curl_easy_strerror(rc) + ") for " + url;
@@ -579,15 +597,41 @@ bool download_hub_model(const ModelReference& ref, const std::string& download_d
                         files.size(), ref.repo_id.c_str(), rev.c_str(),
                         hub_provider_name(ref.provider), target_dir.c_str());
 
+    auto url_encode_path = [](const std::string& s, bool encode_slash) {
+        std::string out;
+        out.reserve(s.size());
+        static const char* kHex = "0123456789ABCDEF";
+        for (unsigned char c : s) {
+            const bool safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                              c == '-' || c == '_' || c == '.' || c == '~' || (!encode_slash && c == '/');
+            if (safe) out.push_back(static_cast<char>(c));
+            else {
+                out.push_back('%');
+                out.push_back(kHex[(c >> 4) & 0xFu]);
+                out.push_back(kHex[c & 0xFu]);
+            }
+        }
+        return out;
+    };
+    const std::filesystem::path base_dir = std::filesystem::weakly_canonical(target_dir);
     for (const auto& f : files) {
+        const std::filesystem::path dst = std::filesystem::weakly_canonical(target_dir / f.rel_path);
+        const std::string base_s = base_dir.string();
+        const std::string dst_s = dst.string();
+        if (dst_s.size() <= base_s.size() || dst_s.compare(0, base_s.size(), base_s) != 0 ||
+            dst_s[base_s.size()] != std::filesystem::path::preferred_separator) {
+            err = "refusing hub file outside target directory: " + f.rel_path;
+            return false;
+        }
         std::string dl_url;
         if (ref.provider == HubProvider::HuggingFace) {
-            dl_url = "https://huggingface.co/" + ref.repo_id + "/resolve/" + rev + "/" + f.rel_path;
+            dl_url = "https://huggingface.co/" + ref.repo_id + "/resolve/" + url_encode_path(rev, true) + "/" +
+                     url_encode_path(f.rel_path, false);
         } else {
-            dl_url = "https://modelscope.cn/api/v1/models/" + ref.repo_id + "/repo?Revision=" + rev +
-                     "&FilePath=" + f.rel_path;
+            dl_url = "https://modelscope.cn/api/v1/models/" + ref.repo_id + "/repo?Revision=" +
+                     url_encode_path(rev, true) + "&FilePath=" + url_encode_path(f.rel_path, true);
         }
-        if (!curl_download_file_atomic(dl_url, token, target_dir / f.rel_path, f.size, err)) {
+        if (!curl_download_file_atomic(dl_url, token, dst, f.size, err)) {
             return false;
         }
     }

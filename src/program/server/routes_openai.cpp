@@ -33,7 +33,7 @@ void HttpServer::handle_one_model(int fd, const HttpRequest&, const std::string&
                 {"object", moengine::Json::make_string("model")},
                 {"created", moengine::Json::make_int(unix_now_s())},
                 {"owned_by", moengine::Json::make_string("moengine")},
-                {"status", moengine::Json::make_object({{"value", moengine::Json::make_string(r.loaded ? "loaded" : "unloaded")}})},
+                {"status", moengine::Json::make_object({{"value", moengine::Json::make_string(r.asleep ? "asleep" : (r.loaded ? "loaded" : "unloaded"))}})},
                 {"asleep", moengine::Json::make_bool(r.asleep)},
                 {"loaded", moengine::Json::make_bool(r.loaded)},
                 {"parked_mib", r.parked_mib > 0 ? moengine::Json::make_int(r.parked_mib) : moengine::Json::make_null()},
@@ -172,9 +172,9 @@ void HttpServer::handle_responses(int fd, const HttpRequest& req, const std::str
         samp.max_tokens = static_cast<int>(std::min<int64_t>(mot->i64(), std::min<int64_t>(ctx, std::numeric_limits<int>::max())));
     }
     if (const moengine::Json* tv = body.get("temperature"); tv && !tv->is_null()) {
-        if (!tv->is_number() || !std::isfinite(tv->as_double()) || tv->as_double() < 0.0) {
+        if (!tv->is_number() || !std::isfinite(tv->as_double()) || tv->as_double() < 0.0 || tv->as_double() > 10.0) {
             send_error(fd, 400, "Bad Request", "invalid_request_error",
-                       "temperature: expected a finite number >= 0", cors);
+                       "temperature: expected a finite number in [0, 10]", cors);
             return;
         }
         samp.has_temperature = true;
@@ -188,6 +188,77 @@ void HttpServer::handle_responses(int fd, const HttpRequest& req, const std::str
         }
         samp.has_top_p = true;
         samp.top_p = pv->as_double();
+    }
+    if (const moengine::Json* kv = body.get("top_k"); kv && !kv->is_null()) {
+        if (!kv->is_int() || kv->i64() < 0 || kv->i64() > std::numeric_limits<int>::max()) {
+            send_error(fd, 400, "Bad Request", "invalid_request_error",
+                       "top_k: expected a non-negative integer", cors);
+            return;
+        }
+        samp.has_top_k = true;
+        samp.top_k = static_cast<int>(kv->i64());
+    }
+    if (const moengine::Json* mpv = body.get("min_p"); mpv && !mpv->is_null()) {
+        if (!mpv->is_number() || !std::isfinite(mpv->as_double()) || mpv->as_double() < 0.0 || mpv->as_double() > 1.0) {
+            send_error(fd, 400, "Bad Request", "invalid_request_error",
+                       "min_p: expected a finite number in [0, 1]", cors);
+            return;
+        }
+        samp.has_min_p = true;
+        samp.min_p = mpv->as_double();
+    }
+    if (const moengine::Json* fpv = body.get("frequency_penalty"); fpv && !fpv->is_null()) {
+        if (!fpv->is_number() || !std::isfinite(fpv->as_double()) || fpv->as_double() < -2.0 || fpv->as_double() > 2.0) {
+            send_error(fd, 400, "Bad Request", "invalid_request_error",
+                       "frequency_penalty: expected a finite number in [-2, 2]", cors);
+            return;
+        }
+        samp.has_frequency_penalty = true;
+        samp.frequency_penalty = fpv->as_double();
+    }
+    if (const moengine::Json* ppv = body.get("presence_penalty"); ppv && !ppv->is_null()) {
+        if (!ppv->is_number() || !std::isfinite(ppv->as_double()) || ppv->as_double() < -2.0 || ppv->as_double() > 2.0) {
+            send_error(fd, 400, "Bad Request", "invalid_request_error",
+                       "presence_penalty: expected a finite number in [-2, 2]", cors);
+            return;
+        }
+        samp.has_presence_penalty = true;
+        samp.presence_penalty = ppv->as_double();
+    }
+    if (const moengine::Json* rpv = body.get("repetition_penalty"); rpv && !rpv->is_null()) {
+        if (!rpv->is_number() || !std::isfinite(rpv->as_double()) || rpv->as_double() <= 0.0 || rpv->as_double() > 10.0) {
+            send_error(fd, 400, "Bad Request", "invalid_request_error",
+                       "repetition_penalty: expected a finite number in (0, 10]", cors);
+            return;
+        }
+        samp.has_repetition_penalty = true;
+        samp.repetition_penalty = rpv->as_double();
+    }
+    if (const moengine::Json* sv = body.get("seed"); sv && !sv->is_null()) {
+        if (!sv->is_int() || sv->i64() < 0) {
+            send_error(fd, 400, "Bad Request", "invalid_request_error", "seed: expected an integer >= 0", cors);
+            return;
+        }
+        samp.has_seed = true;
+        samp.seed = static_cast<uint64_t>(sv->i64());
+    }
+    if (const moengine::Json* stopv = body.get("stop"); stopv && !stopv->is_null()) {
+        if (stopv->is_string()) {
+            if (!stopv->s.empty()) samp.stop.push_back(stopv->s);
+        } else if (stopv->is_array()) {
+            for (const moengine::Json& e : stopv->items) {
+                if (!e.is_string()) {
+                    send_error(fd, 400, "Bad Request", "invalid_request_error",
+                               "stop: expected string or array of strings", cors);
+                    return;
+                }
+                if (!e.s.empty()) samp.stop.push_back(e.s);
+            }
+        } else {
+            send_error(fd, 400, "Bad Request", "invalid_request_error",
+                       "stop: expected string or array of strings", cors);
+            return;
+        }
     }
 
     ChatPromptOptions popts;
@@ -331,12 +402,16 @@ void HttpServer::handle_responses(int fd, const HttpRequest& req, const std::str
             {"output_text", moengine::Json::make_string(out_text)},
         });
         if (st) {
+            const int64_t reasoning_toks = out_reasoning.empty() ? 0 : static_cast<int64_t>((out_reasoning.size() + 3) / 4);
             obj.members["usage"] = moengine::Json::make_object({
                 {"input_tokens", moengine::Json::make_int(st->prompt_tokens)},
                 {"input_tokens_details", moengine::Json::make_object({
                     {"cached_tokens", moengine::Json::make_int(st->cached_tokens)},
                 })},
                 {"output_tokens", moengine::Json::make_int(st->completion_tokens)},
+                {"output_tokens_details", moengine::Json::make_object({
+                    {"reasoning_tokens", moengine::Json::make_int(reasoning_toks)},
+                })},
                 {"total_tokens", moengine::Json::make_int(st->prompt_tokens + st->completion_tokens)},
             });
         }
@@ -442,6 +517,7 @@ void HttpServer::handle_responses(int fd, const HttpRequest& req, const std::str
             })));
             return;
         }
+        if (cancel->load()) return;
         std::vector<StreamEvent> tail;
         parser.finish(tail);
         for (auto& ev : tail) {
@@ -468,8 +544,12 @@ void HttpServer::handle_responses(int fd, const HttpRequest& req, const std::str
     for (const auto& tc : out_tools) mon_detail.tool_calls.push_back(MonitorToolCall{tc.id, tc.name, tc.arguments_json});
     record_monitor(rid, "/v1/responses", stats.prompt_tokens, stats.completion_tokens, stats.finish_reason,
                    stats.cached_tokens, stats.prompt_ms, stats.decode_ms, &mon_detail);
-        const std::string fin_ev = (stats.finish_reason == "length") ? "response.incomplete" : "response.completed";
-        const std::string fin_st = (stats.finish_reason == "length") ? "incomplete" : "completed";
+        const std::string fin_ev = (stats.finish_reason == "length") ? "response.incomplete"
+                                 : (stats.finish_reason == "error" ? "response.failed"
+                                 : (stats.finish_reason == "cancelled" ? "response.cancelled" : "response.completed"));
+        const std::string fin_st = (stats.finish_reason == "length") ? "incomplete"
+                                 : (stats.finish_reason == "error" ? "failed"
+                                 : (stats.finish_reason == "cancelled" ? "cancelled" : "completed"));
         (void) send_sse_event(fd, fin_ev, dump_json(moengine::Json::make_object({
             {"type", moengine::Json::make_string(fin_ev)},
             {"response", make_response_obj(fin_st, &stats)},
@@ -492,6 +572,7 @@ void HttpServer::handle_responses(int fd, const HttpRequest& req, const std::str
             return true;
         },
         stats, eng_req_id);
+    if (cancel->load()) return;
     if (st == EngineClient::SubmitStatus::QueueFull) {
         send_error(fd, 429, "Too Many Requests", "rate_limit_error", "request queue is full", cors);
         return;
@@ -516,7 +597,9 @@ void HttpServer::handle_responses(int fd, const HttpRequest& req, const std::str
     for (const auto& tc : out_tools) mon_detail.tool_calls.push_back(MonitorToolCall{tc.id, tc.name, tc.arguments_json});
     record_monitor(rid, "/v1/responses", stats.prompt_tokens, stats.completion_tokens, stats.finish_reason,
                    stats.cached_tokens, stats.prompt_ms, stats.decode_ms, &mon_detail);
-    const std::string fin_st = (stats.finish_reason == "length") ? "incomplete" : "completed";
+    const std::string fin_st = (stats.finish_reason == "length") ? "incomplete"
+                             : (stats.finish_reason == "error" ? "failed"
+                             : (stats.finish_reason == "cancelled" ? "cancelled" : "completed"));
     send_json(fd, 200, "OK", dump_json(make_response_obj(fin_st, &stats)), cors);
 }
 
@@ -529,7 +612,7 @@ void HttpServer::handle_models(int fd, const HttpRequest& req, const std::string
             {"object", moengine::Json::make_string("model")},
             {"created", moengine::Json::make_int(unix_now_s())},
             {"owned_by", moengine::Json::make_string("moengine")},
-            {"status", moengine::Json::make_object({{"value", moengine::Json::make_string(r.loaded ? "loaded" : "unloaded")}})},
+            {"status", moengine::Json::make_object({{"value", moengine::Json::make_string(r.asleep ? "asleep" : (r.loaded ? "loaded" : "unloaded"))}})},
             {"asleep", moengine::Json::make_bool(r.asleep)},
             {"parked_mib", r.parked_mib > 0 ? moengine::Json::make_int(r.parked_mib) : moengine::Json::make_null()},
         }));
@@ -665,9 +748,9 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req, const std::s
     auto parse_max = [&](const char* key) -> bool {
         const moengine::Json* mv = body.get(key);
         if (!mv || mv->is_null()) return true;
-        if (!mv->is_int() || mv->i64() < -1 || mv->i64() > std::numeric_limits<int>::max()) {
+        if (!mv->is_int() || mv->i64() < -1 || mv->i64() == 0 || mv->i64() > std::numeric_limits<int>::max()) {
             send_error(fd, 400, "Bad Request", "invalid_request_error",
-                       std::string(key) + ": expected an integer in [-1, 2147483647]", cors);
+                       std::string(key) + ": expected -1 or an integer in [1, 2147483647]", cors);
             return false;
         }
         if (mv->i64() > 0) {
@@ -681,8 +764,8 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req, const std::s
     samp.clip = target_eng->fit_max_tokens() || !has_explicit_max;
 
     if (const moengine::Json* tv = body.get("temperature"); tv && !tv->is_null()) {
-        if (!tv->is_number() || !std::isfinite(tv->as_double()) || tv->as_double() < 0.0) {
-            send_error(fd, 400, "Bad Request", "invalid_request_error", "temperature: expected a finite number >= 0", cors);
+        if (!tv->is_number() || !std::isfinite(tv->as_double()) || tv->as_double() < 0.0 || tv->as_double() > 10.0) {
+            send_error(fd, 400, "Bad Request", "invalid_request_error", "temperature: expected a finite number in [0, 10]", cors);
             return;
         }
         samp.has_temperature = true;
@@ -737,8 +820,8 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req, const std::s
         samp.presence_penalty = ppv->as_double();
     }
     if (const moengine::Json* rpv = body.get("repetition_penalty"); rpv && !rpv->is_null()) {
-        if (!rpv->is_number() || !std::isfinite(rpv->as_double()) || rpv->as_double() <= 0.0) {
-            send_error(fd, 400, "Bad Request", "invalid_request_error", "repetition_penalty: expected a number > 0", cors);
+        if (!rpv->is_number() || !std::isfinite(rpv->as_double()) || rpv->as_double() <= 0.0 || rpv->as_double() > 10.0) {
+            send_error(fd, 400, "Bad Request", "invalid_request_error", "repetition_penalty: expected a finite number in (0, 10]", cors);
             return;
         }
         samp.has_repetition_penalty = true;
@@ -818,14 +901,6 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req, const std::s
             return;
         }
         reasoning_budget_chars = rbv->i64() * 4;
-    }
-
-    {
-        std::string gerr;
-        if (!build_grammar_wire(body, target_eng->grammar_supported(), samp.grammar_wire, gerr)) {
-            send_error(fd, 400, "Bad Request", "invalid_request_error", gerr, cors);
-            return;
-        }
     }
 
     struct EmbGuard {
@@ -1105,7 +1180,7 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req, const std::s
                 (is_chat && parser.saw_tool_calls() && stats.finish_reason != "length" && stats.finish_reason != "error")
                     ? "tool_calls"
                     : stats.finish_reason;
-            if (budget_stopped && fin_reason == "stop" &&
+            if (budget_stopped && (fin_reason == "stop" || fin_reason == "cancelled") &&
                 reasoning_budget_chars >= 0 && reasoning_chars_seen >= reasoning_budget_chars) {
                 fin_reason = "length";
             }
@@ -1137,7 +1212,6 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req, const std::s
                     {"model", moengine::Json::make_string(model)},
                     {"choices", moengine::Json::make_array({std::move(choice)})},
                 });
-                if (!include_usage) fin.members["usage"] = usage;
             } else {
                 moengine::Json choice = moengine::Json::make_object({
                     {"index", moengine::Json::make_int(0)},
@@ -1154,7 +1228,6 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req, const std::s
                     {"model", moengine::Json::make_string(model)},
                     {"choices", moengine::Json::make_array({std::move(choice)})},
                 });
-                if (!include_usage) fin.members["usage"] = usage;
             }
             (void) send_sse_data(fd, dump_json(fin));
             if (include_usage) {
@@ -1224,6 +1297,7 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req, const std::s
                    ctx_err ? "invalid_request_error" : "server_error", stats.error, cors);
         return;
     }
+    if (cancel->load()) return;
     if (is_chat) {
         std::vector<StreamEvent> tail_evs;
         parser.finish(tail_evs);
@@ -1238,7 +1312,7 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req, const std::s
         (is_chat && !collected_tools.empty() && stats.finish_reason != "length" && stats.finish_reason != "error")
             ? "tool_calls"
             : stats.finish_reason;
-    if (budget_stopped && fin_reason == "stop" &&
+    if (budget_stopped && (fin_reason == "stop" || fin_reason == "cancelled") &&
         reasoning_budget_chars >= 0 && reasoning_chars_seen >= reasoning_budget_chars) {
         fin_reason = "length";
     }

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace moengine::platform {
@@ -70,5 +71,8 @@ void tcp_close(int& fd);
 
 /// Hostname of this machine (lowercase), or empty on failure.
 std::string host_machine_name();
+
+/// True when `s` is a syntactically valid IPv6 literal (validated via `inet_pton`).
+bool is_valid_ipv6_literal(std::string_view s);
 
 }  // namespace moengine::platform

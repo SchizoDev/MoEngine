@@ -10,8 +10,14 @@ function createLogParser(accept) {
     while ((boundary = pending.indexOf("\n\n")) >= 0) {
       const frame = pending.slice(0, boundary);
       pending = pending.slice(boundary + 2);
-      const data = frame.split("\n").filter(x => x.startsWith("data: ")).map(x => x.slice(6)).join("\n");
-      if (data) accept(JSON.parse(data));
+      const data = frame.split("\n").filter(x => x.startsWith("data:")).map(x => x.slice(5).replace(/^ /, "")).join("\n");
+      if (data) {
+        try {
+          accept(JSON.parse(data));
+        } catch (_err) {
+          // Ignore malformed log frame rather than aborting the stream parser.
+        }
+      }
     }
   };
 }

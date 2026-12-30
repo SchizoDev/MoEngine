@@ -4,6 +4,7 @@
 #include "moengine/json.hpp"
 #include "moengine/log.hpp"
 #include "moengine/platform/file.hpp"
+#include "moengine/platform/system.hpp"
 #include "moengine/program/admission_policy.hpp"
 #include "moengine/program/pretok_cased.hpp"
 #include "moengine/program/qwen_forms.hpp"
@@ -395,18 +396,22 @@ bool EngineClient::start(const EngineStartOptions& opts, std::string& err, int s
 
 void EngineClient::stop() {
     if (stopping_.exchange(true)) {
+        std::lock_guard<std::mutex> jlk(join_mu_);
         if (dispatch_thread_.joinable()) dispatch_thread_.join();
         if (reader_thread_.joinable()) reader_thread_.join();
         return;
     }
     sched_cv_.notify_all();
     bool killed_locked = false;
-    if (cuda_checkpointed_.exchange(false) && proc_.child.id > 0) {
-        std::string rerr;
-        if (!moengine::platform::cuda_checkpoint_resume(proc_.child.id, rerr)) {
-            // VRAM may be held by another active model; kill locked child immediately so stop() does not hang.
-            moengine::platform::child_kill(proc_.child);
-            killed_locked = true;
+    {
+        std::lock_guard<std::mutex> llk(lifecycle_mu_);
+        if (cuda_checkpointed_.exchange(false) && proc_.child.id > 0) {
+            std::string rerr;
+            if (!moengine::platform::cuda_checkpoint_resume(proc_.child.id, rerr)) {
+                // VRAM may be held by another active model; kill locked child immediately so stop() does not hang.
+                moengine::platform::child_kill(proc_.child);
+                killed_locked = true;
+            }
         }
     }
     {
@@ -419,18 +424,21 @@ void EngineClient::stop() {
             proc_.in_fd = -1;
         }
     }
-    if (dispatch_thread_.joinable()) dispatch_thread_.join();
-    if (reader_thread_.joinable()) reader_thread_.join();
-    if (proc_.out_fd >= 0) {
-        moengine::platform::close_fd(proc_.out_fd);
-        proc_.out_fd = -1;
-    }
-    if (proc_.child.id >= 0) {
-        if (moengine::platform::child_wait(proc_.child, 3000) < 0) {
-            moengine::platform::child_terminate(proc_.child);
-            (void) moengine::platform::child_wait(proc_.child, 2000);
+    {
+        std::lock_guard<std::mutex> jlk(join_mu_);
+        if (dispatch_thread_.joinable()) dispatch_thread_.join();
+        if (proc_.child.id >= 0) {
+            if (moengine::platform::child_wait(proc_.child, 3000) < 0) {
+                moengine::platform::child_terminate(proc_.child);
+                (void) moengine::platform::child_wait(proc_.child, 2000);
+            }
+            moengine::platform::child_close(proc_.child);
         }
-        moengine::platform::child_close(proc_.child);
+        if (proc_.out_fd >= 0) {
+            moengine::platform::close_fd(proc_.out_fd);
+            proc_.out_fd = -1;
+        }
+        if (reader_thread_.joinable()) reader_thread_.join();
     }
     alive_.store(false);
     ready_.store(false);
@@ -454,6 +462,7 @@ void EngineClient::stop() {
 EngineClient::ControlResult EngineClient::sleep_process(int64_t ram_keep_mib,
                                                         std::map<std::string, std::string>& out_kv,
                                                         std::string& out_err) {
+    std::lock_guard<std::mutex> llk(lifecycle_mu_);
     std::string cmd = "SLEEP";
     if (ram_keep_mib >= 0) cmd += " " + std::to_string(ram_keep_mib);
     const auto rc = run_control_command(cmd, "VRAM ", out_kv, out_err, 120000);
@@ -466,8 +475,8 @@ EngineClient::ControlResult EngineClient::sleep_process(int64_t ram_keep_mib,
         if (!moengine::platform::cuda_checkpoint_suspend(proc_.child.id, cerr)) {
             std::map<std::string, std::string> wkv;
             std::string werr;
-            (void) run_control_command("WAKE", "VRAM ", wkv, werr, 60000);
             asleep_.store(false);
+            (void) run_control_command("WAKE", "VRAM ", wkv, werr, 60000);
             out_err = cerr;
             return ControlResult::Refused;
         }
@@ -479,6 +488,7 @@ EngineClient::ControlResult EngineClient::sleep_process(int64_t ram_keep_mib,
 
 EngineClient::ControlResult EngineClient::wake_process(std::map<std::string, std::string>& out_kv,
                                                        std::string& out_err) {
+    std::lock_guard<std::mutex> llk(lifecycle_mu_);
     if (cuda_checkpointed_.load() && proc_.child.id > 0) {
         std::string cerr;
         if (!moengine::platform::cuda_checkpoint_resume(proc_.child.id, cerr)) {
@@ -713,8 +723,8 @@ EngineClient::ControlResult EngineClient::run_control_command(
             out_kv[tok.substr(0, eq)] = tok.substr(eq + 1);
         }
     }
-    if (verb == "SLEEP") asleep_.store(true);
-    else if (verb == "WAKE") asleep_.store(false);
+    if (verb == "WAKE") asleep_.store(false);
+    sched_cv_.notify_all();
     return ControlResult::Ok;
 }
 
@@ -850,9 +860,16 @@ bool EngineClient::prepare_vision_prompt(DialectKind dialect, const std::vector<
         }
     }
     const uint64_t ptr_tag = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(this) & 0xFFFFFFu);
+    const uint64_t pid_tag = static_cast<uint64_t>(moengine::platform::process_id());
     auto make_tmp_path = [&](const char* suffix) {
         const uint64_t seq = vision_tmp_seq_.fetch_add(1);
-        return (tmp_dir / ("moengine_vis_" + std::to_string(ptr_tag) + "_" + std::to_string(seq) + suffix)).string();
+        const uint64_t ns = static_cast<uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+        return (tmp_dir / ("moengine_vis_" + std::to_string(pid_tag) + "_" + std::to_string(ptr_tag) + "_" +
+                           std::to_string(ns) + "_" + std::to_string(seq) + suffix)).string();
+    };
+    auto write_private_file = [](const std::string& path, const char* data, size_t len) -> bool {
+        return moengine::platform::write_exclusive_private_file(path, data, len);
     };
 
     constexpr size_t kMaxCacheEntries = 32;
@@ -891,12 +908,9 @@ bool EngineClient::prepare_vision_prompt(DialectKind dialect, const std::vector<
                 }
             } cleaner{in_path, out_path};
 
-            {
-                std::ofstream ofs(in_path, std::ios::binary | std::ios::trunc);
-                if (!ofs || !ofs.write(img.bytes.data(), static_cast<std::streamsize>(img.bytes.size()))) {
-                    out_err = "failed staging image bytes in RAM temp directory";
-                    return false;
-                }
+            if (!write_private_file(in_path, img.bytes.data(), img.bytes.size())) {
+                out_err = "failed staging image bytes in RAM temp directory";
+                return false;
             }
             std::string eerr;
             const auto rc = run_enc_command(in_path, out_path, n_rows, eerr, timeout_ms);
@@ -942,13 +956,10 @@ bool EngineClient::prepare_vision_prompt(DialectKind dialect, const std::vector<
     }
 
     const std::string req_emb_path = make_tmp_path("_req.emb");
-    {
-        std::ofstream ofs(req_emb_path, std::ios::binary | std::ios::trunc);
-        if (!ofs || !ofs.write(combined_records.data(), static_cast<std::streamsize>(combined_records.size()))) {
-            std::filesystem::remove(req_emb_path, ec);
-            out_err = "failed writing request embeddings file";
-            return false;
-        }
+    if (!write_private_file(req_emb_path, combined_records.data(), combined_records.size())) {
+        std::filesystem::remove(req_emb_path, ec);
+        out_err = "failed writing request embeddings file";
+        return false;
     }
     out_emb_path = req_emb_path;
     return true;
@@ -1181,17 +1192,18 @@ void EngineClient::cancel_request(uint64_t req_id) {
                         batch_slot = static_cast<int>(i);
                         is_admitting_or_solo = !run_hit->in_batch;
                         run_hit->cancelled.store(true);
-                        if (is_admitting_or_solo) {
-                            send_cancel_for_req(run_hit, /*is_admitting_or_solo=*/true);
-                        } else if (batch_slot >= 0) {
-                            if (!run_hit->stop_sent.exchange(true)) {
-                                send_bstop(batch_slot);
-                            }
-                        }
                         break;
                     }
                 }
             }
+        }
+    }
+
+    if (run_hit) {
+        if (is_admitting_or_solo) {
+            send_cancel_for_req(run_hit, /*is_admitting_or_solo=*/true);
+        } else if (batch_slot >= 0 && !run_hit->stop_sent.exchange(true)) {
+            send_bstop(batch_slot);
         }
     }
 
@@ -1272,7 +1284,11 @@ void EngineClient::emit_token_to_req(const std::shared_ptr<PendingRequest>& req,
         }
         if (!text.empty()) {
             req->live_tail += text;
-            if (req->live_tail.size() > 512) req->live_tail.erase(0, req->live_tail.size() - 512);
+            if (req->live_tail.size() > 512) {
+                size_t cut = req->live_tail.size() - 512;
+                while (cut < req->live_tail.size() && (static_cast<unsigned char>(req->live_tail[cut]) & 0xC0u) == 0x80u) ++cut;
+                req->live_tail.erase(0, cut);
+            }
         }
     }
     if (text.empty()) return;
@@ -1434,6 +1450,7 @@ void EngineClient::handle_stdout_line(const std::string& line) {
             else if (k == "kv_free_tokens") info_.kv_free_tokens = std::strtoll(v.c_str(), nullptr, 10);
             else if (k == "kv_total_tokens") info_.kv_total_tokens = std::strtoll(v.c_str(), nullptr, 10);
             else if (k == "dialect") {
+                std::lock_guard<std::mutex> tlk(tok_mu_);
                 if (v == "inst_bracket") dialect_ = DialectKind::InstBracket;
                 else if (v == "addressed_atem") dialect_ = DialectKind::AddressedAtem;
                 else if (v == "opensource_xml") dialect_ = DialectKind::OpensourceXml;
@@ -1979,13 +1996,22 @@ void EngineClient::handle_stdout_line(const std::string& line) {
                 return;
             }
         }
+        bool has_active_req = false;
+        {
+            std::lock_guard<std::mutex> slk(sched_mu_);
+            has_active_req = static_cast<bool>(active_) || static_cast<bool>(admitting_);
+        }
         {
             std::lock_guard<std::mutex> clk(ctrl_mu_);
             if (ctrl_pending_) {
-                ctrl_error_ = msg;
-                ctrl_done_ = true;
-                ctrl_cv_.notify_all();
-                return;
+                const bool matches_ctrl = msg.rfind("SLEEP", 0) == 0 || msg.rfind("WAKE", 0) == 0 ||
+                                          msg.rfind("VRAM", 0) == 0 || msg.rfind("CACHE", 0) == 0;
+                if (matches_ctrl || !has_active_req) {
+                    ctrl_error_ = msg;
+                    ctrl_done_ = true;
+                    ctrl_cv_.notify_all();
+                    return;
+                }
             }
         }
         std::shared_ptr<PendingRequest> target;
@@ -2022,6 +2048,10 @@ void EngineClient::reader_loop() {
         const int64_t n = moengine::platform::pipe_read(proc_.out_fd, chunk, sizeof(chunk));
         if (n <= 0) break;
         buf.append(chunk, static_cast<size_t>(n));
+        static constexpr size_t kMaxStdoutLineBytes = 64u << 20;
+        if (buf.size() > kMaxStdoutLineBytes && buf.find('\n') == std::string::npos) {
+            break;
+        }
         size_t pos = 0;
         for (;;) {
             const size_t nl = buf.find('\n', pos);
@@ -2143,6 +2173,11 @@ void EngineClient::dispatch_loop() {
             std::unique_lock<std::mutex> lk(sched_mu_);
             sched_cv_.wait(lk, [&] {
                 if (stopping_.load() || !alive_.load()) return true;
+                if (asleep_.load()) return false;
+                {
+                    std::lock_guard<std::mutex> clk(ctrl_mu_);
+                    if (ctrl_pending_) return false;
+                }
                 if (!batch_mode) {
                     return !active_ && !queue_.empty();
                 }
@@ -2301,7 +2336,7 @@ EngineClient::SubmitStatus EngineClient::generate(
     const std::function<bool(const std::string& piece)>& on_piece,
     GenerateStats& out_stats, uint64_t req_id) {
     out_stats = {};
-    if (!alive_.load() || !ready_.load()) return SubmitStatus::EngineDown;
+    if (!alive_.load() || !ready_.load() || asleep_.load()) return SubmitStatus::EngineDown;
 
     auto req = std::make_shared<PendingRequest>();
     req->id = req_id != 0 ? req_id : alloc_request_id();

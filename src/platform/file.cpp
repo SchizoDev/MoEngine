@@ -10,7 +10,8 @@
 #include <string>
 #include <system_error>
 
-#include <fcntl.h>    // O_RDONLY, posix_fadvise
+#include <fcntl.h>     // O_RDONLY, posix_fadvise
+#include <sys/file.h>  // ::flock
 #include <sys/stat.h>  // ::stat
 #include <unistd.h>   // ::open, ::close, ::pread, ::access, ::chdir, ::readlink, fileno
 
@@ -216,6 +217,32 @@ std::string install_root() {
         dir.resize(cut);
     }
     return dir;
+}
+
+bool write_exclusive_private_file(const std::string& path, const void* data, size_t len) {
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    const bool ok = (len == 0) || pwrite_all(fd, data, static_cast<uint64_t>(len), 0);
+    const bool closed = (::close(fd) == 0);
+    return ok && closed;
+}
+
+int open_lock_file_exclusive(const std::string& path) {
+    const int fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    while (::flock(fd, LOCK_EX) != 0) {
+        if (errno == EINTR) continue;
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+void close_lock_file(int fd) {
+    if (fd >= 0) {
+        (void) ::flock(fd, LOCK_UN);
+        ::close(fd);
+    }
 }
 
 }  // namespace moengine::platform
