@@ -77,6 +77,7 @@ private:
     std::vector<uint8_t> host_arena_;
     uint64_t arena_bytes_ = 0;
     void* dev_arena_ = nullptr;
+    int device_id_ = -1;
     std::mutex mu_;
 };
 

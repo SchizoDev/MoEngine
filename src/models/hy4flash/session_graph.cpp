@@ -488,9 +488,20 @@ model::Result Hy4Session::run_decode_doorbell(const int32_t* tokens, int T, int6
         for (int moe_idx = 0; moe_idx < n_moe; ++moe_idx) {
             kernels::Hy4DoorbellLayer* lay = &h_doorbell_->layers[moe_idx];
             uint32_t seq_val = 0;
+            uint32_t spins = 0;
             for (;;) {
                 seq_val = doorbell_host_seq_load(lay);
                 if ((seq_val >> 8) == win_seq) break;
+                if (std::atomic_ref<uint32_t>(h_doorbell_->abort_flag).load(std::memory_order_acquire) != 0u) {
+                    return {model::Status::Error, "hy4flash: decode doorbell aborted"};
+                }
+                if ((++spins & 0x3ffffu) == 0u) {
+                    const cudaError_t qerr = cudaStreamQuery(cu);
+                    if (qerr != cudaSuccess && qerr != cudaErrorNotReady) {
+                        return {model::Status::Error,
+                                std::string("hy4flash: decode doorbell stream error: ") + cudaGetErrorString(qerr)};
+                    }
+                }
                 moengine::platform::cpu_relax();
             }
 

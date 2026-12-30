@@ -1,5 +1,6 @@
 // src/models/hy4flash/session_spec.cpp - Hy4Session DFly2.1 speculative drafting and verification.
 #include "models/hy4flash/session_internal.hpp"
+#include <algorithm>
 
 namespace moengine::models::hy4flash {
 
@@ -7,8 +8,11 @@ void Hy4Session::dfly_snapshot_window(const SegSpec& seg, void* stream) {
     win_pos_ = seg.pos;
     win_mrope_base_ = mrope_pos_;
     win_T_ = seg.n_tokens;
-    if (seg.n_tokens > 0 && seg.tokens)
-        std::memcpy(win_tokens_.data(), seg.tokens, static_cast<size_t>(seg.n_tokens) * sizeof(int32_t));
+    if (seg.n_tokens > 0 && seg.tokens) {
+        const size_t n_copy = std::min(static_cast<size_t>(seg.n_tokens), win_tokens_.size());
+        std::memcpy(win_tokens_.data(), seg.tokens, n_copy * sizeof(int32_t));
+        win_T_ = static_cast<int>(n_copy);
+    }
     engram_pre_ = engram_state_;
     cap_valid_ = false;
     if (!d_pre_tail_) return;
@@ -50,6 +54,9 @@ model::Result Hy4Session::decode_kept(ModelSession* const* sessions, const int* 
                     static_cast<int>(s->win_pos_), keep, cu);
             }
             if (cudaStreamSynchronize(cu) != cudaSuccess) {
+                s->engram_state_ = s->engram_pre_;
+                s->win_snap_valid_ = false;
+                s->have_anchor_ = false;
                 return {model::Status::Error, "hy4flash: decode_kept stream synchronize failed"};
             }
         }

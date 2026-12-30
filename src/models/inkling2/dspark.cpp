@@ -110,7 +110,8 @@ bool DsparkWeights::load(const std::string& checkpoint_dir, const Inkling2Meta& 
     rope_theta = mc.rope_theta;
     target_layer_ids = mc.target_layer_ids;
 
-    if (num_layers <= 0 || block_size < 2 || markov_rank <= 0 || markov_rank > 256 ||
+    if (num_layers <= 0 || block_size < 2 || head_dim <= 0 || head_dim > 128 || (head_dim & 1) != 0 ||
+        markov_rank <= 0 || markov_rank > 256 ||
         (markov_rank & (markov_rank - 1)) != 0 || target_layer_ids.size() != 4) {
         err = "inkling2 dspark: unsupported mtp_config geometry";
         return false;

@@ -142,6 +142,7 @@ Hy4Session::~Hy4Session() {
         freeh(h_pos_);
         freeh(h_rope_pos_);
         freeh(h_win_id_);
+        freeh(h_sample_out_);
         freep(d_pos_);
         freep(d_rope_pos_);
         freep(d_win_id_);
@@ -286,6 +287,7 @@ void Hy4Session::propagate_shared_from(const Hy4Session* owner) {
     d_fp4_blobs_ = owner->d_fp4_blobs_;
     d_logits_ = owner->d_logits_;
     d_sample_out_ = owner->d_sample_out_;
+    h_sample_out_ = owner->h_sample_out_;
     d_logprob_picks_ = owner->d_logprob_picks_;
     d_logprob_out_ = owner->d_logprob_out_;
     h_latent_in_ = owner->h_latent_in_;
@@ -754,6 +756,28 @@ bool Hy4Session::ensure_shared_scratch(int T) {
     return false;
 }
 
+Hy4FetchScratch::~Hy4FetchScratch() {
+    if (copy_stream) {
+        (void)cudaStreamSynchronize(static_cast<cudaStream_t>(copy_stream));  // sync-ok: RAII teardown
+    }
+    if (release_ev) {
+        cudaEventDestroy(static_cast<cudaEvent_t>(release_ev));
+        release_ev = nullptr;
+    }
+    if (copy_ev) {
+        cudaEventDestroy(static_cast<cudaEvent_t>(copy_ev));
+        copy_ev = nullptr;
+    }
+    if (copy_stream) {
+        cudaStreamDestroy(static_cast<cudaStream_t>(copy_stream));
+        copy_stream = nullptr;
+    }
+    if (buf) {
+        cudaFree(buf);
+        buf = nullptr;
+    }
+}
+
 void Hy4Session::release_fetch_scratch() {
     if (!owns_shared_) {
         if (shared_owner_) shared_owner_->release_fetch_scratch();
@@ -763,9 +787,6 @@ void Hy4Session::release_fetch_scratch() {
     if (stream_) cudaStreamSynchronize(static_cast<cudaStream_t>(stream_));
     for (Hy4Session* sib : shared_siblings_)
         if (sib->stream_) cudaStreamSynchronize(static_cast<cudaStream_t>(sib->stream_));
-    if (fetch_scratch_->copy_stream) {
-        cudaStreamSynchronize(static_cast<cudaStream_t>(fetch_scratch_->copy_stream));
-    }
     fetch_scratch_.reset();
     fetch_scratch_ptr_ = nullptr;
     propagate_shared_scratch();
@@ -1133,6 +1154,7 @@ model::Result Hy4Session::init(Hy4Session* shared_owner) {
 
     ok &= alloc_dev(d_logits_, static_cast<size_t>(kMaxBatchRows) * m.vocab_size);
     ok &= alloc_dev(d_sample_out_, kMaxBatchRows);
+    ok &= alloc_host(h_sample_out_, kMaxBatchRows);
     ok &= alloc_dev(d_logprob_picks_, kMaxBatchRows);
     ok &= alloc_dev(d_logprob_out_, static_cast<size_t>(kMaxBatchRows) * moengine::kernels::kLogprobStride);
 
@@ -1287,7 +1309,6 @@ model::Result Hy4Session::init(Hy4Session* shared_owner) {
             static_cast<size_t>(kernels::kHy4DoorbellMaxPairs) *
             static_cast<size_t>(std::max(1, m.routed_expert_hidden_size)));
     }
-    if (!ok) return {model::Status::Error, "hy4flash: failed allocating fixed session buffers"};
     if (!alloc_shared_scratch(kBaseScratch)) {
         free_shared_scratch();
         return {model::Status::Error,

@@ -661,11 +661,12 @@ void attn_res_mix(const uint16_t* const* stack_ptrs, int n_stack,
                   const float* queries_scaled, int n_q,
                   const float* norm_w, int T, int D, float eps, float norm_eps,
                   uint16_t* out_bf16, float* out_f32, void* stream) {
-    if (T <= 0 || n_q <= 0) return;
+    if (T <= 0 || n_q <= 0 || n_stack < 0) return;
+    const int safe_stack = (n_stack > kMaxAttnResStack) ? kMaxAttnResStack : n_stack;
     StackPtrPack pack;
-    for (int i = 0; i < n_stack && i < kMaxAttnResStack; ++i) pack.ptr[i] = stack_ptrs[i];
+    for (int i = 0; i < safe_stack; ++i) pack.ptr[i] = stack_ptrs[i];
     attn_res_mix_kernel<<<dim3(n_q, T), dim3(256), 0, static_cast<cudaStream_t>(stream)>>>(
-        pack, n_stack, last_bf16, addend_bf16, queries_scaled, norm_w, T, D, eps, norm_eps, out_bf16, out_f32);
+        pack, safe_stack, last_bf16, addend_bf16, queries_scaled, norm_w, T, D, eps, norm_eps, out_bf16, out_f32);
 }
 
 void ctrl_pair_rms_norm(const float* dest, bool broadcast_dest, const float* msg,

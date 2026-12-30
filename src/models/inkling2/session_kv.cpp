@@ -113,8 +113,10 @@ void InklingSession::kv_trim(int64_t positions) {
         dspark_have_frnn_ = false;
         win_taps_valid_ = false;
     }
-    kv_backed_tokens_ = std::max<int64_t>(0, positions);
-    if (positions == 0) reset_conv_rings();
+    const int64_t new_pos = std::max<int64_t>(0, positions);
+    const bool trimmed = new_pos < kv_backed_tokens_;
+    kv_backed_tokens_ = new_pos;
+    if (positions == 0 || trimmed) reset_conv_rings();
     model_.regrow_expert_caches();
 }
 
@@ -173,8 +175,9 @@ model::Result InklingSession::running_state(int64_t /*pos*/, bool /*save*/, core
     return {};
 }
 
-model::Result InklingSession::running_restored(int64_t pos, const uint8_t* /*head*/) {
-    dspark_ctx_len_ = pos;
+model::Result InklingSession::running_restored(int64_t /*pos*/, const uint8_t* /*head*/) {
+    // DSpark full/SWA KV caches are not part of conversation checkpoints; reset to avoid attending over stale slots.
+    dspark_ctx_len_ = 0;
     dspark_have_frnn_ = false;
     win_taps_valid_ = false;
     return {};

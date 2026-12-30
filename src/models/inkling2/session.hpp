@@ -180,6 +180,7 @@ private:
 
     // Shared scratch buffers (owned by slot 0)
     InklingSession* shared_owner_ = nullptr;
+    std::vector<InklingSession*> shared_siblings_;
     int scratch_cap_ = 0;
     void* d_scratch_ = nullptr;
     size_t d_scratch_bytes_ = 0;

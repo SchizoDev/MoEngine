@@ -272,6 +272,7 @@ private:
     float* d_logit_bias_ = nullptr;        // [vocab_size]
     bool has_logit_bias_ = false;
     int32_t* d_sample_out_ = nullptr;      // [kMaxBatchRows]
+    int32_t* h_sample_out_ = nullptr;      // pinned [kMaxBatchRows]
     int32_t* d_history_ = nullptr;         // [kMaxBatchRows * history_cap_]
     int history_cap_ = 0;
     int logit_row_base_ = 0;

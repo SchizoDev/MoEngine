@@ -194,6 +194,7 @@ struct DeviceArenaBuilder {
 // ---- Hy4Model ----
 
 Hy4Model::~Hy4Model() {
+    if (device_id_ >= 0) (void)cudaSetDevice(device_id_);
     if (vision_cuda_encoder_) {
         vision_cuda_encoder_->detach();
         delete vision_cuda_encoder_;

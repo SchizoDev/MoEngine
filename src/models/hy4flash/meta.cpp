@@ -432,6 +432,8 @@ std::string Hy4Meta::validate() const {
             return "invalid LatentMoE dimensions (must be multiples of 64)";
     }
     if (engram_fp8_embedding) return "engram_fp8_embedding=true is not supported (expected native BF16)";
+    if (!engram_layers.empty() && (engram_max_ngram_size < 2 || engram_max_ngram_size > 3))
+        return "engram_max_ngram_size out of supported range (2..3)";
     for (const auto& ec : engram_layers) {
         if (ec.layer_idx_0based < 0 || ec.layer_idx_0based >= num_hidden_layers)
             return "engram_layer_ids entry out of range";
