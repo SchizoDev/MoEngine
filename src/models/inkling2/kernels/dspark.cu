@@ -439,39 +439,68 @@ __global__ void dspark_add_bias_f32_kernel(float* __restrict__ data, const float
     data[static_cast<int64_t>(r) * cols + c] += bias[c];
 }
 
-__global__ void dspark_markov_step_gate_kernel(const uint16_t* __restrict__ state_in,
-                                               const uint16_t* __restrict__ markov_w1,
-                                               const int32_t* __restrict__ prev_tok_dev,
-                                               const uint16_t* __restrict__ rnn_w_st,
-                                               const float* __restrict__ ctx_i,
-                                               int R, int V,
-                                               uint16_t* __restrict__ state_out,
-                                               float* __restrict__ latent_out) {
-    // 1 CTA of 256 threads (= R). Computes [state, markov_w1[prev]] @ rnn_w_st.T + ctx_i and markov_gate.
+__global__ void __launch_bounds__(256) dspark_markov_step_proj_kernel(
+    const uint16_t* __restrict__ state_in,
+    const uint16_t* __restrict__ markov_w1,
+    const int32_t* __restrict__ prev_tok_dev,
+    const uint16_t* __restrict__ rnn_w_st,
+    float* __restrict__ ctx_i,
+    int R, int V) {
+    // 8 warps = 8 output rows per CTA across all 3*R rows (96 CTAs for R=256).
+    constexpr int kWarps = 8;
     extern __shared__ float s_in[];  // [2 * R]
-    const int c = threadIdx.x;
-    if (c >= R) return;
-
     const int32_t tok_raw = *prev_tok_dev;
     const int32_t tok = (tok_raw >= 0 && tok_raw < V) ? tok_raw : 0;
-    const float st_v = bf16_to_f32_d(state_in[c]);
-    s_in[c] = st_v;
-    s_in[R + c] = bf16_to_f32_d(markov_w1[static_cast<int64_t>(tok) * R + c]);
+    const uint16_t* w1_row = markov_w1 + static_cast<int64_t>(tok) * R;
+    for (int i = threadIdx.x; i < R; i += 256) {
+        s_in[i] = bf16_to_f32_d(state_in[i]);
+        s_in[R + i] = bf16_to_f32_d(w1_row[i]);
+    }
     __syncthreads();
 
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = static_cast<int>(blockIdx.x) * kWarps + warp;
+    if (r >= 3 * R) return;
+
     const int in_dim = 2 * R;
-    const auto dot_row = [&](int r) -> float {
+    float acc = 0.0f;
+    if ((in_dim & 7) == 0) {
+        const auto* rv = reinterpret_cast<const uint4*>(rnn_w_st + static_cast<int64_t>(r) * in_dim);
+        const int nv = in_dim >> 3;
+        for (int i = lane; i < nv; i += 32) {
+            const uint4 b = __ldg(rv + i);
+            const int base = i * 8;
+            acc = fmaf(s_in[base + 0], bf16_to_f32_d(static_cast<uint16_t>(b.x)), acc);
+            acc = fmaf(s_in[base + 1], bf16_to_f32_d(static_cast<uint16_t>(b.x >> 16)), acc);
+            acc = fmaf(s_in[base + 2], bf16_to_f32_d(static_cast<uint16_t>(b.y)), acc);
+            acc = fmaf(s_in[base + 3], bf16_to_f32_d(static_cast<uint16_t>(b.y >> 16)), acc);
+            acc = fmaf(s_in[base + 4], bf16_to_f32_d(static_cast<uint16_t>(b.z)), acc);
+            acc = fmaf(s_in[base + 5], bf16_to_f32_d(static_cast<uint16_t>(b.z >> 16)), acc);
+            acc = fmaf(s_in[base + 6], bf16_to_f32_d(static_cast<uint16_t>(b.w)), acc);
+            acc = fmaf(s_in[base + 7], bf16_to_f32_d(static_cast<uint16_t>(b.w >> 16)), acc);
+        }
+    } else {
         const uint16_t* wrow = rnn_w_st + static_cast<int64_t>(r) * in_dim;
-        float acc = ctx_i[r];
-        for (int k = 0; k < in_dim; ++k) {
+        for (int k = lane; k < in_dim; k += 32) {
             acc = fmaf(s_in[k], bf16_to_f32_d(wrow[k]), acc);
         }
-        return acc;
-    };
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) ctx_i[r] += acc;
+}
 
-    const float raw_g = round_bf16_f32_d(dot_row(c));
-    const float raw_c = round_bf16_f32_d(dot_row(R + c));
-    const float raw_o = round_bf16_f32_d(dot_row(2 * R + c));
+__global__ void dspark_markov_gate_only_kernel(const uint16_t* __restrict__ state_in,
+                                               const float* __restrict__ raw_f32,
+                                               int R,
+                                               uint16_t* __restrict__ state_out,
+                                               float* __restrict__ latent_out) {
+    const int c = threadIdx.x;
+    if (c >= R) return;
+    const float st_v = bf16_to_f32_d(state_in[c]);
+    const float raw_g = round_bf16_f32_d(raw_f32[c]);
+    const float raw_c = round_bf16_f32_d(raw_f32[R + c]);
+    const float raw_o = round_bf16_f32_d(raw_f32[2 * R + c]);
 
     // Exact BF16-rounded operations matching official vLLM ops/dspark.py::_markov_gate_kernel.
     const float gate = round_bf16_f32_d(__fdiv_rn(1.0f, 1.0f + expf(-raw_g)));
@@ -682,12 +711,15 @@ void dspark_add_bias_f32(float* data, const float* bias, int rows, int cols, voi
 
 void dspark_markov_step_gate(const uint16_t* state_in_bf16, const uint16_t* markov_w1_bf16,
                              const int32_t* prev_tok_dev, const uint16_t* rnn_w_st_bf16,
-                             const float* ctx_i_f32, int R, int V,
+                             float* ctx_i_f32, int R, int V,
                              uint16_t* state_out_bf16, float* latent_f32, void* stream) {
     if (R <= 0) return;
+    cudaStream_t cu = static_cast<cudaStream_t>(stream);
     const size_t smem = static_cast<size_t>(2 * R) * sizeof(float);
-    dspark_markov_step_gate_kernel<<<1, R, smem, static_cast<cudaStream_t>(stream)>>>(
-        state_in_bf16, markov_w1_bf16, prev_tok_dev, rnn_w_st_bf16, ctx_i_f32, R, V, state_out_bf16, latent_f32);
+    const int n_blocks = (3 * R + 7) / 8;
+    dspark_markov_step_proj_kernel<<<n_blocks, 256, smem, cu>>>(
+        state_in_bf16, markov_w1_bf16, prev_tok_dev, rnn_w_st_bf16, ctx_i_f32, R, V);
+    dspark_markov_gate_only_kernel<<<1, R, 0, cu>>>(state_in_bf16, ctx_i_f32, R, state_out_bf16, latent_f32);
 }
 
 void dspark_markov_bias_softcap_argmax(const float* base_logits_f32, const float* latent_f32,

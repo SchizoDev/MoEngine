@@ -58,9 +58,10 @@ void dspark_rnn_ctx_concat(const float* hidden_f32, const float* f_rnn_f32,
 void dspark_add_bias_f32(float* data, const float* bias, int rows, int cols, void* stream);
 
 /// One Markov RNN step: raw = ctx_i + [state, markov_w1[prev_tok]] @ rnn_w_st.T -> exact BF16 markov_gate.
+/// Updates `ctx_i_f32` [3*R] in-place with `raw`.
 void dspark_markov_step_gate(const uint16_t* state_in_bf16, const uint16_t* markov_w1_bf16,
                              const int32_t* prev_tok_dev, const uint16_t* rnn_w_st_bf16,
-                             const float* ctx_i_f32, int R, int V,
+                             float* ctx_i_f32, int R, int V,
                              uint16_t* state_out_bf16, float* latent_f32, void* stream);
 
 /// Fused Markov bias projection + add_softcap + greedy argmax (zero intermediate [V] buffers).

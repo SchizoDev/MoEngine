@@ -1,6 +1,7 @@
 // src/models/inkling2/adapter.cpp - ModelAdapter registration for Inkling 2 Mini direct .safetensors checkpoints.
 // Authored by Gemini (Antigravity); faithful to official vLLM Inkling2 & InklingParser specs.
 #include "moengine/artifact/gguf_reader.hpp"
+#include "moengine/core/diag.hpp"
 #include "moengine/core/model_file.hpp"
 #include "moengine/core/pinned.hpp"
 #include "moengine/log.hpp"
@@ -121,6 +122,10 @@ public:
             }
             o.spec = static_cast<int>(v);
             o.spec_given = true;
+            return true;
+        }
+        if (a == "--draft-log") {
+            core::diagnostics().draft_log = args.next("--draft-log");
             return true;
         }
         return false;
