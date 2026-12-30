@@ -22,10 +22,17 @@ inline void check_cb(cublasStatus_t st, const char* what, std::string& err) {
 
 void InklingSession::bf16_linear(const float* x, const Bf16Matrix& w, float* y, int T) {
     if (T <= 0) return;
-    // Decode & small batches: width-invariant BF16 MMVF (T=1 bit-identical to T=kMaxBatchRows).
-    if (T <= kMaxBatchRows && (w.cols % 2) == 0) {
-        moengine::kernels::bf16_gemv_fp32_mmvf_multi(x, w.cols, w.data, y, w.rows, w.cols, w.rows, T, stream_);
-        return;
+    // Decode & small batches: width-invariant 128-bit vectorized BF16 GEMV (T=1 bit-identical to T=kMaxBatchRows).
+    if (T <= kMaxBatchRows) {
+        if ((w.cols & 7) == 0 &&
+            ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w.data)) & 15u) == 0u) {
+            kernels::bf16_f32_gemv_batch(x, w.data, y, w.cols, w.rows, T, stream_);
+            return;
+        }
+        if ((w.cols % 2) == 0) {
+            moengine::kernels::bf16_gemv_fp32_mmvf_multi(x, w.cols, w.data, y, w.rows, w.cols, w.rows, T, stream_);
+            return;
+        }
     }
     if (T > kSubChunk) {
         for (int off = 0; off < T; off += kSubChunk) {
@@ -38,7 +45,9 @@ void InklingSession::bf16_linear(const float* x, const Bf16Matrix& w, float* y, 
     // Prefill: Blackwell BF16->FP32 Tensor Core GEMM via cuBLAS.
     kernels::f32_to_bf16(x, d_gemm_act_bf16_, static_cast<int64_t>(T) * w.cols, stream_);
     const float alpha = 1.0f, beta = 0.0f;
-    check_cb(cublasGemmEx(static_cast<cublasHandle_t>(cublas_), CUBLAS_OP_T, CUBLAS_OP_N,
+    auto cb = static_cast<cublasHandle_t>(cublas_);
+    check_cb(cublasSetStream(cb, static_cast<cudaStream_t>(stream_)), "cublasSetStream", cuda_err_);
+    check_cb(cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N,
                           w.rows, T, w.cols, &alpha,
                           w.data, CUDA_R_16BF, w.cols,
                           d_gemm_act_bf16_, CUDA_R_16BF, w.cols,
@@ -87,30 +96,53 @@ void InklingSession::run_moe_layer(const LayerWeights& lw, const float* x_f32, f
     if (is_prefill && T > kMaxBatchRows) {
         const unsigned long long* prefill_blobs = d_layer_blobs;
         if (!all_res) {
-            // Stage spilled experts for this layer into transient device buffer (zero-copy for VRAM-resident experts).
-            const size_t need_stage = static_cast<size_t>(E) * blob_bytes;
-            if (moe_->d_stage_bytes < need_stage) {
-                if (moe_->d_stage_blobs) cudaFree(moe_->d_stage_blobs);
-                moe_->d_stage_blobs = nullptr;
-                moe_->d_stage_bytes = 0;
-                if (cudaMalloc(&moe_->d_stage_blobs, need_stage) == cudaSuccess) {
-                    moe_->d_stage_bytes = need_stage;
+            // Stage only spilled experts for this layer into a compact transient device buffer.
+            std::vector<int> miss_experts;
+            miss_experts.reserve(static_cast<size_t>(E));
+            std::vector<unsigned long long> h_tbl(static_cast<size_t>(E), 0ull);
+            for (int e = 0; e < E; ++e) {
+                const uint8_t* vptr = cache.peek_raw(lw.sub_idx, e);
+                if (vptr) {
+                    h_tbl[static_cast<size_t>(e)] = reinterpret_cast<unsigned long long>(vptr);
+                } else {
+                    miss_experts.push_back(e);
                 }
             }
-            if (moe_->d_stage_blobs) {
-                std::vector<unsigned long long> h_tbl(static_cast<size_t>(E), 0ull);
-                for (int e = 0; e < E; ++e) {
-                    const uint8_t* vptr = cache.peek_raw(lw.sub_idx, e);
-                    if (vptr) {
-                        h_tbl[static_cast<size_t>(e)] = reinterpret_cast<unsigned long long>(vptr);
+            if (!miss_experts.empty()) {
+                const size_t need_stage = miss_experts.size() * blob_bytes;
+                if (moe_->d_stage_bytes < need_stage) {
+                    if (moe_->d_stage_blobs) cudaFree(moe_->d_stage_blobs);
+                    moe_->d_stage_blobs = nullptr;
+                    moe_->d_stage_bytes = 0;
+                    if (cudaMalloc(&moe_->d_stage_blobs, need_stage) == cudaSuccess) {
+                        moe_->d_stage_bytes = need_stage;
                     } else {
-                        uint8_t* dst = moe_->d_stage_blobs + static_cast<size_t>(e) * blob_bytes;
-                        const uint8_t* src = host_arena + static_cast<uint64_t>(lw.sub_idx) * layer_bytes +
-                                             static_cast<uint64_t>(e) * blob_bytes;
-                        check_cu(cudaMemcpyAsync(dst, src, blob_bytes, cudaMemcpyHostToDevice, cu),
-                                 "prefill expert stage H2D", cuda_err_);
-                        h_tbl[static_cast<size_t>(e)] = reinterpret_cast<unsigned long long>(dst);
+                        (void) cudaGetLastError();  // clear sticky OOM before borrowing/fallback
+                        model_.lend_vram_for_kv(need_stage, /*allow_below_min=*/false);
+                        if (cudaMalloc(&moe_->d_stage_blobs, need_stage) == cudaSuccess) {
+                            moe_->d_stage_bytes = need_stage;
+                        } else {
+                            (void) cudaGetLastError();
+                        }
                     }
+                }
+                if (!moe_->d_stage_blobs) {
+                    // Tight VRAM fallback: execute in small chunks via hybrid GPU+CPU path (zero extra VRAM).
+                    for (int off = 0; off < T; off += kMaxBatchRows) {
+                        const int tn = std::min(kMaxBatchRows, T - off);
+                        run_moe_layer(lw, x_f32 + static_cast<size_t>(off) * H,
+                                      out_f32 + static_cast<size_t>(off) * H, tn, /*is_prefill=*/false);
+                    }
+                    return;
+                }
+                for (size_t mi = 0; mi < miss_experts.size(); ++mi) {
+                    const int e = miss_experts[mi];
+                    uint8_t* dst = moe_->d_stage_blobs + mi * blob_bytes;
+                    const uint8_t* src = host_arena + static_cast<uint64_t>(lw.sub_idx) * layer_bytes +
+                                         static_cast<uint64_t>(e) * blob_bytes;
+                    check_cu(cudaMemcpyAsync(dst, src, blob_bytes, cudaMemcpyHostToDevice, cu),
+                             "prefill expert stage H2D", cuda_err_);
+                    h_tbl[static_cast<size_t>(e)] = reinterpret_cast<unsigned long long>(dst);
                 }
                 check_cu(cudaMemcpyAsync(moe_->d_stage_table, h_tbl.data(),
                                          static_cast<size_t>(E) * sizeof(unsigned long long),

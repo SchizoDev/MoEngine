@@ -89,6 +89,11 @@ void f32_to_bf16(const float* src, uint16_t* dst, int64_t n, void* stream);
 void bf16_to_f32(const uint16_t* src, float* dst, int64_t n, void* stream);
 void round_bf16_inplace_f32(float* data, int64_t n, void* stream);
 
+/// Width-invariant 128-bit vectorized BF16-weight x FP32-activation GEMV for decode / small batches (T = 1..16).
+/// Every output y[t, o] is bit-identical across T = 1..16. Requires (n_in & 7) == 0 and 16-byte aligned x, w.
+void bf16_f32_gemv_batch(const float* x, const uint16_t* w, float* y,
+                         int n_in, int n_out, int T, void* stream);
+
 /// Attention prologue (exact vLLM `ops/sconv.py::attention_prologue` + `ops/norm.py`):
 /// 1. K/V causal short conv (static scale 1/sqrt(5) on local; dynamic scale 1/sqrt(9) on full), rounded to BF16.
 /// 2. K per-head L2 clip (`qk_clip`, eps=1e-6) -> write KV cache (BF16 or unit-scale FP8 E4M3).

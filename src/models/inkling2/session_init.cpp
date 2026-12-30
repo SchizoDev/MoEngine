@@ -30,7 +30,7 @@ InklingSession::~InklingSession() {
     full_k_.clear();
     full_v_.clear();
     if (d2h_ev_) cudaEventDestroy(static_cast<cudaEvent_t>(d2h_ev_));
-    if (cublas_) cublasDestroy(static_cast<cublasHandle_t>(cublas_));
+    if (!shared_owner_ && cublas_) cublasDestroy(static_cast<cublasHandle_t>(cublas_));
     if (stream_) cudaStreamDestroy(static_cast<cudaStream_t>(stream_));
 }
 
@@ -219,6 +219,7 @@ void InklingSession::propagate_shared_from(const InklingSession* owner) {
     d_proj_out_ = owner->d_proj_out_;
     d_gemm_act_bf16_ = owner->d_gemm_act_bf16_;
     d_logits_ = owner->d_logits_;
+    cublas_ = owner->cublas_;
     moe_ = owner->moe_;
     cpu_pool_ = owner->cpu_pool_;
 }
@@ -253,11 +254,15 @@ model::Result InklingSession::init(InklingSession* shared_owner) {
     }
     stream_ = cu;
 
-    cublasHandle_t cb = nullptr;
-    if (cublasCreate(&cb) != CUBLAS_STATUS_SUCCESS || cublasSetStream(cb, cu) != CUBLAS_STATUS_SUCCESS) {
-        return {model::Status::Error, "inkling2: cublasCreate/SetStream failed"};
+    if (!shared_owner_) {
+        cublasHandle_t cb = nullptr;
+        if (cublasCreate(&cb) != CUBLAS_STATUS_SUCCESS || cublasSetStream(cb, cu) != CUBLAS_STATUS_SUCCESS) {
+            return {model::Status::Error, "inkling2: cublasCreate/SetStream failed"};
+        }
+        cublas_ = cb;
+    } else {
+        cublas_ = shared_owner_->cublas_;
     }
-    cublas_ = cb;
 
     cudaEvent_t ev = nullptr;
     if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {

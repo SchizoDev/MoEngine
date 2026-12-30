@@ -3867,7 +3867,7 @@ enum class Act { Plain, Clamp, Softcap, Gelu, Relu2 };
 // ---- Direct FP32-activation decode expert kernels for NVFP4 (40) & FP8_B128 (47) (#264) ----
 // Eliminates INT8 q8_1 activation quantization on both gate/up and down projections; decodes each weight block once
 // across up to kFp32NC entries with identical per-entry reduction order (strict width invariance: T=1 == T=window).
-constexpr int kFp32NC = 8;
+constexpr int kFp32NC = 4;
 
 template<int TY> struct SplitF32;
 
@@ -3983,29 +3983,7 @@ __device__ __forceinline__ void row_dot_fp32_multi(const uint8_t* row, const flo
     if (nc == 1) { row_dot_fp32_nc<TY, kLanes, 1>(row, x, off, ncols, lane, s); return; }
     if (nc == 2) { row_dot_fp32_nc<TY, kLanes, 2>(row, x, off, ncols, lane, s); return; }
     if (nc == 3) { row_dot_fp32_nc<TY, kLanes, 3>(row, x, off, ncols, lane, s); return; }
-    if (nc == 4) { row_dot_fp32_nc<TY, kLanes, 4>(row, x, off, ncols, lane, s); return; }
-    using S = SplitF32<TY>;
-    const int nb = ncols / S::kBlockElems;
-    const int total_calls = nb * S::kCallsPerBlock;
-    const float* xp[kFp32NC];
-#pragma unroll
-    for (int c = 0; c < kFp32NC; ++c) {
-        s[c] = 0.0f;
-        xp[c] = x + (size_t) off[c] * ncols;
-    }
-    for (int k = lane; k < total_calls; k += kLanes) {
-        const int kbx = k / S::kCallsPerBlock;
-        const int iqs = k - kbx * S::kCallsPerBlock;
-        const typename S::W w = S::load(row, kbx, iqs);
-#pragma unroll
-        for (int c = 0; c < kFp32NC; ++c) {
-            if (c < nc) s[c] += S::apply(w, xp[c], kbx, iqs);
-        }
-    }
-#pragma unroll
-    for (int c = 0; c < kFp32NC; ++c) {
-        if (c < nc) s[c] = subwarp_sum<kLanes>(s[c]);
-    }
+    row_dot_fp32_nc<TY, kLanes, 4>(row, x, off, ncols, lane, s);
 }
 
 template<int TY, int kLanes = 16>

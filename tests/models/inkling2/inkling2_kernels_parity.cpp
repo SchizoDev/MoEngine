@@ -507,6 +507,65 @@ void test_moe_combine_and_softcap(std::mt19937& rng) {
     CHECK(max_abs_diff(got_l, ref_l) < 1e-4f, "logit_softcap_f32 mismatch");
 }
 
+void test_bf16_f32_gemv_batch(std::mt19937& rng) {
+    struct Shape { int n_in; int n_out; const char* name; };
+    const Shape shapes[] = {
+        {64,   2304, "ctrl_w2 [2304, 64]"},
+        {2304, 128,  "ctrl_w1 [128, 2304]"},
+        {2304, 1024, "kv_proj [1024, 2304]"},
+        {4096, 512,  "o_proj  [512, 4096]"},
+    };
+    const int widths[] = {1, 2, 3, 4, 7, 8, 13, 16};
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    for (const Shape& s : shapes) {
+        const int max_t = 16;
+        std::vector<float> h_x(static_cast<size_t>(max_t) * s.n_in);
+        std::vector<uint16_t> h_w(static_cast<size_t>(s.n_out) * s.n_in);
+        for (auto& v : h_x) v = dist(rng);
+        for (auto& v : h_w) v = f32_to_bf16_h(dist(rng) * 0.25f);
+
+        DevBuf<float> d_x(h_x.size());
+        DevBuf<uint16_t> d_w(h_w.size());
+        DevBuf<float> d_y(static_cast<size_t>(max_t) * s.n_out);
+        DevBuf<float> d_y1(static_cast<size_t>(s.n_out));
+        d_x.upload(h_x);
+        d_w.upload(h_w);
+
+        std::vector<std::vector<float>> ref_t1(max_t);
+        for (int t = 0; t < max_t; ++t) {
+            bf16_f32_gemv_batch(d_x.ptr + static_cast<size_t>(t) * s.n_in, d_w.ptr, d_y1.ptr,
+                                s.n_in, s.n_out, 1, nullptr);
+            CUDA_OK(cudaDeviceSynchronize());
+            ref_t1[t] = d_y1.download();
+        }
+        // Check FP64 accuracy on t=0.
+        std::vector<float> fp64_ref(static_cast<size_t>(s.n_out));
+        for (int o = 0; o < s.n_out; ++o) {
+            double acc = 0.0;
+            for (int i = 0; i < s.n_in; ++i) {
+                acc += static_cast<double>(h_x[static_cast<size_t>(i)]) *
+                       static_cast<double>(bf16_to_f32_h(h_w[static_cast<size_t>(o) * s.n_in + i]));
+            }
+            fp64_ref[static_cast<size_t>(o)] = static_cast<float>(acc);
+        }
+        const float err0 = max_abs_diff(ref_t1[0], fp64_ref);
+        CHECK(err0 < 1e-4f, "%s fp64 err=%g", s.name, err0);
+
+        // Check strict bit-identity across all batch widths T = 1..16.
+        for (int T : widths) {
+            bf16_f32_gemv_batch(d_x.ptr, d_w.ptr, d_y.ptr, s.n_in, s.n_out, T, nullptr);
+            CUDA_OK(cudaDeviceSynchronize());
+            const auto got = d_y.download();
+            for (int t = 0; t < T; ++t) {
+                const bool eq = std::memcmp(got.data() + static_cast<size_t>(t) * s.n_out,
+                                            ref_t1[t].data(),
+                                            static_cast<size_t>(s.n_out) * sizeof(float)) == 0;
+                CHECK(eq, "%s width-invariance T=%d row=%d bit mismatch", s.name, T, t);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -520,6 +579,7 @@ int main() {
     test_ctrl_and_sconv(rng);
     test_attention_decode_prefill_and_width_invariance(rng);
     test_moe_combine_and_softcap(rng);
+    test_bf16_f32_gemv_batch(rng);
     if (g_failures > 0) {
         std::fprintf(stderr, "inkling2_kernels_parity: %d FAILURES\n", g_failures);
         return 1;

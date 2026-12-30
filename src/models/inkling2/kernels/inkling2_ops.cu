@@ -759,4 +759,155 @@ void round_bf16_inplace_f32(float* data, int64_t n, void* stream) {
     round_bf16_inplace_f32_kernel<<<blocks, threads, 0, static_cast<cudaStream_t>(stream)>>>(data, n);
 }
 
+// ---- Width-invariant 128-bit vectorized BF16 x FP32 GEMV (T = 1..16) ----
+
+template <int kLanes, int TN>
+__global__ void __launch_bounds__(256) bf16_f32_subwarp_batch_kernel(
+    const float* __restrict__ x, const uint16_t* __restrict__ w,
+    float* __restrict__ y, int nv, int n_out, int n_tok) {
+    constexpr int kRowsPerBlock = 256 / kLanes;
+    const int sub = threadIdx.x / kLanes;
+    const int lane = threadIdx.x & (kLanes - 1);
+    const int o = static_cast<int>(blockIdx.x) * kRowsPerBlock + sub;
+    if (o >= n_out) return;
+
+    const auto* rv = reinterpret_cast<const uint4*>(w + static_cast<int64_t>(o) * (nv * 8));
+    const auto* xv = reinterpret_cast<const float4*>(x);
+    const int64_t x_stride4 = static_cast<int64_t>(nv) * 2;
+
+    float acc[TN];
+#pragma unroll
+    for (int t = 0; t < TN; ++t) acc[t] = 0.0f;
+
+    for (int i = lane; i < nv; i += kLanes) {
+        const uint4 b = __ldg(rv + i);
+        const float w0 = bf16_to_f32_d(static_cast<uint16_t>(b.x));
+        const float w1 = bf16_to_f32_d(static_cast<uint16_t>(b.x >> 16));
+        const float w2 = bf16_to_f32_d(static_cast<uint16_t>(b.y));
+        const float w3 = bf16_to_f32_d(static_cast<uint16_t>(b.y >> 16));
+        const float w4 = bf16_to_f32_d(static_cast<uint16_t>(b.z));
+        const float w5 = bf16_to_f32_d(static_cast<uint16_t>(b.z >> 16));
+        const float w6 = bf16_to_f32_d(static_cast<uint16_t>(b.w));
+        const float w7 = bf16_to_f32_d(static_cast<uint16_t>(b.w >> 16));
+#pragma unroll
+        for (int t = 0; t < TN; ++t) {
+            const int ti = t < n_tok ? t : 0;
+            const float4* xt = xv + static_cast<int64_t>(ti) * x_stride4 + static_cast<int64_t>(i) * 2;
+            const float4 a0 = __ldg(xt);
+            const float4 a1 = __ldg(xt + 1);
+            acc[t] = fmaf(a0.x, w0, acc[t]);
+            acc[t] = fmaf(a0.y, w1, acc[t]);
+            acc[t] = fmaf(a0.z, w2, acc[t]);
+            acc[t] = fmaf(a0.w, w3, acc[t]);
+            acc[t] = fmaf(a1.x, w4, acc[t]);
+            acc[t] = fmaf(a1.y, w5, acc[t]);
+            acc[t] = fmaf(a1.z, w6, acc[t]);
+            acc[t] = fmaf(a1.w, w7, acc[t]);
+        }
+    }
+
+#pragma unroll
+    for (int t = 0; t < TN; ++t) {
+#pragma unroll
+        for (int off = kLanes >> 1; off > 0; off >>= 1) {
+            acc[t] += __shfl_down_sync(0xFFFFFFFFu, acc[t], off, kLanes);
+        }
+        if (lane == 0 && t < n_tok) {
+            y[static_cast<int64_t>(t) * n_out + o] = acc[t];
+        }
+    }
+}
+
+template <int TN>
+__global__ void __launch_bounds__(128) bf16_f32_split4_batch_kernel(
+    const float* __restrict__ x, const uint16_t* __restrict__ w,
+    float* __restrict__ y, int nv, int n_out, int n_tok) {
+    const int o = static_cast<int>(blockIdx.x);
+    if (o >= n_out) return;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    const auto* rv = reinterpret_cast<const uint4*>(w + static_cast<int64_t>(o) * (nv * 8));
+    const auto* xv = reinterpret_cast<const float4*>(x);
+    const int64_t x_stride4 = static_cast<int64_t>(nv) * 2;
+
+    float acc[TN];
+#pragma unroll
+    for (int t = 0; t < TN; ++t) acc[t] = 0.0f;
+
+    for (int i = tid; i < nv; i += 128) {
+        const uint4 b = __ldg(rv + i);
+        const float w0 = bf16_to_f32_d(static_cast<uint16_t>(b.x));
+        const float w1 = bf16_to_f32_d(static_cast<uint16_t>(b.x >> 16));
+        const float w2 = bf16_to_f32_d(static_cast<uint16_t>(b.y));
+        const float w3 = bf16_to_f32_d(static_cast<uint16_t>(b.y >> 16));
+        const float w4 = bf16_to_f32_d(static_cast<uint16_t>(b.z));
+        const float w5 = bf16_to_f32_d(static_cast<uint16_t>(b.z >> 16));
+        const float w6 = bf16_to_f32_d(static_cast<uint16_t>(b.w));
+        const float w7 = bf16_to_f32_d(static_cast<uint16_t>(b.w >> 16));
+#pragma unroll
+        for (int t = 0; t < TN; ++t) {
+            const int ti = t < n_tok ? t : 0;
+            const float4* xt = xv + static_cast<int64_t>(ti) * x_stride4 + static_cast<int64_t>(i) * 2;
+            const float4 a0 = __ldg(xt);
+            const float4 a1 = __ldg(xt + 1);
+            acc[t] = fmaf(a0.x, w0, acc[t]);
+            acc[t] = fmaf(a0.y, w1, acc[t]);
+            acc[t] = fmaf(a0.z, w2, acc[t]);
+            acc[t] = fmaf(a0.w, w3, acc[t]);
+            acc[t] = fmaf(a1.x, w4, acc[t]);
+            acc[t] = fmaf(a1.y, w5, acc[t]);
+            acc[t] = fmaf(a1.z, w6, acc[t]);
+            acc[t] = fmaf(a1.w, w7, acc[t]);
+        }
+    }
+
+    __shared__ float smem[4][TN];
+#pragma unroll
+    for (int t = 0; t < TN; ++t) {
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            acc[t] += __shfl_down_sync(0xFFFFFFFFu, acc[t], off);
+        }
+        if (lane == 0) smem[warp][t] = acc[t];
+    }
+    __syncthreads();
+    if (tid < n_tok) {
+        y[static_cast<int64_t>(tid) * n_out + o] =
+            (smem[0][tid] + smem[1][tid]) + (smem[2][tid] + smem[3][tid]);
+    }
+}
+
+template <int TN>
+void launch_bf16_f32_gemv_tn(const float* x, const uint16_t* w, float* y,
+                             int nv, int n_out, int n_tok, cudaStream_t cu) {
+    if (nv <= 16) {
+        const int blocks = (n_out + 31) / 32;
+        bf16_f32_subwarp_batch_kernel<8, TN><<<blocks, 256, 0, cu>>>(x, w, y, nv, n_out, n_tok);
+    } else if (n_out <= 256) {
+        bf16_f32_split4_batch_kernel<TN><<<n_out, 128, 0, cu>>>(x, w, y, nv, n_out, n_tok);
+    } else {
+        const int blocks = (n_out + 7) / 8;
+        bf16_f32_subwarp_batch_kernel<32, TN><<<blocks, 256, 0, cu>>>(x, w, y, nv, n_out, n_tok);
+    }
+}
+
+void bf16_f32_gemv_batch(const float* x, const uint16_t* w, float* y,
+                         int n_in, int n_out, int T, void* stream) {
+    if (T <= 0 || n_in <= 0 || n_out <= 0) return;
+    cudaStream_t cu = static_cast<cudaStream_t>(stream);
+    const int nv = n_in >> 3;
+    for (int off = 0; off < T; off += 16) {
+        const int nt = (T - off < 16) ? (T - off) : 16;
+        const float* xt = x + static_cast<int64_t>(off) * n_in;
+        float* yt = y + static_cast<int64_t>(off) * n_out;
+        if (nt == 1) launch_bf16_f32_gemv_tn<1>(xt, w, yt, nv, n_out, nt, cu);
+        else if (nt == 2) launch_bf16_f32_gemv_tn<2>(xt, w, yt, nv, n_out, nt, cu);
+        else if (nt <= 4) launch_bf16_f32_gemv_tn<4>(xt, w, yt, nv, n_out, nt, cu);
+        else if (nt <= 8) launch_bf16_f32_gemv_tn<8>(xt, w, yt, nv, n_out, nt, cu);
+        else launch_bf16_f32_gemv_tn<16>(xt, w, yt, nv, n_out, nt, cu);
+    }
+}
+
 }  // namespace moengine::models::inkling2::kernels

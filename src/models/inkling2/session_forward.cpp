@@ -297,7 +297,9 @@ void InklingSession::launch_forward_body(const std::vector<SegSpec>& segs, int t
             // Prefill: [T*H, 16] x [16, 1024] via exact FP32 cuBLAS GEMM; attn_prefill_tc rounds rb[dist] to BF16 in
             // registers so we avoid a separate 200 MB/layer round_bf16_inplace pass.
             const float alpha = 1.0f, beta = 0.0f;
-            check_cb(cublasSgemm(static_cast<cublasHandle_t>(cublas_), CUBLAS_OP_T, CUBLAS_OP_N,
+            auto cb = static_cast<cublasHandle_t>(cublas_);
+            check_cb(cublasSetStream(cb, static_cast<cudaStream_t>(stream_)), "cublasSetStream(rel_bias)", cuda_err_);
+            check_cb(cublasSgemm(cb, CUBLAS_OP_T, CUBLAS_OP_N,
                                  m.rel_extent, total_T * n_heads, d_rel, &alpha,
                                  lw.rel_proj_t, d_rel,
                                  d_r_prep_, d_rel,
