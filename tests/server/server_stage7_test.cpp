@@ -181,6 +181,20 @@ void test_minja_jinja_templates() {
               "MessageBlock enable_thinking=false renders");
         check(exact_p.find("Thinking effort level: 0<|end_message|>") != std::string::npos,
               "MessageBlock enable_thinking=false -> 0");
+
+        // Omitted reasoning_effort (defaults to numeric 0.9 via Jinja `| float`) and explicit numeric string "0.5".
+        ChatPromptOptions def_opts;
+        check(render_chat_prompt_exact(DialectKind::MessageBlock, mbctx, mbmsgs, def_opts, used, exact_p, exact_s, err) && used,
+              "MessageBlock omitted reasoning_effort renders via | float");
+        check(exact_p.find("Thinking effort level: 0.9<|end_message|>") != std::string::npos,
+              "MessageBlock omitted reasoning_effort -> 0.9");
+
+        ChatPromptOptions num_opts;
+        num_opts.reasoning_effort = "0.5";
+        check(render_chat_prompt_exact(DialectKind::MessageBlock, mbctx, mbmsgs, num_opts, used, exact_p, exact_s, err) && used,
+              "MessageBlock numeric reasoning_effort=0.5 renders via | float");
+        check(exact_p.find("Thinking effort level: 0.5<|end_message|>") != std::string::npos,
+              "MessageBlock numeric reasoning_effort=0.5 -> 0.5");
     }
 
     // 3. Jinja2 binary tests (`is sameas false`, `is not sameas false`, `is sameas(false)`) used by Muse-Glimmer-1.5 chat_template.jinja

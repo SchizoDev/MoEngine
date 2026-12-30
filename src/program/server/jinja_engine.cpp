@@ -961,6 +961,27 @@ bool render_chat_prompt_exact(DialectKind dialect, const TemplateContext& ctx, c
         auto root = minja::Parser::parse(ctx.chat_template, {});
         auto mctx = minja::Context::make(minja::Value(ctx_obj));
         mctx->set(
+            "float",
+            minja::simple_function("float", {"value", "default"},
+                                   [](const std::shared_ptr<minja::Context>&, minja::Value& args) -> minja::Value {
+                                       double def_val = 0.0;
+                                       if (args.contains("default") && args.at("default").is_number()) {
+                                           def_val = args.at("default").get<double>();
+                                       }
+                                       if (!args.contains("value")) return minja::Value(def_val);
+                                       const auto& v = args.at("value");
+                                       if (v.is_number_float()) return v;
+                                       if (v.is_number_integer()) return minja::Value(static_cast<double>(v.get<int64_t>()));
+                                       if (v.is_boolean()) return minja::Value(v.get<bool>() ? 1.0 : 0.0);
+                                       if (v.is_string()) {
+                                           const std::string s = v.get<std::string>();
+                                           char* ep = nullptr;
+                                           const double d = std::strtod(s.c_str(), &ep);
+                                           if (ep != s.c_str() && *ep == '\0' && std::isfinite(d)) return minja::Value(d);
+                                       }
+                                       return minja::Value(def_val);
+                                   }));
+        mctx->set(
             "tojson",
             minja::simple_function("tojson", {"value", "indent", "ensure_ascii", "sort_keys", "separators"},
                                    [](const std::shared_ptr<minja::Context>&, minja::Value& args) {
