@@ -60,10 +60,71 @@ static double maxabs(const std::vector<float>& a, const std::vector<float>& b) {
     return m;
 }
 
+static double rel_d(const std::vector<float>& got, const std::vector<double>& ref) {
+    double n = 0, d = 0;
+    for (size_t i = 0; i < got.size(); ++i) {
+        n += std::fabs((double) got[i] - ref[i]);
+        d += std::fabs(ref[i]);
+    }
+    return n / (d + 1e-30);
+}
+
+static double maxabs_d(const std::vector<float>& got, const std::vector<double>& ref) {
+    double m = 0;
+    for (size_t i = 0; i < got.size(); ++i) m = std::max(m, std::fabs((double) got[i] - ref[i]));
+    return m;
+}
+
+static uint64_t fnv1a_floats(const std::vector<float>& v) {
+    const uint8_t* b = reinterpret_cast<const uint8_t*>(v.data());
+    const size_t n = v.size() * sizeof(float);
+    uint64_t h = 1469598103934665603ULL;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= b[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+struct SplitMix64 {
+    uint64_t s;
+    explicit SplitMix64(uint64_t seed) : s(seed) {}
+    uint64_t next() {
+        uint64_t z = (s += 0x9e3779b97f4a7c15ULL);
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        return z ^ (z >> 31);
+    }
+    float signed_unit() {
+        return (float) (next() >> 40) * (2.0f / 16777216.0f) - 1.0f;
+    }
+    float normalish() {
+        return (signed_unit() + signed_unit() + signed_unit() + signed_unit()) * 0.5f;
+    }
+};
+
+static double swiglu_d(const cpu::SwiGlu& s, double g, double u) {
+    if (s.gelu) return 0.5 * g * (1.0 + std::tanh(0.7978845608028654 * (g + 0.044715 * g * g * g))) * u;
+    if (s.gate_softcap > 0.f) {
+        const double uc = s.up_softcap > 0.f ? (double) s.up_softcap * std::tanh(u / (double) s.up_softcap) : u;
+        return ((double) s.gate_softcap * std::tanh(g / (double) s.gate_softcap)) *
+               (1.0 / (1.0 + std::exp(-g))) * uc;
+    }
+    if (s.limit > 0.f) {
+        g = std::min(g, (double) s.limit);
+        u = std::max(std::min(u, (double) s.limit), -(double) s.limit);
+    }
+    return (g / (1.0 + std::exp(-g))) * u;
+}
+
 
 namespace {
 constexpr int NT = 3, E = 7;
 constexpr int64_t H = 2560, FF = 640;
+
+int check_fp32_act_isa(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int seed, bool avx2,
+                       bool bench, bool frozen, const char* label);
+int check_fp32_act_edges(int type);
 
 // The three ways and the dequantizers for one expert blob; returns the number of failed checks.
 int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int seed, const std::string& label,
@@ -475,6 +536,14 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
                 f.bytes, (long) H, (long) FF, mode.c_str(),
                 ec, ec0, eg, eg0, ecg, ref_max, ref0_max, cpu_abs_max, gpu_abs_max, ok ? "ok" : "FAIL");
     std::printf("          max abs difference: cpu vs clamped ref %.3g, gpu vs clamped ref %.3g\n", cpu_max, gpu_max);
+    if (f.gu_type == GGML_TYPE_FP8_B128 && f.up_type == GGML_TYPE_FP8_B128 &&
+        f.d_type == GGML_TYPE_FP8_B128 && f.gu_act == cpu::kNativeActF32 && f.d_act == cpu::kNativeActF32) {
+        const bool frozen = seed == 0 && label == "synthetic" && f.n_embd == 2560 && f.n_ff == 640 &&
+                            f.swiglu_limit == 0.f && f.gate_softcap == 0.f && f.up_softcap == 0.f && !f.gelu;
+        failures += check_fp32_act_isa(f, blob, seed, false, true, frozen, "synthetic");
+        failures += check_fp32_act_isa(f, blob, seed, true, true, frozen, "synthetic");
+        if (seed == 0 && label == "synthetic") failures += check_fp32_act_edges(GGML_TYPE_FP8_B128);
+    }
     return failures + (ok ? 0 : 1);
 }
 
@@ -540,6 +609,7 @@ std::vector<uint8_t> synthetic_nvfp4_blob(const cpu::NativeFmt& f, int seed) {
     std::vector<uint8_t> blob(f.bytes);
     std::mt19937 rng(seed);
     std::normal_distribution<float> nd(0.f, 1.f);
+    const int64_t H = f.n_embd, FF = f.n_ff;
     const float sgu = 4e-5f * (1.f + 0.1f * (float) (seed % 5)), sd = 9e-5f;
     auto quant = [&](float scale, int64_t rows, int64_t cols, uint8_t* dst) {
         std::vector<float> w((size_t) (rows * cols));
@@ -579,96 +649,296 @@ const ggml_type_traits_cpu* x86_table(bool avx2, ggml_type t) {
     }
 }
 
-int check_nvfp4_multi(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int seed, bool avx2) {
+struct Fp32ActFrozenHash {
+    const char* kind;
+    const char* label;
+    bool avx2;
+    uint64_t gu, down;
+};
+
+// Frozen output hashes of the pre-change 460f550 kernels on the fixed synthetic and edge cases (nt=9), gate/up
+// and down separately.  The vectorized kernels are bitwise-neutral, so both AVX-512 and AVX2 must match.
+static const Fp32ActFrozenHash kFp32ActFrozenHashes[] = {
+    {"nvfp4", "synthetic", false, 0x5e81c93cea6e45b9ULL, 0x848397c0e65d50b1ULL},
+    {"nvfp4", "synthetic", true, 0xd22411d7dd79a61bULL, 0x9d319772c5c70c05ULL},
+    {"fp8_b128", "synthetic", false, 0x108e7e41c03fa88cULL, 0x1fca6db6743fe46eULL},
+    {"fp8_b128", "synthetic", true, 0x6cf2f326d63093ffULL, 0xc4838a8e2953d91aULL},
+    {"nvfp4", "edge", false, 0xf5543bab6531a367ULL, 0x1f0328ea21ecdf49ULL},
+    {"nvfp4", "edge", true, 0x3c51352f555a0f5cULL, 0xbce1877b64916ae3ULL},
+    {"fp8_b128", "edge", false, 0x2520420939c6a04aULL, 0x66a3aa97f6067056ULL},
+    {"fp8_b128", "edge", true, 0xadaae35686b37e3aULL, 0x347b031ad14a30bdULL},
+};
+
+int check_fp32_act_isa(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int seed, bool avx2,
+                       bool bench, bool frozen, const char* label) {
+    const bool nvfp4 = f.gu_type == GGML_TYPE_NVFP4 && f.up_type == GGML_TYPE_NVFP4 && f.d_type == GGML_TYPE_NVFP4;
+    const bool fp8 = f.gu_type == GGML_TYPE_FP8_B128 && f.up_type == GGML_TYPE_FP8_B128 &&
+                     f.d_type == GGML_TYPE_FP8_B128;
+    if (!nvfp4 && !fp8) return 0;
+    const char* kind = nvfp4 ? "nvfp4" : "fp8_b128";
     const char* isa = avx2 ? "avx2" : "avx512";
-    if (!avx2 && !cpu::cpu_avx512_ok()) { std::printf("          nvfp4 multi-token avx512: no AVX-512 on this CPU\n"); return 0; }
-    if (avx2 && !cpu::cpu_avx2_ok()) { std::printf("          nvfp4 multi-token avx2: no AVX2 on this CPU\n"); return 0; }
-    constexpr int MT = 9;
-    float sc[4];
-    std::memcpy(sc, blob.data() + f.bytes - f.tail, sizeof sc);
-    std::mt19937 rng(23 + seed);
-    std::normal_distribution<float> nd(0.f, 1.f);
-    std::vector<std::vector<uint8_t>> act(MT, std::vector<uint8_t>(f.act_bytes)), hq(MT, std::vector<uint8_t>(f.h_bytes));
-    std::vector<float> x(H), h(FF);
-    const float* a[MT];
-    const float* hp[MT];
-    const void* av[MT];
-    const void* hpv[MT];
-    // the kernel under test: FP32-activation multi-token kernels (zero Q8_0 rounding)
-    auto new_gu = [&](int nt, float* const* ff, int r0, int r1) {
-        if (avx2) cpu::fp32_nvfp4_gu_rows_avx2(blob.data(), f.gu_row, f.up_off, (int) H, sc[0], sc[1], {}, a, nt, ff, r0, r1);
-        else cpu::native_gu_rows(f, blob.data(), av, nt, ff, r0, r1);
-    };
-    auto new_down = [&](int nt, float* const* out, int r0, int r1) {
-        if (avx2) cpu::fp32_nvfp4_down_rows_avx2(blob.data() + f.down_off, f.d_row, (int) FF, sc[2], hp, nt, out, r0, r1);
-        else cpu::native_down_rows(f, blob.data(), hpv, nt, out, r0, r1);
-    };
-    for (int t = 0; t < MT; ++t) {
-        for (auto& v : x) v = nd(rng) * (t == 4 ? 30.f : 1.f);
-        for (auto& v : h) v = 0.05f * nd(rng);
-        cpu::native_quant_act(f, x.data(), act[t].data());
-        cpu::native_quant_h(f, h.data(), hq[t].data());
-        av[t] = act[t].data();
-        hpv[t] = hq[t].data();
-        a[t] = reinterpret_cast<const float*>(act[t].data());
-        hp[t] = reinterpret_cast<const float*>(hq[t].data());
+    if (!avx2 && !cpu::cpu_avx512_ok()) {
+        std::printf("          %s %s fp32-act multi-token %s: no AVX-512 on this CPU\n", kind, isa, label);
+        return 0;
     }
-    // Single-token reference: T=1 calls must match T=nt bit-for-bit (width invariance)
-    std::vector<std::vector<float>> f0(MT, std::vector<float>(FF)), f1(MT, std::vector<float>(FF));
-    std::vector<std::vector<float>> o0(MT, std::vector<float>(H)), o1(MT, std::vector<float>(H));
-    float* pf0[MT]; float* pf1[MT]; float* po0[MT]; float* po1[MT];
-    for (int t = 0; t < MT; ++t) { pf0[t] = f0[t].data(); pf1[t] = f1[t].data(); po0[t] = o0[t].data(); po1[t] = o1[t].data(); }
+    if (avx2 && !cpu::cpu_avx2_ok()) {
+        std::printf("          %s %s fp32-act multi-token %s: no AVX2 on this CPU\n", kind, isa, label);
+        return 0;
+    }
+    constexpr int MT = 9;
+    const int64_t H = f.n_embd, FF = f.n_ff, HK = f.n_ffk;
+    if (H <= 0 || FF <= 0 || HK < FF) return 1;
+    float sc[4] = {1.f, 1.f, 1.f, 0.f};
+    if (nvfp4) std::memcpy(sc, blob.data() + f.bytes - f.tail, sizeof sc);
+    const cpu::SwiGlu glu{f.swiglu_limit, f.gate_softcap, f.up_softcap, f.gelu};
+    const auto* tg = ggml_get_type_traits((ggml_type) f.gu_type);
+    const auto* tu = ggml_get_type_traits((ggml_type) f.up_type);
+    const auto* td = ggml_get_type_traits((ggml_type) f.d_type);
+    std::vector<float> G((size_t) FF * H), U((size_t) FF * H), D((size_t) H * HK);
+    for (int64_t r = 0; r < FF; ++r) {
+        tg->to_float(blob.data() + (size_t) r * f.gu_row, G.data() + (size_t) r * H, H);
+        tu->to_float(blob.data() + f.up_off + (size_t) r * f.up_row, U.data() + (size_t) r * H, H);
+    }
+    for (int64_t r = 0; r < H; ++r) td->to_float(blob.data() + f.down_off + (size_t) r * f.d_row,
+                                                  D.data() + (size_t) r * HK, HK);
+
+    // Random, large, tiny and alternating/sparse activation patterns; all tokens are deterministic per seed
+    // from integer arithmetic, so the frozen hashes do not depend on the standard library's normal_distribution.
+    SplitMix64 rng(0x9e3779b97f4a7c15ULL ^ (uint64_t) seed);
+    std::vector<float> x((size_t) MT * H), h((size_t) MT * HK);
     for (int t = 0; t < MT; ++t) {
-        const float* at1[1] = {a[t]};
-        const float* ht1[1] = {hp[t]};
-        const void* av1[1] = {av[t]};
-        const void* hpv1[1] = {hpv[t]};
-        float* f1p[1] = {pf0[t]};
-        float* o1p[1] = {po0[t]};
-        if (avx2) {
-            cpu::fp32_nvfp4_gu_rows_avx2(blob.data(), f.gu_row, f.up_off, (int) H, sc[0], sc[1], {}, at1, 1, f1p, 0, (int) FF);
-            cpu::fp32_nvfp4_down_rows_avx2(blob.data() + f.down_off, f.d_row, (int) FF, sc[2], ht1, 1, o1p, 0, (int) H);
-        } else {
-            cpu::native_gu_rows(f, blob.data(), av1, 1, f1p, 0, (int) FF);
-            cpu::native_down_rows(f, blob.data(), hpv1, 1, o1p, 0, (int) H);
+        for (int64_t i = 0; i < H; ++i) {
+            float v = rng.normalish();
+            if (t == 4) v *= 30.f;
+            else if (t == 5) v *= 1e-6f;
+            else if (t == 6) v = ((i & 1) ? -1.f : 1.f) * ((i % 7 == 0) ? 1e-3f : 1.f);
+            else if (t == 7) v = (i % 53 == 0) ? v * 100.f : 0.f;
+            x[(size_t) t * H + i] = v;
+        }
+        for (int64_t i = 0; i < HK; ++i) {
+            if (i >= FF) { h[(size_t) t * HK + i] = 0.f; continue; }
+            float v = 0.05f * rng.normalish();
+            if (t == 4) v *= 30.f;
+            else if (t == 5) v *= 1e-6f;
+            else if (t == 6) v = ((i & 1) ? -1.f : 1.f) * 0.05f * ((i % 7 == 0) ? 1e-3f : 1.f);
+            else if (t == 7) v = (i % 53 == 0) ? v * 100.f : 0.f;
+            h[(size_t) t * HK + i] = v;
         }
     }
+    std::vector<double> ref_gu((size_t) MT * FF), ref_down((size_t) MT * H);
+    for (int t = 0; t < MT; ++t) {
+        for (int64_t r = 0; r < FF; ++r) {
+            double g = 0, u = 0;
+            for (int64_t i = 0; i < H; ++i) {
+                const double xv = x[(size_t) t * H + i];
+                g += (double) G[(size_t) r * H + i] * xv;
+                u += (double) U[(size_t) r * H + i] * xv;
+            }
+            ref_gu[(size_t) t * FF + r] = swiglu_d(glu, g * (double) sc[0], u * (double) sc[1]);
+        }
+        for (int64_t r = 0; r < H; ++r) {
+            double o = 0;
+            for (int64_t i = 0; i < HK; ++i) o += (double) D[(size_t) r * HK + i] * h[(size_t) t * HK + i];
+            if (nvfp4) o *= (double) sc[2];
+            ref_down[(size_t) t * H + r] = o;
+        }
+    }
+
+    const float* ap[MT];
+    const float* hp[MT];
+    for (int t = 0; t < MT; ++t) {
+        ap[t] = x.data() + (size_t) t * H;
+        hp[t] = h.data() + (size_t) t * HK;
+    }
+    auto gu = [&](int nt, float* const* ff, int r0, int r1) {
+        if (nvfp4) {
+            if (avx2) cpu::fp32_nvfp4_gu_rows_avx2(blob.data(), f.gu_row, f.up_off, (int) H, sc[0], sc[1], glu, ap, nt, ff, r0, r1);
+            else cpu::fp32_nvfp4_gu_rows_avx512(blob.data(), f.gu_row, f.up_off, (int) H, sc[0], sc[1], glu, ap, nt, ff, r0, r1);
+        } else {
+            if (avx2) cpu::fp32_fp8_b128_gu_rows_avx2(blob.data(), f.gu_row, f.up_off, (int) H, glu, ap, nt, ff, r0, r1);
+            else cpu::fp32_fp8_b128_gu_rows_avx512(blob.data(), f.gu_row, f.up_off, (int) H, glu, ap, nt, ff, r0, r1);
+        }
+    };
+    auto down = [&](int nt, float* const* out, int r0, int r1) {
+        if (nvfp4) {
+            if (avx2) cpu::fp32_nvfp4_down_rows_avx2(blob.data() + f.down_off, f.d_row, (int) HK, sc[2], hp, nt, out, r0, r1);
+            else cpu::fp32_nvfp4_down_rows_avx512(blob.data() + f.down_off, f.d_row, (int) HK, sc[2], hp, nt, out, r0, r1);
+        } else {
+            if (avx2) cpu::fp32_fp8_b128_down_rows_avx2(blob.data() + f.down_off, f.d_row, (int) HK, hp, nt, out, r0, r1);
+            else cpu::fp32_fp8_b128_down_rows_avx512(blob.data() + f.down_off, f.d_row, (int) HK, hp, nt, out, r0, r1);
+        }
+    };
+
+    // (1) both ISAs against the double-precision dequantize-and-accumulate reference (max abs and rel)
+    std::vector<float> gu_flat((size_t) MT * FF), down_flat((size_t) MT * H);
+    float* gu_p[MT];
+    float* dn_p[MT];
+    for (int t = 0; t < MT; ++t) {
+        gu_p[t] = gu_flat.data() + (size_t) t * FF;
+        dn_p[t] = down_flat.data() + (size_t) t * H;
+    }
+    gu(MT, gu_p, 0, (int) FF);
+    down(MT, dn_p, 0, (int) H);
+    const double gu_rel = rel_d(gu_flat, ref_gu), gu_max = maxabs_d(gu_flat, ref_gu);
+    const double dn_rel = rel_d(down_flat, ref_down), dn_max = maxabs_d(down_flat, ref_down);
+    const bool ref_ok = gu_rel < 1e-5 && dn_rel < 1e-5 && std::isfinite(gu_rel) && std::isfinite(dn_rel);
+    std::printf("          %-8s %-6s %-7s fp32-act double ref: gate/up rel %.2e maxabs %.3g  down rel %.2e maxabs %.3g  %s\n",
+                kind, isa, label, gu_rel, gu_max, dn_rel, dn_max, ref_ok ? "ok" : "FAIL");
+    int failures = ref_ok ? 0 : 1;
+
+    // (2) frozen pre-change output hashes (for the fixed default geometry case only)
+    if (frozen) {
+        const uint64_t h_gu = fnv1a_floats(gu_flat), h_dn = fnv1a_floats(down_flat);
+        const Fp32ActFrozenHash* want = nullptr;
+        for (const auto& c : kFp32ActFrozenHashes) {
+            if (std::strcmp(c.kind, kind) == 0 && std::strcmp(c.label, label) == 0 && c.avx2 == avx2) want = &c;
+        }
+        const bool ok = want != nullptr && want->gu == h_gu && want->down == h_dn;
+        std::printf("          %-8s %-6s frozen hashes: gate/up %016llx down %016llx  %s\n", kind, isa,
+                    (unsigned long long) h_gu, (unsigned long long) h_dn, ok ? "ok" : "FAIL");
+        if (!ok) ++failures;
+    }
+
+    // (3) width invariance: a token's output at T=1 must match its row of every T=1..9 call bitwise,
+    // including through row splits and the second chunk at T=9.
+    std::vector<float> f0((size_t) MT * FF), o0((size_t) MT * H);
+    std::vector<float> f1((size_t) MT * FF), o1((size_t) MT * H);
+    for (int t = 0; t < MT; ++t) {
+        float* fp[1] = {f0.data() + (size_t) t * FF};
+        float* op[1] = {o0.data() + (size_t) t * H};
+        const float* a1[1] = {ap[t]};
+        const float* h1[1] = {hp[t]};
+        if (nvfp4) {
+            if (avx2) {
+                cpu::fp32_nvfp4_gu_rows_avx2(blob.data(), f.gu_row, f.up_off, (int) H, sc[0], sc[1], glu, a1, 1, fp, 0, (int) FF);
+                cpu::fp32_nvfp4_down_rows_avx2(blob.data() + f.down_off, f.d_row, (int) HK, sc[2], h1, 1, op, 0, (int) H);
+            } else {
+                cpu::fp32_nvfp4_gu_rows_avx512(blob.data(), f.gu_row, f.up_off, (int) H, sc[0], sc[1], glu, a1, 1, fp, 0, (int) FF);
+                cpu::fp32_nvfp4_down_rows_avx512(blob.data() + f.down_off, f.d_row, (int) HK, sc[2], h1, 1, op, 0, (int) H);
+            }
+        } else {
+            if (avx2) {
+                cpu::fp32_fp8_b128_gu_rows_avx2(blob.data(), f.gu_row, f.up_off, (int) H, glu, a1, 1, fp, 0, (int) FF);
+                cpu::fp32_fp8_b128_down_rows_avx2(blob.data() + f.down_off, f.d_row, (int) HK, h1, 1, op, 0, (int) H);
+            } else {
+                cpu::fp32_fp8_b128_gu_rows_avx512(blob.data(), f.gu_row, f.up_off, (int) H, glu, a1, 1, fp, 0, (int) FF);
+                cpu::fp32_fp8_b128_down_rows_avx512(blob.data() + f.down_off, f.d_row, (int) HK, h1, 1, op, 0, (int) H);
+            }
+        }
+    }
+    const int gu_split = FF > 1 ? (int) (FF / 2) : (int) FF;
+    const int dn_split = H > 1 ? (int) (H / 2) : (int) H;
     size_t diff = 0, total = 0;
     for (int nt = 1; nt <= MT; ++nt) {
-        for (int t = 0; t < MT; ++t) { std::fill(f1[t].begin(), f1[t].end(), -1.f); std::fill(o1[t].begin(), o1[t].end(), -1.f); }
-        new_gu(nt, pf1, 0, 7);   // two calls: a split row range
-        new_gu(nt, pf1, 7, (int) FF);
-        new_down(nt, po1, 0, 5);
-        new_down(nt, po1, 5, (int) H);
+        std::fill(f1.begin(), f1.end(), -123.0f);
+        std::fill(o1.begin(), o1.end(), -123.0f);
+        float* pf1[MT];
+        float* po1[MT];
         for (int t = 0; t < nt; ++t) {
-            diff += std::memcmp(f0[t].data(), f1[t].data(), FF * 4) != 0;
-            diff += std::memcmp(o0[t].data(), o1[t].data(), H * 4) != 0;
+            pf1[t] = f1.data() + (size_t) t * FF;
+            po1[t] = o1.data() + (size_t) t * H;
+        }
+        gu(nt, pf1, 0, gu_split);
+        if (gu_split < (int) FF) gu(nt, pf1, gu_split, (int) FF);
+        down(nt, po1, 0, dn_split);
+        if (dn_split < (int) H) down(nt, po1, dn_split, (int) H);
+        for (int t = 0; t < nt; ++t) {
+            diff += std::memcmp(f0.data() + (size_t) t * FF, f1.data() + (size_t) t * FF, (size_t) FF * 4) != 0;
+            diff += std::memcmp(o0.data() + (size_t) t * H, o1.data() + (size_t) t * H, (size_t) H * 4) != 0;
             total += 2;
         }
     }
-    std::printf("          nvfp4 %s fp32-act multi-token vs T=1: %zu token-rowsets, %zu differ  %s\n", isa, total, diff,
-                diff == 0 ? "bitwise ok" : "FAIL");
-    // microbench: one thread, the blob cache-resident across passes
-    const int it = 30;
-    std::string line = std::string("          bench: nvfp4 ") + isa + " fp32-act expert 1 thread:";
-    for (int nt : {1, 2, 4, 8}) {
-        auto t0 = std::chrono::steady_clock::now();
-        for (int i = 0; i < it; ++i) {
-            new_gu(nt, pf1, 0, (int) FF);
-            new_down(nt, po1, 0, (int) H);
+    std::printf("          %-8s %-6s fp32-act multi-token vs T=1: %zu token-rowsets, %zu differ  %s\n", kind, isa,
+                total, diff, diff == 0 ? "bitwise ok" : "FAIL");
+    if (diff) ++failures;
+
+    // (4) cache-resident single-thread microbench: one full gate/up + down expert pass per nt tokens
+    if (bench) {
+        const int it = 30;
+        std::string line = std::string("          bench: ") + kind + " " + isa + " fp32-act expert 1 thread:";
+        for (int nt : {1, 2, 4, 8}) {
+            auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < it; ++i) {
+                gu(nt, gu_p, 0, (int) FF);
+                down(nt, dn_p, 0, (int) H);
+            }
+            const double us1 = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / it;
+            char b[128];
+            std::snprintf(b, sizeof b, "  %dt %.0f us (%.1f GB/s)", nt, us1, (double) f.bytes / us1 * 1e-3);
+            line += b;
         }
-        const double us1 = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / it;
-        char b[128];
-        std::snprintf(b, sizeof b, "  %dt %.0f us (%.1f GB/s)", nt, us1, (double) f.bytes / us1 * 1e-3);
-        line += b;
+        std::printf("%s\n", line.c_str());
     }
-    std::printf("%s\n", line.c_str());
-    return diff == 0 ? 0 : 1;
+    return failures;
+}
+
+int check_fp32_act_edges(int type) {
+    constexpr int64_t EH = 512, EF = 256;
+    cpu::NativeFmt f;
+    std::string err;
+    if (!cpu::native_fmt(type, type, EH, EF, f, err, 8.f)) {
+        std::printf("          %s edge case: %s\n", ggml_type_name((ggml_type) type), err.c_str());
+        return 1;
+    }
+    std::vector<uint8_t> blob(f.bytes, 0);
+    uint64_t seq = 0x123456789abcdef0ULL;
+    auto next = [&]() {
+        seq += 0x9e3779b97f4a7c15ULL;
+        uint64_t z = seq;
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        return z ^ (z >> 31);
+    };
+    if (type == GGML_TYPE_NVFP4) {
+        static const uint8_t kScaleEdges[] = {0x00, 0x01, 0x07, 0x08, 0x0F, 0x10, 0x3F, 0x40,
+                                              0x7E, 0x7F, 0x80, 0x81, 0x87, 0x88, 0xFE, 0xFF};
+        auto fill = [&](uint8_t* dst, int rows, int cols) {
+            const size_t rb = (size_t) (cols / 64) * 36;
+            const int nb = cols / 64;
+            for (int r = 0; r < rows; ++r) {
+                for (int b = 0; b < nb; ++b) {
+                    uint8_t* blk = dst + (size_t) r * rb + (size_t) b * 36;
+                    for (int sb = 0; sb < 4; ++sb) blk[sb] = kScaleEdges[next() % (sizeof kScaleEdges)];
+                    for (int j = 0; j < 32; ++j) blk[4 + j] = (uint8_t) (next() & 0xFFu);
+                }
+            }
+        };
+        fill(blob.data(), (int) EF, (int) EH);
+        fill(blob.data() + f.up_off, (int) EF, (int) EH);
+        fill(blob.data() + f.down_off, (int) EH, (int) EF);
+        const float tail[4] = {0.75f, -1.25f, 0.5f, 0.f};
+        std::memcpy(blob.data() + f.bytes - f.tail, tail, sizeof tail);
+    } else {
+        static const float kBlockScales[] = {0.0f, -0.0f, 1e-30f, -1e-30f, 0.5f, -0.5f, 1.0f, -1.0f};
+        uint64_t byte_seq = 0;
+        auto fill = [&](uint8_t* dst, int rows, int cols) {
+            const size_t rb = (size_t) (cols / 128) * 132;
+            const int nb = cols / 128;
+            for (int r = 0; r < rows; ++r) {
+                for (int b = 0; b < nb; ++b) {
+                    uint8_t* blk = dst + (size_t) r * rb + (size_t) b * 132;
+                    const float d = kBlockScales[next() % (sizeof kBlockScales / sizeof(kBlockScales[0]))];
+                    std::memcpy(blk, &d, 4);
+                    for (int j = 0; j < 128; ++j) {
+                        blk[4 + j] = (uint8_t) ((byte_seq++ * 37u + 11u) & 0xFFu);
+                    }
+                }
+            }
+        };
+        fill(blob.data(), (int) EF, (int) EH);
+        fill(blob.data() + f.up_off, (int) EF, (int) EH);
+        fill(blob.data() + f.down_off, (int) EH, (int) EF);
+    }
+    int failures = 0;
+    failures += check_fp32_act_isa(f, blob, 0, false, false, true, "edge");
+    failures += check_fp32_act_isa(f, blob, 0, true, false, true, "edge");
+    return failures;
 }
 
 int check_nvfp4_cpu(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int seed, const std::string& label,
                     cudaStream_t s) {
     int failures = 0;
+    const int64_t H = f.n_embd, FF = f.n_ff;
     float sc[4];
     std::memcpy(sc, blob.data() + f.bytes - f.tail, sizeof sc);
     std::mt19937 rng(11 + seed);
@@ -779,8 +1049,11 @@ int check_nvfp4_cpu(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, i
                 label.c_str(), f.bytes, sc[0], sc[1], sc[2], e, ok ? "ok" : "FAIL");
     std::printf("          bench: cpu expert 1 token 1 thread %.0f us (%.2f GB/s of weights)\n", us,
                 (double) f.bytes / us * 1e-3);
-    failures += check_nvfp4_multi(f, blob, seed, false);
-    failures += check_nvfp4_multi(f, blob, seed, true);
+    const bool frozen = seed == 0 && label == "synthetic" && f.n_embd == 2560 && f.n_ff == 640 &&
+                        f.swiglu_limit == 0.f && f.gate_softcap == 0.f && f.up_softcap == 0.f && !f.gelu;
+    failures += check_fp32_act_isa(f, blob, seed, false, true, frozen, "synthetic");
+    failures += check_fp32_act_isa(f, blob, seed, true, true, frozen, "synthetic");
+    if (seed == 0 && label == "synthetic") failures += check_fp32_act_edges(GGML_TYPE_NVFP4);
     failures += gpu_nvfp4(f, blob, x, G, U, D, sc, ref, got, s);
     return failures + (ok ? 0 : 1);
 }
@@ -800,6 +1073,7 @@ int gpu_nvfp4(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, const s
               const std::vector<float>& ref, const std::vector<float>& got_c, cudaStream_t s) {
     namespace K = moengine::kernels;
     int failures = 0;
+    const int64_t H = f.n_embd, FF = f.n_ff;
     if (!K::native_expert_supported(f.gu_type, f.d_type, H, FF)) {
         std::printf("          gpu: NVFP4 is not a pair the GPU expert kernels take  FAIL\n");
         return 1;
