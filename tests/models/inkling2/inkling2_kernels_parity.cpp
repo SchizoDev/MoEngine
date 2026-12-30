@@ -522,7 +522,7 @@ void test_bf16_f32_gemv_batch(std::mt19937& rng) {
         std::vector<float> h_x(static_cast<size_t>(max_t) * s.n_in);
         std::vector<uint16_t> h_w(static_cast<size_t>(s.n_out) * s.n_in);
         for (auto& v : h_x) v = dist(rng);
-        for (auto& v : h_w) v = f32_to_bf16_h(dist(rng) * 0.25f);
+        for (auto& v : h_w) v = f32_to_bf16_u16(dist(rng) * 0.25f);
 
         DevBuf<float> d_x(h_x.size());
         DevBuf<uint16_t> d_w(h_w.size());
@@ -544,7 +544,7 @@ void test_bf16_f32_gemv_batch(std::mt19937& rng) {
             double acc = 0.0;
             for (int i = 0; i < s.n_in; ++i) {
                 acc += static_cast<double>(h_x[static_cast<size_t>(i)]) *
-                       static_cast<double>(bf16_to_f32_h(h_w[static_cast<size_t>(o) * s.n_in + i]));
+                       static_cast<double>(bf16_u16_to_f32(h_w[static_cast<size_t>(o) * s.n_in + i]));
             }
             fp64_ref[static_cast<size_t>(o)] = static_cast<float>(acc);
         }
