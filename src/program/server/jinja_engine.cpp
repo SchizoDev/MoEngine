@@ -448,7 +448,7 @@ std::string qwen4_as_text(const OJson& v) {
     return py_json_dumps(v);
 }
 
-std::string minja_to_json_str(const minja::Value& v, bool sort_keys, const std::string& item_sep,
+std::string minja_to_json_str(minja::Value v, bool sort_keys, const std::string& item_sep,
                               const std::string& kv_sep) {
     if (v.is_null()) return "null";
     if (v.is_boolean()) return v.get<bool>() ? "true" : "false";
