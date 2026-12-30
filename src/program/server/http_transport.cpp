@@ -502,13 +502,14 @@ void HttpServer::send_text(int fd, int status, const std::string& reason, const 
 }
 
 void HttpServer::send_error(int fd, int status, const std::string& reason, const std::string& type,
-                            const std::string& message, const std::string& cors_origin) {
+                            const std::string& message, const std::string& cors_origin,
+                            const std::string& extra_headers) {
     moengine::Json err_obj = moengine::Json::make_object({
         {"type", moengine::Json::make_string(type)},
         {"message", moengine::Json::make_string(message)},
     });
     moengine::Json root = moengine::Json::make_object({{"error", std::move(err_obj)}});
-    send_json(fd, status, reason, dump_json(root), cors_origin);
+    send_json(fd, status, reason, dump_json(root), cors_origin, extra_headers);
 }
 
 bool HttpServer::send_sse_headers(int fd, const std::string& cors_origin) {

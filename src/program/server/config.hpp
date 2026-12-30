@@ -57,6 +57,7 @@ struct ServeConfig {
     int max_queued = 64;
     bool max_queued_given = false;
     int startup_timeout_ms = 300000;
+    int swap_drain_timeout_ms = 10000;  // bounded drain wait before refusing model swap (Issue #16)
     double ram_utilization = 0.0;   // 0 = unset; (0, 1] auto-computes ram_floor_mib + model_cache_mib
     int64_t ram_floor_mib = 0;      // minimum free host RAM floor
     int64_t model_cache_mib = 0;    // RAM parking budget (0 = parking disabled)

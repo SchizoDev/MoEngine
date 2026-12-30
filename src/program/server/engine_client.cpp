@@ -659,8 +659,13 @@ EngineClient::ControlResult EngineClient::run_control_command(
     }
     {
         std::lock_guard<std::mutex> slk(sched_mu_);
-        if (active_ || admitting_ || active_slots_locked() > 0) {
-            out_err = verb + ": not while batch slots are decoding";
+        bool enc_busy = false;
+        {
+            std::lock_guard<std::mutex> elk(enc_mu_);
+            enc_busy = enc_pending_;
+        }
+        if (active_ || admitting_ || active_slots_locked() > 0 || enc_busy) {
+            out_err = verb + ": not while requests are active";
             return ControlResult::Busy;
         }
         std::lock_guard<std::mutex> clk(ctrl_mu_);
@@ -949,17 +954,42 @@ bool EngineClient::prepare_vision_prompt(DialectKind dialect, const std::vector<
     return true;
 }
 
-bool EngineClient::unload(std::string& out_err) {
+bool EngineClient::is_busy() const {
     {
         std::lock_guard<std::mutex> slk(sched_mu_);
-        if (active_ || admitting_ || active_slots_locked() > 0) {
-            out_err = "cannot unload while requests are running";
-            return false;
+        if (active_ || admitting_ || active_slots_locked() > 0 || !queue_.empty() || !bwait_queue_.empty()) {
+            return true;
         }
+    }
+    std::lock_guard<std::mutex> elk(enc_mu_);
+    return enc_pending_;
+}
+
+int64_t EngineClient::estimated_ram_mib() const {
+    const EngineInfo snap = info_snapshot();
+    int64_t bytes = 0;
+    if (snap.ram_experts_bytes > 0) bytes += snap.ram_experts_bytes;
+    if (snap.host_embedding_bytes > 0) bytes += snap.host_embedding_bytes;
+    if (snap.host_vision_bytes > 0) bytes += snap.host_vision_bytes;
+    if (snap.conv_bytes > 0) bytes += snap.conv_bytes;
+    int64_t mib = bytes >> 20;
+    if (snap.host_kv_used_mib > 0) mib += snap.host_kv_used_mib;
+    return mib;
+}
+
+bool EngineClient::unload(std::string& out_err) {
+    if (is_busy()) {
+        out_err = "cannot unload while requests are running";
+        return false;
     }
     unloaded_by_control_.store(true);
     stop();
     return true;
+}
+
+void EngineClient::force_unload() {
+    unloaded_by_control_.store(true);
+    stop();
 }
 
 bool EngineClient::reload(std::string& out_err) {

@@ -134,15 +134,22 @@ void HttpServer::handle_responses(int fd, const HttpRequest& req, const std::str
 
     std::string req_model;
     if (const moengine::Json* mv = body.get("model"); mv && mv->is_string()) req_model = mv->s;
-    EngineClient* target_eng = nullptr;
-    ResolvedModifier resolved_mod;
+    ModelLease model_lease;
     std::string aerr;
-    if (!router_->activate_model(req_model, target_eng, aerr, &resolved_mod) || !target_eng) {
+    if (!router_->acquire_model(req_model, model_lease, aerr) || !model_lease) {
         const bool not_found = aerr.find("not found") != std::string::npos;
-        send_error(fd, not_found ? 404 : 503, not_found ? "Not Found" : "Service Unavailable",
-                   not_found ? "not_found_error" : "server_error", aerr, cors);
+        const bool busy = aerr.find("is busy") != std::string::npos;
+        if (not_found) {
+            send_error(fd, 404, "Not Found", "not_found_error", aerr, cors);
+        } else if (busy) {
+            send_error(fd, 409, "Conflict", "conflict", aerr, cors, "Retry-After: 2\r\n");
+        } else {
+            send_error(fd, 503, "Service Unavailable", "server_error", aerr, cors);
+        }
         return;
     }
+    EngineClient* target_eng = model_lease.engine();
+    const ResolvedModifier& resolved_mod = model_lease.modifier();
 
     bool stream = false;
     if (const moengine::Json* sv = body.get("stream"); sv && sv->is_bool()) stream = sv->b;
@@ -582,18 +589,25 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req, const std::s
         }
     }
 
-    // Resolve & activate target model (may park outgoing model and wake/load incoming model).
+    // Resolve & acquire target model lease (may drain/park outgoing model and wake/load incoming model).
     std::string req_model;
     if (const moengine::Json* mv = body.get("model"); mv && mv->is_string()) req_model = mv->s;
-    EngineClient* target_eng = nullptr;
-    ResolvedModifier resolved_mod;
+    ModelLease model_lease;
     std::string aerr;
-    if (!router_->activate_model(req_model, target_eng, aerr, &resolved_mod) || !target_eng) {
+    if (!router_->acquire_model(req_model, model_lease, aerr) || !model_lease) {
         const bool not_found = aerr.find("not found") != std::string::npos;
-        send_error(fd, not_found ? 404 : 503, not_found ? "Not Found" : "Service Unavailable",
-                   not_found ? "not_found_error" : "server_error", aerr, cors);
+        const bool busy = aerr.find("is busy") != std::string::npos;
+        if (not_found) {
+            send_error(fd, 404, "Not Found", "not_found_error", aerr, cors);
+        } else if (busy) {
+            send_error(fd, 409, "Conflict", "conflict", aerr, cors, "Retry-After: 2\r\n");
+        } else {
+            send_error(fd, 503, "Service Unavailable", "server_error", aerr, cors);
+        }
         return;
     }
+    EngineClient* target_eng = model_lease.engine();
+    const ResolvedModifier& resolved_mod = model_lease.modifier();
 
     SamplingConfig samp;
     samp.max_tokens = 256;
