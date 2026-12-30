@@ -17,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -353,6 +354,8 @@ struct SessionState {
     cudaGraphExec_t tree_wg[2][kWindow + 1] = {}; // same for UBTree tree-verify windows
     int64_t wg_dma_prefix[2][kWindow + 1] = {};  // bucketed host-KV DMA prefix captured into wg (0..host_stage_cap)
     int64_t tree_wg_dma_prefix[2][kWindow + 1] = {};
+    std::unordered_map<int64_t, cudaGraphExec_t> wg_by_dma[2][kWindow + 1];      // cached per-bucket graphs (R8-22)
+    std::unordered_map<int64_t, cudaGraphExec_t> tree_wg_by_dma[2][kWindow + 1];
     cudaGraphExec_t bd_wg[2] = {};               // single-session block_draft graph ([0] linear, [1] UBTree)
     cudaGraphExec_t bctx_wg[kWindow + 1] = {};   // block_ctx_window graph per row count n
     cudaGraphExec_t mtp_wg[kWindow] = {};        // the drafter chain's step k (one row), captured on its first run

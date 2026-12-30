@@ -1,4 +1,5 @@
 // src/dense/lora.cpp - Runtime LoRA adapter loader (PEFT .safetensors and GGUF LoRA binary) for dense::Model.
+#include "moengine/core/on_device.hpp"
 #include "moengine/dense/lora.hpp"
 #include "moengine/dense/model.hpp"
 #include "moengine/log.hpp"
@@ -14,7 +15,9 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <sstream>
+#include <unordered_map>
 
 namespace moengine::dense {
 
@@ -380,17 +383,36 @@ bool scan_lora_source(const std::string& path, std::vector<ParsedPair>& out, boo
             rec.slot = slot;
             rec.file_path = st_p.string();
             rec.from_gguf = false;
+            if (offs->a[0].n < 0 || offs->a[1].n < offs->a[0].n || sh->a[0].n <= 0 || sh->a[1].n <= 0) {
+                err = "invalid LoRA tensor bounds/shape in PEFT dir " + path;
+                return false;
+            }
+            const size_t esz = (dt == 0) ? 4u : 2u;
             const uint64_t o0 = static_cast<uint64_t>(offs->a[0].n);
             const uint64_t o1 = static_cast<uint64_t>(offs->a[1].n);
+            const uint64_t d0 = static_cast<uint64_t>(sh->a[0].n);
+            const uint64_t d1 = static_cast<uint64_t>(sh->a[1].n);
+            if (d0 * d1 * esz != o1 - o0) {
+                err = "LoRA tensor byte size mismatch in PEFT dir " + path;
+                return false;
+            }
             if (is_a) {
-                rec.rank = static_cast<int32_t>(sh->a[0].n);
-                rec.cols = static_cast<int64_t>(sh->a[1].n);
+                if (rec.b_bytes > 0 && rec.rank != static_cast<int32_t>(d0)) {
+                    err = "LoRA A/B rank mismatch in PEFT dir " + path;
+                    return false;
+                }
+                rec.rank = static_cast<int32_t>(d0);
+                rec.cols = static_cast<int64_t>(d1);
                 rec.a_dtype = dt;
                 rec.a_off = data_base + o0;
                 rec.a_bytes = o1 - o0;
             } else {
-                rec.rows = static_cast<int64_t>(sh->a[0].n);
-                rec.rank = static_cast<int32_t>(sh->a[1].n);
+                if (rec.a_bytes > 0 && rec.rank != static_cast<int32_t>(d1)) {
+                    err = "LoRA A/B rank mismatch in PEFT dir " + path;
+                    return false;
+                }
+                rec.rows = static_cast<int64_t>(d0);
+                rec.rank = static_cast<int32_t>(d1);
                 rec.b_dtype = dt;
                 rec.b_off = data_base + o0;
                 rec.b_bytes = o1 - o0;
@@ -434,6 +456,7 @@ bool scan_lora_source(const std::string& path, std::vector<ParsedPair>& out, boo
         uint32_t dt = 0;
         uint64_t off = 0;
     };
+    if (nt > (1ull << 20)) { err = "corrupt LoRA tensor count"; return false; }
     std::vector<RawT> raws;
     raws.reserve(static_cast<size_t>(nt));
     for (uint64_t i = 0; i < nt; ++i) {
@@ -449,7 +472,9 @@ bool scan_lora_source(const std::string& path, std::vector<ParsedPair>& out, boo
         if (!rd_u32(in, t.dt) || !rd_u64(in, t.off)) { err = "corrupt LoRA tensor tail"; return false; }
         raws.push_back(std::move(t));
     }
-    const uint64_t pos = static_cast<uint64_t>(in.tellg());
+    const std::streamoff tell_pos = in.tellg();
+    if (tell_pos < 0) { err = "corrupt LoRA stream position"; return false; }
+    const uint64_t pos = static_cast<uint64_t>(tell_pos);
     const uint64_t data_base = ((pos + alignment - 1) / alignment) * alignment;
 
     std::map<std::pair<int, int>, ParsedPair> by_key;
@@ -474,8 +499,16 @@ bool scan_lora_source(const std::string& path, std::vector<ParsedPair>& out, boo
         rec.slot = slot;
         rec.file_path = p.string();
         rec.from_gguf = true;
+        if (t.d0 <= 0 || t.d1 <= 0) {
+            err = "invalid LoRA tensor dims in " + path;
+            return false;
+        }
         if (is_a) {
             // GGUF lora_a dims = (cols, rank) -> row-major [rank, cols]
+            if (rec.b_bytes > 0 && rec.rank != static_cast<int32_t>(t.d1)) {
+                err = "LoRA A/B rank mismatch in " + path;
+                return false;
+            }
             rec.cols = t.d0;
             rec.rank = static_cast<int32_t>(t.d1);
             rec.a_dtype = t.dt;
@@ -483,6 +516,10 @@ bool scan_lora_source(const std::string& path, std::vector<ParsedPair>& out, boo
             rec.a_bytes = static_cast<uint64_t>(t.d0) * static_cast<uint64_t>(t.d1) * esz;
         } else {
             // GGUF lora_b dims = (rank, rows) -> row-major [rows, rank]
+            if (rec.a_bytes > 0 && rec.rank != static_cast<int32_t>(t.d0)) {
+                err = "LoRA A/B rank mismatch in " + path;
+                return false;
+            }
             rec.rank = static_cast<int32_t>(t.d0);
             rec.rows = t.d1;
             rec.b_dtype = t.dt;
@@ -500,13 +537,36 @@ bool scan_lora_source(const std::string& path, std::vector<ParsedPair>& out, boo
     return true;
 }
 
+std::mutex g_lora_dev_mu;
+std::unordered_map<const LoraOverlay*, int> g_lora_dev;
+
+int lora_get_dev(const LoraOverlay* self) {
+    const std::lock_guard<std::mutex> lk(g_lora_dev_mu);
+    auto it = g_lora_dev.find(self);
+    return it == g_lora_dev.end() ? -1 : it->second;
+}
+
+void lora_set_dev(const LoraOverlay* self, int dev) {
+    const std::lock_guard<std::mutex> lk(g_lora_dev_mu);
+    if (dev < 0) g_lora_dev.erase(self);
+    else g_lora_dev[self] = dev;
+}
+
 }  // namespace
 
 LoraOverlay::~LoraOverlay() { release(); }
 
 void LoraOverlay::release() {
-    if (d_slab_) { cudaFree(d_slab_); d_slab_ = nullptr; }
-    if (d_scratch_) { cudaFree(d_scratch_); d_scratch_ = nullptr; }
+    const int dev = lora_get_dev(this);
+    if (dev >= 0) {
+        const core::OnDevice on(dev);
+        if (d_slab_) { cudaFree(d_slab_); d_slab_ = nullptr; }
+        if (d_scratch_) { cudaFree(d_scratch_); d_scratch_ = nullptr; }
+    } else {
+        if (d_slab_) { cudaFree(d_slab_); d_slab_ = nullptr; }
+        if (d_scratch_) { cudaFree(d_scratch_); d_scratch_ = nullptr; }
+    }
+    lora_set_dev(this, -1);
     slab_bytes_ = 0;
     scratch_bytes_ = 0;
     max_rank_ = 0;
@@ -632,6 +692,10 @@ bool LoraOverlay::load(const std::string& path, float user_scale, const Geometry
         entries_.push_back(e);
     }
 
+    int dev = -1;
+    (void) cudaGetDevice(&dev);
+    lora_set_dev(this, dev);
+    const core::OnDevice on(dev);
     slab_bytes_ = total;
     scratch_bytes_ = (static_cast<size_t>(4096) * static_cast<size_t>(std::max<int32_t>(max_rank_, 64)) * sizeof(float) + 255u) & ~255u;
     if (cudaMalloc(&d_slab_, slab_bytes_) != cudaSuccess || cudaMalloc(&d_scratch_, scratch_bytes_) != cudaSuccess) {
@@ -657,13 +721,22 @@ void LoraOverlay::apply(const LoraWeight& lw, int64_t rows, int64_t cols, const 
 }
 
 bool LoraOverlay::sleep(std::string& /*err*/) {
-    if (d_slab_) { cudaFree(d_slab_); d_slab_ = nullptr; }
-    if (d_scratch_) { cudaFree(d_scratch_); d_scratch_ = nullptr; }
+    const int dev = lora_get_dev(this);
+    if (dev >= 0) {
+        const core::OnDevice on(dev);
+        if (d_slab_) { cudaFree(d_slab_); d_slab_ = nullptr; }
+        if (d_scratch_) { cudaFree(d_scratch_); d_scratch_ = nullptr; }
+    } else {
+        if (d_slab_) { cudaFree(d_slab_); d_slab_ = nullptr; }
+        if (d_scratch_) { cudaFree(d_scratch_); d_scratch_ = nullptr; }
+    }
     return true;
 }
 
 bool LoraOverlay::wake(Weights& w, std::string& err) {
     if (entries_.empty() || d_slab_ != nullptr) return true;
+    const int dev = lora_get_dev(this);
+    const core::OnDevice on(dev);
     if (cudaMalloc(&d_slab_, slab_bytes_) != cudaSuccess || cudaMalloc(&d_scratch_, scratch_bytes_) != cudaSuccess) {
         err = "CUDA malloc failed waking LoRA adapter";
         return false;

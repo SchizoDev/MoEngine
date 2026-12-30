@@ -825,6 +825,11 @@ bool load_dflash2_assistant(const std::string& dir, const MuseConfig& cfg, const
 }  // namespace
 
 MuseGlimmerModel::~MuseGlimmerModel() {
+    const int dev = device_;
+    if (dev >= 0) {
+        (void) cudaSetDevice(dev);
+        (void) cudaDeviceSynchronize();
+    }
     dense_.reset();
     if (plugin_vtable_ != nullptr && plugin_repo_ != nullptr) {
         plugin_vtable_->close(plugin_repo_);
@@ -839,7 +844,7 @@ MuseGlimmerModel::~MuseGlimmerModel() {
         host_embd_ = false;
     }
     if (dflash_arena_ != nullptr) {
-        cudaSetDevice(device_);
+        if (dev >= 0) (void) cudaSetDevice(dev);
         cudaFree(dflash_arena_);
         dflash_arena_ = nullptr;
     }
@@ -937,10 +942,12 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         else if (kv_opt == "fp16" || kv_opt == "f16") uniform_kv = 0;
         else if (kv_opt == "int8") uniform_kv = 1;
         else if (kv_opt == "nvfp4") uniform_kv = 2;
-        else if (kv_opt == "k8v5") uniform_kv = 3;
+        else if (kv_opt == "k8v5")
+            return {model::Status::Error, "muse_glimmer: --kv-cache-dtype 'k8v5' is unsupported (use bf16, fp16, int8, nvfp4, or hybrid)"};
         else return {model::Status::Error, "muse_glimmer: unsupported --kv-cache-dtype '" + kv_opt +
-                                          "' (use bf16, fp16, int8, nvfp4, k8v5, or opt-in hybrid)"};
+                                          "' (use bf16, fp16, int8, nvfp4, or opt-in hybrid)"};
     }
+    double rope_theta_seen = 0.0;
     for (int64_t i = 0; i < cfg.layers; ++i) {
         const std::string& lt = cfg.layer_types[(size_t) i];
         const bool sliding = lt == "sliding_attention";
@@ -948,6 +955,11 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             return {model::Status::Error, "muse_glimmer: unknown layer_types[" + std::to_string(i) + "] = '" + lt + "'"};
         const double theta = cfg.layer_rope_theta.empty() ? (sliding ? cfg.rope_theta : 0.0)
                                                           : cfg.layer_rope_theta[(size_t) i];
+        if (theta != 0.0) {
+            if (rope_theta_seen == 0.0) rope_theta_seen = theta;
+            else if (std::abs(theta - rope_theta_seen) > 1e-6 * std::max(1.0, rope_theta_seen))
+                return {model::Status::Error, "muse_glimmer: heterogeneous non-zero layer_rope_theta is unsupported"};
+        }
         g.attn_window[(size_t) i] = sliding ? (int) cfg.sliding_window : 0;
         g.no_rope[(size_t) i] = theta == 0.0;
         g.kv_formats[(size_t) i] = (uint8_t) (uniform_kv >= 0 ? uniform_kv : (sliding ? 4 : 2));
@@ -1096,6 +1108,8 @@ uint64_t MuseGlimmerModel::shed_dense(uint64_t bytes, std::string& err) {
         err = "muse_glimmer: weight slab is not VMM-backed";
         return 0;
     }
+    const core::OnDevice on(device_);
+    (void) cudaDeviceSynchronize();
     return weight_slab_.shed(bytes, err);
 }
 
@@ -1346,14 +1360,21 @@ model::Result MuseGlimmerModel::plan_plugin(const model::LoadRequest& req) {
         else if (kv_opt == "fp16" || kv_opt == "f16") uniform_kv = 0;
         else if (kv_opt == "int8") uniform_kv = 1;
         else if (kv_opt == "nvfp4") uniform_kv = 2;
-        else if (kv_opt == "k8v5") uniform_kv = 3;
+        else if (kv_opt == "k8v5")
+            return {model::Status::Error, "muse_glimmer: --kv-cache-dtype 'k8v5' is unsupported (use bf16, fp16, int8, nvfp4, or hybrid)"};
         else return {model::Status::Error, "muse_glimmer: unsupported --kv-cache-dtype '" + kv_opt + "'"};
     }
+    double rope_theta_seen = 0.0;
     for (int64_t i = 0; i < cfg.layers; ++i) {
         const std::string& lt = cfg.layer_types[(size_t) i];
         const bool sliding = lt == "sliding_attention";
         const double theta = cfg.layer_rope_theta.empty() ? (sliding ? cfg.rope_theta : 0.0)
                                                           : cfg.layer_rope_theta[(size_t) i];
+        if (theta != 0.0) {
+            if (rope_theta_seen == 0.0) rope_theta_seen = theta;
+            else if (std::abs(theta - rope_theta_seen) > 1e-6 * std::max(1.0, rope_theta_seen))
+                return {model::Status::Error, "muse_glimmer: heterogeneous non-zero layer_rope_theta is unsupported"};
+        }
         g.attn_window[(size_t) i] = sliding ? (int) cfg.sliding_window : 0;
         g.no_rope[(size_t) i] = theta == 0.0;
         g.kv_formats[(size_t) i] = (uint8_t) (uniform_kv >= 0 ? uniform_kv : (sliding ? 4 : 2));
@@ -1460,7 +1481,9 @@ model::Result MuseGlimmerModel::plan_plugin(const model::LoadRequest& req) {
         size_t lora_est = 0;
         if (!source_->lora_path.empty()) {
             std::string lerr;
-            (void) dense::LoraOverlay::estimate_vram_bytes(source_->lora_path, lora_est, lerr);
+            if (!dense::LoraOverlay::estimate_vram_bytes(source_->lora_path, lora_est, lerr)) {
+                return {model::Status::Error, "muse_glimmer: LoRA estimate failed: " + lerr};
+            }
         }
         const uint64_t reserve_b = (req.vram_reserve_mib > 0 ? (uint64_t) req.vram_reserve_mib << 20 : (512ull << 20)) +
                                    (4ull << 30) + lora_est + dflash_est;

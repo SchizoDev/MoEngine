@@ -473,7 +473,8 @@ bool prompt_split_read(Stage& L, Model& m, SessionState& st, const int32_t* toke
     const Geometry& g = m.g;
     const int T = kChunk, H = g.n_embd;
     constexpr int S = Stage::kSlots;
-    if (n <= 2 * T || st.mtp_kc != nullptr || pos + n > L.max_context) return false;
+    if (n <= 2 * T || st.mtp_kc != nullptr || pos + n > L.max_context ||
+        st.has_per_layer_host_kv || st.far_at < m.o.max_context) return false;
     const int l0 = L.lo;
     if (!m.ensure_chunk(err)) return false;
     const bool block = m.o.drafter == Drafter::Block;
@@ -1076,6 +1077,7 @@ bool split_chunk(Model& m, SessionState& st, const int32_t* tokens, const float*
 
 bool split_read(Model& m, SessionState& st, const int32_t* tokens, int n, int64_t pos, const std::function<void(int)>& progress,
                 const std::function<bool()>& stop, std::string& err) {
+    if (n <= 0) return true;
     if (m.split_model != nullptr && m.split_model->split) return chain_read(m, st, tokens, n, pos, progress, stop, err);
     Stage& L = *m.split;
     const Geometry& g = m.g;
@@ -1154,7 +1156,7 @@ bool split_read(Model& m, SessionState& st, const int32_t* tokens, int n, int64_
     if (e == cudaSuccess && !stopped) {
         // the ring's chunks' features in order: the main card's part, then the projections of the second card's rows, as a
         // read on the main card makes them; their cells, so the ring ends as a read on one card leaves it
-        cudaStreamWaitEvent(ms, L.l_done[(chunks - 1) % S], 0);
+        if (chunks > 0) cudaStreamWaitEvent(ms, L.l_done[(chunks - 1) % S], 0);
         for (size_t j = 0; j < tail_pos.size(); ++j) {
             const int t = tail_rows[j];
             cudaMemcpyAsync(m.cs.bounds, t == T ? bnd : bnd + 2, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, ms);

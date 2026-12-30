@@ -344,10 +344,20 @@ public:
                 if (!s_chat.empty()) sections["tokenizer/chat_template.jinja"] = bytes_of(s_chat);
                 kv["tokenizer.ggml.model"] = st::meta_string("gpt2");
                 kv["tokenizer.ggml.pre"] = st::meta_string("muse");
-                if (plugins::read_plugin_metadata(vt, repo, "tokenizer.ggml.bos_token_id", s_bos, merr) && !s_bos.empty())
-                    kv["tokenizer.ggml.bos_token_id"] = st::meta_i32(std::strtoll(s_bos.c_str(), nullptr, 10));
-                if (plugins::read_plugin_metadata(vt, repo, "tokenizer.ggml.eos_token_id", s_eos, merr) && !s_eos.empty())
-                    kv["tokenizer.ggml.eos_token_id"] = st::meta_i32(std::strtoll(s_eos.c_str(), nullptr, 10));
+                auto parse_tok_id = [](const std::string& s, int32_t& out) -> bool {
+                    char* end = nullptr;
+                    const long long v = std::strtoll(s.c_str(), &end, 10);
+                    if (end == s.c_str() || *end != '\0' || v < 0 || v > INT32_MAX) return false;
+                    out = static_cast<int32_t>(v);
+                    return true;
+                };
+                int32_t tok_id = 0;
+                if (plugins::read_plugin_metadata(vt, repo, "tokenizer.ggml.bos_token_id", s_bos, merr) && !s_bos.empty() &&
+                    parse_tok_id(s_bos, tok_id))
+                    kv["tokenizer.ggml.bos_token_id"] = st::meta_i32(tok_id);
+                if (plugins::read_plugin_metadata(vt, repo, "tokenizer.ggml.eos_token_id", s_eos, merr) && !s_eos.empty() &&
+                    parse_tok_id(s_eos, tok_id))
+                    kv["tokenizer.ggml.eos_token_id"] = st::meta_i32(tok_id);
                 else
                     kv["tokenizer.ggml.eos_token_id"] = st::meta_i32(200001);
             }

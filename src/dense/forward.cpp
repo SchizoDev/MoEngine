@@ -1298,8 +1298,14 @@ void commit_window(Model& m, SessionState& st, int n, cudaStream_t s, bool conv_
     a.n_keep = st.n_keep;
     a.conv_only = conv_only ? 1 : 0;
     kernels::gdn_commit_layers(a, s, 64, n);
+    if (m.commit_n >= m.commit_ev.size()) {
+        cudaEvent_t ev = nullptr;
+        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess) {
+            m.commit_ev.push_back(ev);
+        }
+    }
     if (m.commit_n < m.commit_ev.size()) cudaEventRecord(m.commit_ev[m.commit_n++], s);
-    else cudaStreamSynchronize(s);   // (more commits than events between two windows: this one lands before the next)
+    else cudaStreamSynchronize(s);   // (fallback if event allocation fails)
 }
 
 namespace {
@@ -1438,25 +1444,26 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
                 for (int t = 0; t <= kWindow; ++t) {
                     if (st.wg[bi][t]) { cudaGraphExecDestroy(st.wg[bi][t]); st.wg[bi][t] = nullptr; }
                     st.wg_dma_prefix[bi][t] = -1;
+                    for (auto& kv : st.wg_by_dma[bi][t])
+                        if (kv.second) cudaGraphExecDestroy(kv.second);
+                    st.wg_by_dma[bi][t].clear();
                     if (st.tree_wg[bi][t]) { cudaGraphExecDestroy(st.tree_wg[bi][t]); st.tree_wg[bi][t] = nullptr; }
                     st.tree_wg_dma_prefix[bi][t] = -1;
+                    for (auto& kv : st.tree_wg_by_dma[bi][t])
+                        if (kv.second) cudaGraphExecDestroy(kv.second);
+                    st.tree_wg_by_dma[bi][t].clear();
                 }
             }
             st.plugin_epoch = cur_epoch;
         }
     }
     const int buf_idx = st.gdn != st.gdn_first ? 1 : 0;
-    cudaGraphExec_t& wg = (tree ? st.tree_wg : st.wg)[buf_idx][T];
-    int64_t& wg_pfx = (tree ? st.tree_wg_dma_prefix : st.wg_dma_prefix)[buf_idx][T];
     const int64_t dma_prefix = (m.has_host_kv_layers() && m.host_stage_cap > 0)
         ? host_dma_bucket_prefix(pos, m.host_stage_cap)
         : 0;
-    if (wg && wg_pfx != dma_prefix) {
-        cudaStreamSynchronize(s);
-        cudaGraphExecDestroy(wg);
-        wg = nullptr;
-        wg_pfx = -1;
-    }
+    auto& slot_map = (tree ? st.tree_wg_by_dma : st.wg_by_dma)[buf_idx][T];
+    cudaGraphExec_t& wg = dma_prefix > 0 ? slot_map[dma_prefix] : (tree ? st.tree_wg : st.wg)[buf_idx][T];
+    int64_t& wg_pfx = (tree ? st.tree_wg_dma_prefix : st.wg_dma_prefix)[buf_idx][T];
     if (wg) {
         if (const cudaError_t e = cudaGraphLaunch(wg, s); e != cudaSuccess) return cuda_fail("dense window graph", e);
         return cuda_ok("dense window", err);
@@ -1478,10 +1485,11 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
     if (ei != cudaSuccess) {
         if (graph) cudaGraphDestroy(graph);
         wg = nullptr;
-        wg_pfx = -1;
+        if (dma_prefix > 0) slot_map.erase(dma_prefix);
+        else wg_pfx = -1;
         return cuda_fail("dense window capture", ei);
     }
-    wg_pfx = dma_prefix;
+    if (dma_prefix == 0) wg_pfx = 0;
     cudaGraphDestroy(graph);
     if (split) {
         if (const cudaError_t e = cudaGraphLaunch(wg, s); e != cudaSuccess) return cuda_fail("dense window graph", e);
@@ -2289,6 +2297,33 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
     }
     };
     if (can_capture) {
+        if (m.plugin_exec) {
+            const uint64_t cur_epoch = m.plugin_exec->state_epoch();
+            if (sts[0]->plugin_epoch != cur_epoch) {
+                cudaStreamSynchronize(s);
+                for (int k = 0; k < 2; ++k) {
+                    if (sts[0]->bd_wg[k]) {
+                        cudaGraphExecDestroy(sts[0]->bd_wg[k]);
+                        sts[0]->bd_wg[k] = nullptr;
+                    }
+                }
+                for (int bi = 0; bi < 2; ++bi) {
+                    for (int t = 0; t <= kWindow; ++t) {
+                        if (sts[0]->wg[bi][t]) { cudaGraphExecDestroy(sts[0]->wg[bi][t]); sts[0]->wg[bi][t] = nullptr; }
+                        sts[0]->wg_dma_prefix[bi][t] = -1;
+                        for (auto& kv : sts[0]->wg_by_dma[bi][t])
+                            if (kv.second) cudaGraphExecDestroy(kv.second);
+                        sts[0]->wg_by_dma[bi][t].clear();
+                        if (sts[0]->tree_wg[bi][t]) { cudaGraphExecDestroy(sts[0]->tree_wg[bi][t]); sts[0]->tree_wg[bi][t] = nullptr; }
+                        sts[0]->tree_wg_dma_prefix[bi][t] = -1;
+                        for (auto& kv : sts[0]->tree_wg_by_dma[bi][t])
+                            if (kv.second) cudaGraphExecDestroy(kv.second);
+                        sts[0]->tree_wg_by_dma[bi][t].clear();
+                    }
+                }
+                sts[0]->plugin_epoch = cur_epoch;
+            }
+        }
         cudaGraphExec_t& ge = sts[0]->bd_wg[use_tree0 ? 1 : 0];
         if (ge) {
             if (cudaGraphLaunch(ge, s) != cudaSuccess) return cuda_ok("block drafter graph", err) && false;
