@@ -1,6 +1,7 @@
 // src/models/inkling2/session_spec.cpp - InklingSession DSpark speculative drafting (mtp.safetensors).
 // Authored by Gemini (Antigravity); faithful to official vLLM Inkling2DSparkModel / Inkling2DSparkSpeculator.
 #include "models/inkling2/session_internal.hpp"
+#include "moengine/core/diag.hpp"
 #include "moengine/models/inkling2/dspark_kernels.hpp"
 
 namespace moengine::models::inkling2 {
