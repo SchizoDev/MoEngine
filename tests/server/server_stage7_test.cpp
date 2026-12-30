@@ -123,6 +123,78 @@ void test_minja_jinja_templates() {
           "minja renders binary `is sameas` / `is not sameas` tests");
     check(prompt == "t=True,f=True,zero=False,none=True,paren=True,rep=< |x|>,us=A,a,b,fmt=<hy:os>,js=\"ok\"",
           "sameas, replace, unique/sort(case_sensitive=true), str.format, and tojson(ensure_ascii=False) work");
+
+    // 4. Issue #2 regressions: Muse Glimmer template compatibility
+    //    (flat tool_calls, namespace tools, reasoning_effort=none/off -> low, subset tool_call_id naming,
+    //     missing content key, response_format forwarding, chat_template_kwargs forwarding)
+    {
+        TemplateContext gctx;
+        gctx.chat_template =
+            "{{ bos_token }}"
+            "effort={{ reasoning_effort }};"
+            "cutoff={{ cutoff_date }};"
+            "{% if response_format is defined and response_format.type == 'json_schema' %}rf={{ response_format.json_schema.schema | tojson }};{% endif %}"
+            "{% if tools %}{% for t in tools %}{% if t.type == 'namespace' %}ns={{ t.name }}:{% for m in t.tools %}{{ m.function.name }},{% endfor %}{% else %}fn={{ t.function.name }};{% endif %}{% endfor %}{% endif %}"
+            "{% for m in messages %}"
+            "{% if m.role == 'assistant' and m.tool_calls %}{% for tc in m.tool_calls %}call={{ tc.function.name }}({{ tc.function.arguments.x }});{% endfor %}{% endif %}"
+            "{% if m.role == 'tool' %}tool={{ m.name }}:{{ m.content }};{% endif %}"
+            "{% if m.role == 'user' %}u={{ m['content'] }};{% endif %}"
+            "{% endfor %}";
+
+        moengine::Json gmsgs, gtools, grf, gctk;
+        check(moengine::parse_json(
+                  R"([
+                    {"role":"user"},
+                    {"role":"assistant","tool_calls":[
+                        {"id":"c1","name":"fn_a","arguments":"{\"x\":1}"},
+                        {"id":"c2","name":"fn_b","arguments":"{\"x\":2}"}
+                    ]},
+                    {"role":"tool","tool_call_id":"c2","content":"res_b"}
+                  ])",
+                  gmsgs, jerr),
+              "parse Glimmer regression messages");
+        check(moengine::parse_json(
+                  R"([{"type":"namespace","name":"fs","tools":[{"name":"read","parameters":{"type":"object"}}]}])",
+                  gtools, jerr),
+              "parse Glimmer namespace tools");
+        check(moengine::parse_json(
+                  R"({"type":"json_schema","json_schema":{"name":"out","schema":{"type":"object","properties":{"ok":{"type":"boolean"}}}}})",
+                  grf, jerr),
+              "parse Glimmer response_format");
+        check(moengine::parse_json(
+                  R"({"enable_thinking":false,"cutoff_date":"2026-06-01"})",
+                  gctk, jerr),
+              "parse Glimmer chat_template_kwargs");
+
+        ChatPromptOptions gopts;
+        gopts.tools = &gtools;
+        gopts.response_format = &grf;
+        gopts.chat_template_kwargs = &gctk;
+        err.clear();
+        check(render_chat_prompt_exact(DialectKind::AddressedAtem, gctx, gmsgs, gopts, used, prompt, stops, err) && used,
+              "Glimmer regression template renders cleanly");
+        check(prompt.find("effort=low;") != std::string::npos, "chat_template_kwargs enable_thinking=false maps to effort=low");
+        check(prompt.find("cutoff=2026-06-01;") != std::string::npos, "chat_template_kwargs overrides cutoff_date");
+        check(prompt.find("rf={\"type\":\"object\"") != std::string::npos ||
+                  prompt.find("rf={\"properties\"") != std::string::npos,
+              "response_format json_schema forwarded into Jinja ctx");
+        check(prompt.find("ns=fs:read,") != std::string::npos, "namespace tool preserved without function re-wrap");
+        check(prompt.find("call=fn_a(1);call=fn_b(2);") != std::string::npos, "flat tool_calls wrapped to tc.function");
+        check(prompt.find("tool=fn_b:res_b;") != std::string::npos, "subset tool result resolved by tool_call_id (not positional fn_a)");
+
+        // reasoning_effort="none" and "off" must map to "low", not "xhigh"
+        ChatPromptOptions none_opts;
+        none_opts.reasoning_effort = "none";
+        check(render_chat_prompt_exact(DialectKind::AddressedAtem, gctx, gmsgs, none_opts, used, prompt, stops, err) &&
+                  prompt.find("effort=low;") != std::string::npos,
+              "AddressedAtem reasoning_effort=none maps to low");
+
+        // Invalid non-string/non-array/non-null content rejected with 400 error
+        moengine::Json bad_msgs;
+        check(moengine::parse_json(R"([{"role":"user","content":123}])", bad_msgs, jerr), "parse invalid content msg");
+        check(!render_chat_prompt_exact(DialectKind::AddressedAtem, gctx, bad_msgs, ChatPromptOptions{}, used, prompt, stops, err),
+              "invalid numeric message.content rejected cleanly");
+    }
 }
 
 void test_qwen4_protocol() {

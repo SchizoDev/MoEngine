@@ -102,6 +102,12 @@ bool validate_and_preprocess_messages(DialectKind dialect, const moengine::Json&
         }
         moengine::Json copy = m;
         const moengine::Json* content = copy.get("content");
+        if (!content) {
+            copy.members["content"] = moengine::Json::make_string("");
+        } else if (!content->is_null() && !content->is_string() && !content->is_array()) {
+            out_err = "message content must be a string, array of content parts, or null";
+            return false;
+        }
         if (content && content->is_array()) {
             moengine::Json clean_parts = moengine::Json::make_array();
             for (const moengine::Json& part : content->items) {
@@ -281,7 +287,9 @@ void reorder_tool_results_inplace(OJson& msgs) {
 }
 
 // Fill missing tool message `name` from preceding assistant tool_calls (required by AddressedAtem Jinja template).
+// Resolves by `tool_call_id` first (exact match even for partial/out-of-order tool results), then positional fallback.
 void name_tool_messages_for_atem(OJson& msgs) {
+    std::unordered_map<std::string, std::string> id_to_name;
     std::vector<std::string> pending;
     for (auto& m : msgs) {
         if (!m.is_object()) continue;
@@ -289,16 +297,43 @@ void name_tool_messages_for_atem(OJson& msgs) {
         if (role == "assistant" && m.contains("tool_calls") && m["tool_calls"].is_array()) {
             pending.clear();
             for (const auto& tc : m["tool_calls"]) {
-                if (tc.is_object() && tc.contains("function") && tc["function"].is_object() &&
+                if (!tc.is_object()) continue;
+                std::string fname;
+                if (tc.contains("function") && tc["function"].is_object() &&
                     tc["function"].contains("name") && tc["function"]["name"].is_string()) {
-                    pending.push_back(tc["function"]["name"].get<std::string>());
+                    fname = tc["function"]["name"].get<std::string>();
+                } else if (tc.contains("name") && tc["name"].is_string()) {
+                    fname = tc["name"].get<std::string>();
+                }
+                if (fname.empty()) continue;
+                pending.push_back(fname);
+                if (tc.contains("id") && !tc["id"].is_null()) {
+                    const std::string cid = tc["id"].is_string() ? tc["id"].get<std::string>() : tc["id"].dump();
+                    id_to_name[cid] = fname;
                 }
             }
         } else if (role == "tool") {
             const bool has_name = m.contains("name") && m["name"].is_string() && !m["name"].get<std::string>().empty();
-            if (!has_name && !pending.empty()) {
-                m["name"] = pending.front();
-                pending.erase(pending.begin());
+            if (!has_name) {
+                std::string resolved;
+                if (m.contains("tool_call_id") && !m["tool_call_id"].is_null()) {
+                    const std::string cid = m["tool_call_id"].is_string()
+                                                ? m["tool_call_id"].get<std::string>()
+                                                : m["tool_call_id"].dump();
+                    if (auto it = id_to_name.find(cid); it != id_to_name.end()) resolved = it->second;
+                }
+                if (resolved.empty() && m.contains("tool") && m["tool"].is_string() && !m["tool"].get<std::string>().empty()) {
+                    resolved = m["tool"].get<std::string>();
+                }
+                if (resolved.empty() && !pending.empty()) {
+                    resolved = pending.front();
+                    pending.erase(pending.begin());
+                } else if (!resolved.empty()) {
+                    if (auto pit = std::find(pending.begin(), pending.end(), resolved); pit != pending.end()) {
+                        pending.erase(pit);
+                    }
+                }
+                m["name"] = resolved.empty() ? "tool" : resolved;
             }
         } else {
             pending.clear();
@@ -306,7 +341,7 @@ void name_tool_messages_for_atem(OJson& msgs) {
     }
 }
 
-// Normalize tool_calls arguments to JSON objects (required by HF/vLLM Jinja templates).
+// Normalize tool_calls entries to `{type: "function", function: {name, arguments: {...}}}` (required by HF/vLLM/Glimmer Jinja templates).
 void normalize_tool_call_args_to_objects(OJson& msgs) {
     for (auto& m : msgs) {
         if (!m.is_object()) continue;
@@ -314,6 +349,9 @@ void normalize_tool_call_args_to_objects(OJson& msgs) {
         for (auto& tc : m["tool_calls"]) {
             if (!tc.is_object()) continue;
             auto fix = [](OJson& holder) {
+                if (!holder.contains("name") || !holder["name"].is_string()) {
+                    holder["name"] = "";
+                }
                 if (!holder.contains("arguments") || holder["arguments"].is_null()) {
                     holder["arguments"] = OJson::object();
                 } else if (holder["arguments"].is_string()) {
@@ -333,8 +371,14 @@ void normalize_tool_call_args_to_objects(OJson& msgs) {
                     holder["arguments"] = OJson::object();
                 }
             };
-            if (tc.contains("function") && tc["function"].is_object()) fix(tc["function"]);
-            else fix(tc);
+            if (!tc.contains("function") || !tc["function"].is_object()) {
+                OJson fn = OJson::object();
+                if (tc.contains("name")) fn["name"] = tc["name"];
+                if (tc.contains("arguments")) fn["arguments"] = tc["arguments"];
+                tc["type"] = "function";
+                tc["function"] = std::move(fn);
+            }
+            fix(tc["function"]);
         }
     }
 }
@@ -784,18 +828,38 @@ bool render_chat_prompt_exact(DialectKind dialect, const TemplateContext& ctx, c
     OJson ctx_obj = OJson::object();
     ctx_obj["add_generation_prompt"] = true;
     if (!tools_json.is_null()) ctx_obj["tools"] = std::move(tools_json);
+    if (opts.response_format && opts.response_format->is_object()) {
+        ctx_obj["response_format"] = to_nlohmann(*opts.response_format);
+    }
     if (!ctx.bos_token.empty()) ctx_obj["bos_token"] = ctx.bos_token;
     if (!ctx.eos_token.empty()) ctx_obj["eos_token"] = ctx.eos_token;
 
-    const std::string effort_lo = to_lower_copy(trim_copy(opts.reasoning_effort));
-    const bool thinking_off = (opts.has_enable_thinking && !opts.enable_thinking) ||
+    bool has_et = opts.has_enable_thinking;
+    bool et_val = opts.enable_thinking;
+    std::string effort_raw = opts.reasoning_effort;
+    if (opts.chat_template_kwargs && opts.chat_template_kwargs->is_object()) {
+        if (!has_et) {
+            if (const moengine::Json* ket = opts.chat_template_kwargs->get("enable_thinking"); ket && ket->is_bool()) {
+                has_et = true;
+                et_val = ket->b;
+            }
+        }
+        if (effort_raw.empty()) {
+            if (const moengine::Json* kre = opts.chat_template_kwargs->get("reasoning_effort"); kre && kre->is_string()) {
+                effort_raw = kre->s;
+            }
+        }
+    }
+
+    const std::string effort_lo = to_lower_copy(trim_copy(effort_raw));
+    const bool thinking_off = (has_et && !et_val) ||
                               effort_lo == "none" || effort_lo == "no_think" || effort_lo == "off" ||
                               effort_lo == "disabled" || effort_lo == "false";
 
     if (dialect == DialectKind::AddressedAtem) {
         name_tool_messages_for_atem(msgs);
         std::string eff = "xhigh";
-        if (effort_lo == "low" || effort_lo == "minimal" || (opts.has_enable_thinking && !opts.enable_thinking && effort_lo.empty())) {
+        if (thinking_off || effort_lo == "low" || effort_lo == "minimal") {
             eff = "low";
         } else if (effort_lo == "medium") {
             eff = "medium";
@@ -812,8 +876,17 @@ bool render_chat_prompt_exact(DialectKind dialect, const TemplateContext& ctx, c
         ctx_obj["reasoning_effort"] = thinking_off ? "no_think" : "high";
         ctx_obj["preserved_thinking"] = true;
     } else {
-        if (opts.has_enable_thinking) ctx_obj["enable_thinking"] = opts.enable_thinking;
+        if (has_et) ctx_obj["enable_thinking"] = et_val;
         if (!effort_lo.empty()) ctx_obj["reasoning_effort"] = effort_lo;
+    }
+
+    // Forward additional chat_template_kwargs (e.g. cutoff_date, current_date, preserved_thinking, deferred_render_mode)
+    // without allowing callers to clobber validated messages, tools, or normalized reasoning_effort.
+    if (opts.chat_template_kwargs && opts.chat_template_kwargs->is_object()) {
+        for (const auto& [k, v] : opts.chat_template_kwargs->members) {
+            if (k == "messages" || k == "tools" || k == "reasoning_effort" || k == "enable_thinking") continue;
+            ctx_obj[k] = to_nlohmann(v);
+        }
     }
 
     ctx_obj["messages"] = std::move(msgs);

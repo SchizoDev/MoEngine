@@ -192,9 +192,23 @@ inline std::string normalize_args_json(const moengine::Json* arg_val) {
 }
 
 inline moengine::Json normalize_tool_obj(const moengine::Json& t) {
-    if (t.is_object() && t.get("type") && t.get("type")->is_string() && t.get("type")->s == "function" &&
-        t.get("function") && t.get("function")->is_object()) {
-        return t;
+    if (t.is_object() && t.get("type") && t.get("type")->is_string()) {
+        const std::string& tt = t.get("type")->s;
+        if (tt == "function" && t.get("function") && t.get("function")->is_object()) {
+            return t;
+        }
+        if (tt == "namespace") {
+            moengine::Json copy = t;
+            if (const moengine::Json* members = t.get("tools"); members && members->is_array()) {
+                moengine::Json norm_members = moengine::Json::make_array();
+                norm_members.items.reserve(members->items.size());
+                for (const auto& mt : members->items) {
+                    norm_members.items.push_back(normalize_tool_obj(mt));
+                }
+                copy.members["tools"] = std::move(norm_members);
+            }
+            return copy;
+        }
     }
     return moengine::Json::make_object({
         {"type", moengine::Json::make_string("function")},

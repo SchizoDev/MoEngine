@@ -187,6 +187,8 @@ void HttpServer::handle_responses(int fd, const HttpRequest& req, const std::str
     popts.image_dir = cfg_.image_dir;
     popts.tools = body.get("tools");
     popts.tool_choice = body.get("tool_choice");
+    popts.response_format = body.get("response_format");
+    popts.chat_template_kwargs = body.get("chat_template_kwargs");
     if (const moengine::Json* r = body.get("reasoning"); r && r->is_object()) {
         if (const moengine::Json* ef = r->get("effort"); ef && ef->is_string()) popts.reasoning_effort = ef->s;
     }
@@ -739,6 +741,8 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req, const std::s
         popts.image_dir = cfg_.image_dir;
         popts.tools = body.get("tools");
         popts.tool_choice = body.get("tool_choice");
+        popts.response_format = body.get("response_format");
+        popts.chat_template_kwargs = body.get("chat_template_kwargs");
         allow_tools = popts.tools && popts.tools->is_array() && !popts.tools->items.empty() &&
                       !(popts.tool_choice && popts.tool_choice->is_string() && popts.tool_choice->s == "none");
         if (const moengine::Json* re = body.get("reasoning_effort"); re && !re->is_null()) {
@@ -752,11 +756,16 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req, const std::s
             popts.has_enable_thinking = true;
             popts.enable_thinking = et->b;
             allow_thinking = et->b;
-        } else if (const moengine::Json* ctk = body.get("chat_template_kwargs"); ctk && ctk->is_object()) {
-            if (const moengine::Json* ket = ctk->get("enable_thinking"); ket && ket->is_bool()) {
+        } else if (popts.chat_template_kwargs && popts.chat_template_kwargs->is_object()) {
+            if (const moengine::Json* ket = popts.chat_template_kwargs->get("enable_thinking"); ket && ket->is_bool()) {
                 popts.has_enable_thinking = true;
                 popts.enable_thinking = ket->b;
                 allow_thinking = ket->b;
+            }
+            if (popts.reasoning_effort.empty()) {
+                if (const moengine::Json* kre = popts.chat_template_kwargs->get("reasoning_effort"); kre && kre->is_string()) {
+                    popts.reasoning_effort = kre->s;
+                }
             }
         }
         std::vector<std::string> dialect_stops;

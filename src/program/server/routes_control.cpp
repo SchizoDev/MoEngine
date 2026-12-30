@@ -151,10 +151,22 @@ void HttpServer::handle_apply_template(int fd, const HttpRequest& req, const std
     popts.image_dir = cfg_.image_dir;
     popts.tools = body.get("tools");
     popts.tool_choice = body.get("tool_choice");
+    popts.response_format = body.get("response_format");
+    popts.chat_template_kwargs = body.get("chat_template_kwargs");
     if (const moengine::Json* re = body.get("reasoning_effort"); re && re->is_string()) popts.reasoning_effort = re->s;
     if (const moengine::Json* et = body.get("enable_thinking"); et && et->is_bool()) {
         popts.has_enable_thinking = true;
         popts.enable_thinking = et->b;
+    } else if (popts.chat_template_kwargs && popts.chat_template_kwargs->is_object()) {
+        if (const moengine::Json* ket = popts.chat_template_kwargs->get("enable_thinking"); ket && ket->is_bool()) {
+            popts.has_enable_thinking = true;
+            popts.enable_thinking = ket->b;
+        }
+        if (popts.reasoning_effort.empty()) {
+            if (const moengine::Json* kre = popts.chat_template_kwargs->get("reasoning_effort"); kre && kre->is_string()) {
+                popts.reasoning_effort = kre->s;
+            }
+        }
     }
     std::string prompt;
     std::vector<std::string> stops;

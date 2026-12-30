@@ -29,8 +29,10 @@ struct ChatPromptOptions {
     bool has_enable_thinking = false;
     bool enable_thinking = true;
     std::string image_dir;
-    const moengine::Json* tools = nullptr;        // optional OpenAI `tools` array
-    const moengine::Json* tool_choice = nullptr;  // optional OpenAI `tool_choice`
+    const moengine::Json* tools = nullptr;                // optional OpenAI `tools` array
+    const moengine::Json* tool_choice = nullptr;          // optional OpenAI `tool_choice`
+    const moengine::Json* response_format = nullptr;      // optional OpenAI `response_format` object
+    const moengine::Json* chat_template_kwargs = nullptr; // optional vLLM/HF `chat_template_kwargs` object
 };
 
 /// Renders OpenAI `messages` (including `system`, `developer`, `user`, `assistant` + `tool_calls`/`reasoning_content`,
