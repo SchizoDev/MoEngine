@@ -169,6 +169,13 @@ void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream)
         default: prefill_flash::swiglu_interleaved(gu, h16, n, stream);
     }
 }
+void swiglu_split_bf16(const float* gu, uint16_t* h16, int64_t n, void* stream) {
+    switch (shape_index()) {
+        case kMoeShape: prefill_moe::swiglu_split_bf16(gu, h16, n, stream); break;
+        case kA3bShape: prefill_a3b::swiglu_split_bf16(gu, h16, n, stream); break;
+        default: prefill_flash::swiglu_split_bf16(gu, h16, n, stream);
+    }
+}
 void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream, int64_t width) {
     switch (shape_index()) {
         case kMoeShape: prefill_moe::swiglu_pair(g, u, h16, n, stream, width); break;

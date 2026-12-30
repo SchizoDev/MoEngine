@@ -136,12 +136,24 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
     // (a) the float reference
     const auto* tg = ggml_get_type_traits((ggml_type) f.gu_type);
     const auto* td = ggml_get_type_traits((ggml_type) f.d_type);
+    auto row_to_f32 = [](int type, const ggml_type_traits* tr, const uint8_t* src, float* dst, int64_t n) {
+        if (type == GGML_TYPE_BF16) {
+            for (int64_t i = 0; i < n; ++i) {
+                uint16_t raw = 0;
+                std::memcpy(&raw, src + (size_t) i * 2u, 2);
+                const uint32_t bits = (uint32_t) raw << 16;
+                std::memcpy(dst + i, &bits, 4);
+            }
+            return;
+        }
+        tr->to_float(src, dst, n);
+    };
     std::vector<float> G((size_t) FF * H), U((size_t) FF * H), D((size_t) H * FF);
     for (int64_t r = 0; r < FF; ++r) {
-        tg->to_float(blob.data() + r * f.gu_row, G.data() + r * H, H);
-        tg->to_float(blob.data() + f.up_off + r * f.gu_row, U.data() + r * H, H);
+        row_to_f32(f.gu_type, tg, blob.data() + r * f.gu_row, G.data() + r * H, H);
+        row_to_f32(f.up_type, tg, blob.data() + f.up_off + r * f.gu_row, U.data() + r * H, H);
     }
-    for (int64_t r = 0; r < H; ++r) td->to_float(blob.data() + f.down_off + r * f.d_row, D.data() + r * FF, FF);
+    for (int64_t r = 0; r < H; ++r) row_to_f32(f.d_type, td, blob.data() + f.down_off + r * f.d_row, D.data() + r * FF, FF);
     std::mt19937 rng(11 + seed);
     std::normal_distribution<float> nd(0.f, 1.f);
     std::vector<float> x((size_t) NT * H);
@@ -487,14 +499,20 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
                 {(const uint8_t*) dblob + f.down_off, f.d_type, &D}};
             for (const auto& m : mats) {
                 moengine::kernels::iq_dequant_f32(m.type, m.src, FF * H, dq, s);
-                moengine::kernels::iq_dequant_f16(m.type, m.src, FF * H, dh, s);
+                if (m.type != GGML_TYPE_BF16) {
+                    moengine::kernels::iq_dequant_f16(m.type, m.src, FF * H, dh, s);
+                }
                 cudaStreamSynchronize(s);
                 cudaMemcpy(got_dq.data(), dq, got_dq.size() * 4, cudaMemcpyDeviceToHost);
-                cudaMemcpy(got_h.data(), dh, got_h.size() * 2, cudaMemcpyDeviceToHost);
+                if (m.type != GGML_TYPE_BF16) {
+                    cudaMemcpy(got_h.data(), dh, got_h.size() * 2, cudaMemcpyDeviceToHost);
+                }
                 dq_err = (std::max)(dq_err, rel(got_dq, *m.want));
                 for (size_t i = 0; i < got_dq.size(); ++i) {
                     differ += std::memcmp(&got_dq[i], &(*m.want)[i], 4) != 0;
-                    h_differ += got_h[i] != ggml_fp32_to_fp16(got_dq[i]);
+                    if (m.type != GGML_TYPE_BF16) {
+                        h_differ += got_h[i] != ggml_fp32_to_fp16(got_dq[i]);
+                    }
                 }
             }
             // the gate matrix as an embedding table of FF rows of H values
@@ -571,6 +589,20 @@ std::vector<uint8_t> synthetic_blob(const cpu::NativeFmt& f, int seed) {
     std::normal_distribution<float> nd(0.f, 1.f);
     const int64_t H = f.n_embd, FF = f.n_ff;
     auto fill = [&](uint8_t* dst, size_t bytes, int type, int64_t rows, int64_t cols, uint16_t scale_bits) {
+        if (type == GGML_TYPE_BF16) {
+            auto* out16 = reinterpret_cast<uint16_t*>(dst);
+            for (int64_t r = 0; r < rows; ++r) {
+                const float scale = 0.02f * (0.5f + (float) (r % 7) / 7.0f);
+                for (int64_t c = 0; c < cols; ++c) {
+                    const float v = scale * nd(rng);
+                    uint32_t u = 0;
+                    std::memcpy(&u, &v, 4);
+                    u += 0x7FFFu + ((u >> 16) & 1u);
+                    out16[(size_t) (r * cols + c)] = (uint16_t) (u >> 16);
+                }
+            }
+            return;
+        }
         if (type == GGML_TYPE_FP8_B128) {
             const size_t nblk = bytes / sizeof(block_fp8_b128);
             auto* blk = reinterpret_cast<block_fp8_b128*>(dst);

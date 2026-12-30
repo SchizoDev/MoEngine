@@ -22,8 +22,17 @@ namespace st = moengine::safetensors;
 using Binding = moengine::models::qwen4exp::load::TensorBinding;
 
 uint64_t row_bytes_of(int64_t cols, int expert_type = kExpertNvfp4Type) {
+    if (expert_type == kExpertBf16Type) return (uint64_t) cols * 2ull;
     if (expert_type == kExpertFp8B128Type) return (uint64_t) ((cols + 127) / 128) * 132ull;
     return st::nvfp4_row_bytes(cols);
+}
+
+uint16_t f32_to_bf16_rne(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t) ((u >> 16) | 0x0040u);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return (uint16_t) (u >> 16);
 }
 
 struct Role {
@@ -76,8 +85,49 @@ bool pack_role(const SafetensorsSource& src, const Role& r, uint8_t* dst, float&
         return true;
     }
     if (r.kind == Role::Kind::Float) {
-        err = "direct_experts: BF16/F16/F32 routed experts cannot be silently quantized on load";
-        return false;
+        const uint64_t elems = (uint64_t) r.rows * (uint64_t) r.cols;
+        const uint64_t elem_bytes = r.weight->dtype == st::Dtype::F32 ? 4ull : 2ull;
+        const uint64_t raw_bytes = elems * elem_bytes;
+        uint64_t slice_off = 0;
+        if (r.fused_expert >= 0) {
+            const uint64_t per_expert_elems = (uint64_t) r.weight->shape[1] * (uint64_t) r.weight->shape[2];
+            slice_off = ((uint64_t) r.fused_expert * per_expert_elems + r.fused_elem_offset) * elem_bytes;
+        }
+        if (r.weight->dtype == st::Dtype::BF16) {
+            // Bit-exact direct copy into the BF16 expert arena (zero PTQ, zero float roundtrip).
+            if (r.fused_expert >= 0) {
+                if (!src.stream_slice(*r.weight, slice_off, raw_bytes, dst, err)) return false;
+            } else {
+                if (!src.stream_rows(*r.weight, 0, r.rows, dst, err)) return false;
+            }
+            tail = 1.0f;
+            return true;
+        }
+        std::vector<uint8_t> raw((size_t) raw_bytes);
+        if (r.fused_expert >= 0) {
+            if (!src.stream_slice(*r.weight, slice_off, raw_bytes, raw.data(), err)) return false;
+        } else {
+            if (!src.stream_rows(*r.weight, 0, r.rows, raw.data(), err)) return false;
+        }
+        auto* out16 = reinterpret_cast<uint16_t*>(dst);
+        if (r.weight->dtype == st::Dtype::F32) {
+            for (uint64_t i = 0; i < elems; ++i) {
+                float v = 0.0f;
+                std::memcpy(&v, raw.data() + i * 4, 4);
+                out16[i] = f32_to_bf16_rne(v);
+            }
+        } else if (r.weight->dtype == st::Dtype::F16) {
+            for (uint64_t i = 0; i < elems; ++i) {
+                uint16_t h = 0;
+                std::memcpy(&h, raw.data() + i * 2, 2);
+                out16[i] = f32_to_bf16_rne(kernels::f32_from_f16(h));
+            }
+        } else {
+            err = "direct_experts: unsupported floating-point expert dtype";
+            return false;
+        }
+        tail = 1.0f;
+        return true;
     }
     // block FP8 (128 x 128) -> bit-exact repack into block_fp8_b128 ({float d; uint8_t qs[128];}, 132 B per 128 values)
     const int64_t bm = (r.rows + 127) / 128, bn = (r.cols + 127) / 128;
@@ -111,10 +161,16 @@ int direct_expert_type_for_dir(const std::string& dir) {
     SafetensorsSource src;
     std::string err;
     if (!src.open_and_bind(dir, err)) return kExpertNvfp4Type;
-    // Probe across all layers (not just layer 0, which may be dense in hybrid checkpoints).
+    // Probe across all layers (not just layer 0, which may be dense in hybrid checkpoints), covering both
+    // per-expert 2-D tensors and fused 3-D tensors (`mlp.experts.gate_up_proj` / `down_proj`).
     for (const Binding& b : src.bindings()) {
-        if (b.is_scale || b.hf.role != TensorRole::LayerExpert) continue;
+        if (b.is_scale) continue;
+        if (b.hf.role != TensorRole::LayerExpert && b.hf.role != TensorRole::LayerExpertFused) continue;
         if (b.kind == st::ModuleWeightKind::Fp8Block128) return kExpertFp8B128Type;
+        if (b.kind == st::ModuleWeightKind::DenseBF16 || b.kind == st::ModuleWeightKind::DenseF16 ||
+            b.kind == st::ModuleWeightKind::DenseF32) {
+            return kExpertBf16Type;
+        }
         if (b.kind == st::ModuleWeightKind::Nvfp4) return kExpertNvfp4Type;
     }
     return kExpertNvfp4Type;
@@ -247,7 +303,14 @@ bool build_direct_experts(const SafetensorsSource& src, const DirectMeta& meta, 
                         return false;
                     }
                 }
-                if (role.rows % 128 || role.cols % 64) {
+                if (role.kind == Role::Kind::Float) {
+                    if (role.rows % 8 || role.cols % 64) {
+                        err = (role.weight ? role.weight->name : lp) + ": a BF16 expert matrix of " +
+                              std::to_string(role.rows) + " x " + std::to_string(role.cols) +
+                              " is not aligned to BF16 kernel widths";
+                        return false;
+                    }
+                } else if (role.rows % 128 || role.cols % 64) {
                     err = (role.weight ? role.weight->name : lp) + ": a matrix of " + std::to_string(role.rows) +
                           " x " + std::to_string(role.cols) + " is not whole NVFP4 blocks";
                     return false;
@@ -256,13 +319,11 @@ bool build_direct_experts(const SafetensorsSource& src, const DirectMeta& meta, 
             units.push_back(std::move(u));
         }
     }
-    if (fp8 && nvfp4) { err = "the checkpoint mixes NVFP4 and block FP8 experts in one model"; return false; }
-    if (bf16) {
-        err = "direct_experts: refusing on-the-fly BF16 -> NVFP4 weight quantization; "
-              "supply an official NVFP4 or block FP8 .safetensors checkpoint";
+    if ((int) fp8 + (int) nvfp4 + (int) bf16 > 1) {
+        err = "the checkpoint mixes NVFP4, block FP8, and BF16 experts in one model";
         return false;
     }
-    const int target_type = fp8 ? kExpertFp8B128Type : kExpertNvfp4Type;
+    const int target_type = fp8 ? kExpertFp8B128Type : bf16 ? kExpertBf16Type : kExpertNvfp4Type;
     const uint64_t blob = direct_expert_blob_bytes(meta, target_type);
     const uint64_t total = (uint64_t) meta.layers * (uint64_t) meta.experts * blob;
     if (arena == nullptr || arena_bytes < total) {

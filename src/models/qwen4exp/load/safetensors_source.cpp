@@ -377,6 +377,17 @@ bool SafetensorsSource::stream_rows(const TensorBinding& b, int64_t row0, int64_
     return st::stream_rows_dontneed(b.shard_path, from, row_bytes, row_bytes, (uint64_t) rows, dst, err);
 }
 
+bool SafetensorsSource::stream_slice(const TensorBinding& b, uint64_t byte_offset, uint64_t nbytes, void* dst,
+                                     std::string& err) const {
+    if (nbytes == 0) return true;
+    if (byte_offset > b.nbytes || nbytes > b.nbytes - byte_offset) {
+        err = "safetensors source: '" + b.name + "' slice [" + std::to_string(byte_offset) + ", +" +
+              std::to_string(nbytes) + ") exceeds tensor size " + std::to_string(b.nbytes);
+        return false;
+    }
+    return st::stream_tensor_dontneed(b.shard_path, b.file_offset + byte_offset, nbytes, dst, err);
+}
+
 std::string SafetensorsSource::summary() const {
     std::string s = "schema ";
     s += schema_name();

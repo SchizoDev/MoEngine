@@ -407,6 +407,13 @@ __global__ void swiglu_il_kernel(const float* __restrict__ gu, uint16_t* __restr
     const float g = gu[r * 2 * FF + 2 * k], u = gu[r * 2 * FF + 2 * k + 1];
     h16[i] = hf_sat(g / (1.0f + __expf(-g)) * u);
 }
+__global__ void swiglu_split_bf16_kernel(const float* __restrict__ gu, uint16_t* __restrict__ h16, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * FF) return;
+    const int64_t r = i / FF, k = i % FF;
+    const float g = gu[r * 2 * FF + k], u = gu[r * 2 * FF + FF + k];
+    h16[i] = bf(g / (1.0f + __expf(-g)) * u);
+}
 __global__ void swiglu_pair_kernel(const float* __restrict__ g, const float* __restrict__ u, uint16_t* __restrict__ h16,
                                    int64_t n) {   // n values
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -712,6 +719,11 @@ void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream)
     if (n <= 0) return;
     swiglu_il_kernel<<<blocks_for(n * FF), 256, 0, (cudaStream_t) stream>>>(gu, h16, n);
     check("swiglu_interleaved");
+}
+void swiglu_split_bf16(const float* gu, uint16_t* h16, int64_t n, void* stream) {
+    if (n <= 0) return;
+    swiglu_split_bf16_kernel<<<blocks_for(n * FF), 256, 0, (cudaStream_t) stream>>>(gu, h16, n);
+    check("swiglu_split_bf16");
 }
 void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream, int64_t width) {
     const int64_t values = n * (width > 0 ? width : (int64_t) FF);

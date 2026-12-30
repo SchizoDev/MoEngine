@@ -63,7 +63,10 @@ void Prefill::Run::Chunk::Experts::Group::prepare_products() {
             fp4::quantize_tokens(m.mixed, T, N, N, fp.a4x, fp.gsx, m.cs);
         }
     } else {
-        gather_rows16(m.mixed_h, m.src_dev, m.Xs, T * K, N, m.cs);
+        const bool bf16_l = lay.native && lay.fmt[(size_t) l].gu_type == GGML_TYPE_BF16 &&
+                            lay.fmt[(size_t) l].up_type == GGML_TYPE_BF16 &&
+                            lay.fmt[(size_t) l].d_type == GGML_TYPE_BF16;
+        gather_rows16(bf16_l ? m.mixed_bf : m.mixed_h, m.src_dev, m.Xs, T * K, N, m.cs);
     }
     // multi-GPU: the peer's share, enqueued before the primary's own experts so both cards work at once
 }

@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B (`qwen4exp`)
 
 > **Built-in model:** Qwen4-35B-A3B (`qwen4exp`) is served directly from official Hugging Face `.safetensors` checkpoint
-> directories with native BF16 KV cache, native FP8/NVFP4 kernels, and zero on-load weight PTQ. See
+> directories with native BF16 KV cache, native BF16/FP8/NVFP4 kernels, and zero on-load weight PTQ. See
 > [precision](../precision/qwen4-35b-a3b.md) for full 3-tier transform classifications.
 
 ## Checkpoint

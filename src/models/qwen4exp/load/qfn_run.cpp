@@ -57,16 +57,20 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             moengine::log::error("moengine generate", "%s", resolution.error.c_str());
             return 2;
         }
-        const int exp_type = load::direct_expert_type_for_dir(o.model);
-        direct_arena = std::make_unique<moengine::core::PinnedArena>(load::direct_expert_arena_bytes(probe, exp_type),
-                                                                   load::direct_expert_layer_bounds(probe, exp_type));
-        if (!direct_arena->valid())
-            return fatal_start_error("the expert arena could not be reserved (" +
-                                     std::to_string(load::direct_expert_arena_bytes(probe, exp_type)) + " B): " +
-                                     direct_arena->note);
         load::DirectOptions dopts;
-        dopts.expert_arena = (uint8_t*) direct_arena->data();
-        dopts.expert_arena_bytes = direct_arena->capacity;
+        if (!probe.dense()) {
+            const int exp_type = load::direct_expert_type_for_dir(o.model);
+            direct_arena = std::make_unique<moengine::core::PinnedArena>(load::direct_expert_arena_bytes(probe, exp_type),
+                                                                       load::direct_expert_layer_bounds(probe, exp_type));
+            if (!direct_arena->valid())
+                return fatal_start_error("the expert arena could not be reserved (" +
+                                         std::to_string(load::direct_expert_arena_bytes(probe, exp_type)) + " B): " +
+                                         direct_arena->note);
+            dopts.expert_arena = (uint8_t*) direct_arena->data();
+            dopts.expert_arena_bytes = direct_arena->capacity;
+        } else {
+            dopts.read_experts = false;
+        }
         dopts.threads = 6;
         if (o.ple_row_cache > 0) dopts.ple_cache_rows = (uint64_t) o.ple_row_cache;
         else dopts.ple_cache_rows = 0;   // --ple-row-cache 0 disables the decoded-row cache
@@ -471,10 +475,12 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                              ? "MXFP8 tensor cores"
                              : (f.gu_type == 47 && f.up_type == 47 && f.d_type == 47 && moengine::prefill::mxfp8::built())
                                    ? "FP8_B128 tensor cores"
-                                   : (moengine::prefill::mmq::fits(f.gu_type, 2 * f.n_ff) &&
-                                              moengine::prefill::mmq::fits(f.up_type, 2 * f.n_ff) &&
-                                              moengine::prefill::mmq::fits(f.d_type, f.n_embd)
-                                          ? "MMQ" : "dequant GEMM"));
+                                   : (f.gu_type == 30 && f.up_type == 30 && f.d_type == 30)
+                                         ? "BF16 tensor cores"
+                                         : (moengine::prefill::mmq::fits(f.gu_type, 2 * f.n_ff) &&
+                                                    moengine::prefill::mmq::fits(f.up_type, 2 * f.n_ff) &&
+                                                    moengine::prefill::mmq::fits(f.d_type, f.n_embd)
+                                                ? "MMQ" : "dequant GEMM"));
             l = e + 1;
         }
     }

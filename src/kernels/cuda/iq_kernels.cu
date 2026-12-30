@@ -3667,6 +3667,9 @@ void native_expert_act_rows(const cpu::NativeFmt& f, const float* x, int64_t row
 }
 
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type) noexcept {
+    if (gu_type == 30 && (up_type < 0 || up_type == 30) && d_type == 30) {
+        return n_embd > 0 && n_ff > 0 && (n_embd % 8) == 0 && (n_ff % 32) == 0;
+    }
     const int qg = gu_qk(gu_type), qd = d_qk(d_type);
     bool mix = up_type < 0 || up_type == gu_type;
     switch (gu_type * 100 + up_type) {
@@ -3945,6 +3948,38 @@ template<> struct SplitF32<47> {
     }
 };
 
+template<> struct SplitF32<30> {
+    struct W { float2 w[4]; };
+    static constexpr int kBlockElems = 8;
+    static constexpr int kCallsPerBlock = 1;
+    __device__ __forceinline__ static float2 dec_bf16x2(uint32_t v) {
+        return make_float2(__uint_as_float((v & 0xFFFFu) << 16), __uint_as_float(v & 0xFFFF0000u));
+    }
+    __device__ __forceinline__ static W load(const void* __restrict__ vbq, int kbx, int /*iqs*/) {
+        const uint4 raw = __ldg(reinterpret_cast<const uint4*>(vbq) + kbx);
+        W r;
+        r.w[0] = dec_bf16x2(raw.x);
+        r.w[1] = dec_bf16x2(raw.y);
+        r.w[2] = dec_bf16x2(raw.z);
+        r.w[3] = dec_bf16x2(raw.w);
+        return r;
+    }
+    __device__ __forceinline__ static float apply(const W& r, const float* __restrict__ x, int kbx, int /*iqs*/) {
+        const float* xp = x + (size_t) kbx * 8;
+        const float4 a0 = *reinterpret_cast<const float4*>(xp);
+        const float4 a1 = *reinterpret_cast<const float4*>(xp + 4);
+        float s0 = r.w[0].x * a0.x;
+        float s1 = r.w[0].y * a0.y;
+        float s2 = r.w[1].x * a0.z;
+        float s3 = r.w[1].y * a0.w;
+        s0 = fmaf(r.w[2].x, a1.x, s0);
+        s1 = fmaf(r.w[2].y, a1.y, s1);
+        s2 = fmaf(r.w[3].x, a1.z, s2);
+        s3 = fmaf(r.w[3].y, a1.w, s3);
+        return (s0 + s1) + (s2 + s3);
+    }
+};
+
 template<int kLanes>
 __device__ __forceinline__ float subwarp_sum(float v) {
 #pragma unroll
@@ -4128,6 +4163,9 @@ void grouped_fp32_impl(const NativeExpertLayout& L, const unsigned long long* gr
         if (L.gu_type == 40) {
             const dim3 ggu((unsigned) ((2 * Lh.n_ff + 15) / 16), (unsigned) gy);
             native_gu_fp32_kernel<40, 16><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, Lh, gate, up);
+        } else if (L.gu_type == 30) {
+            const dim3 ggu((unsigned) ((2 * Lh.n_ff + 7) / 8), (unsigned) gy);
+            native_gu_fp32_kernel<30, 32><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, Lh, gate, up);
         } else {
             const dim3 ggu((unsigned) ((2 * Lh.n_ff + 7) / 8), (unsigned) gy);
             native_gu_fp32_kernel<47, 32><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, Lh, gate, up);
@@ -4143,6 +4181,9 @@ void grouped_fp32_impl(const NativeExpertLayout& L, const unsigned long long* gr
     if (L.d_type == 40) {
         const dim3 gd((unsigned) ((L.n_embd + 31) / 32), (unsigned) gy);
         native_down_fp32_kernel<40, 8><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, h, L, (int) n_ffk, out);
+    } else if (L.d_type == 30) {
+        const dim3 gd((unsigned) ((L.n_embd + 15) / 16), (unsigned) gy);
+        native_down_fp32_kernel<30, 16><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, h, L, (int) n_ffk, out);
     } else {
         const dim3 gd((unsigned) ((L.n_embd + 7) / 8), (unsigned) gy);
         native_down_fp32_kernel<47, 32><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, h, L, (int) n_ffk, out);
@@ -4167,7 +4208,8 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
 #endif
     if (L.n_ff % 32 != 0) { moengine::log::error("moengine", "native_expert_grouped: n_ff %lld", (long long) L.n_ff); return; }
     if ((L.gu_type == 40 && L.up_type == 40 && L.d_type == 40) ||
-        (L.gu_type == 47 && L.up_type == 47 && L.d_type == 47)) {
+        (L.gu_type == 47 && L.up_type == 47 && L.d_type == 47) ||
+        (L.gu_type == 30 && L.up_type == 30 && L.d_type == 30)) {
         grouped_fp32_impl<ACT>(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
                                (const float*) x_q8_1, scratch, out, stream, grid_groups, limit);
         return;

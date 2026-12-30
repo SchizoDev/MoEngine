@@ -1560,6 +1560,8 @@ if(BUILD_TESTING)
   set_tests_properties(native_expert_parity_nvfp4 PROPERTIES TIMEOUT 120)
   moengine_gpu_test(NAME native_expert_parity_fp8_b128 COMMAND native_expert_parity --synthetic fp8_b128/fp8_b128)
   set_tests_properties(native_expert_parity_fp8_b128 PROPERTIES TIMEOUT 120)
+  moengine_gpu_test(NAME native_expert_parity_bf16 COMMAND native_expert_parity --synthetic bf16/bf16 bf16/bf16@2048:512)
+  set_tests_properties(native_expert_parity_bf16 PROPERTIES TIMEOUT 120)
 endif()
 # real-weight checks: test programs, not part of a release
 if(BUILD_TESTING)
