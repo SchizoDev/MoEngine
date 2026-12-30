@@ -436,9 +436,7 @@ bool ElasticExpertCache::shrink_by_bytes(uint64_t need_bytes, ElasticArray& back
     }
     active_slots_ = target;
     if (clock_hand_ >= active_slots_) clock_hand_ = active_slots_ > 0 ? clock_hand_ % active_slots_ : 0;
-    if (!backing.trim(static_cast<uint64_t>(active_slots_) * blob_bytes_)) {
-        return false;
-    }
+    backing.trim(static_cast<uint64_t>(active_slots_) * blob_bytes_);
     return true;
 }
 

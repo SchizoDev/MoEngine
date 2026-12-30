@@ -33,8 +33,8 @@ void register_builtin_plugins() {
     PluginRegistry& registry = builtin_plugin_registry();
     (void) registry;
 #if defined(MOENGINE_HAVE_BUILTIN_PLUGINS_INC)
-#define MOENGINE_BUILT_PLUGIN(name)                                                                         \
-    if (const FormatPluginVTable* vtable = moengine_format_plugin_##name(); vtable != nullptr) {            \
+#define MOENGINE_BUILT_PLUGIN(plugin_id)                                                                    \
+    if (const FormatPluginVTable* vtable = moengine_format_plugin_##plugin_id(); vtable != nullptr) {       \
         std::string err;                                                                                    \
         if (!registry.find(vtable->name)) registry.register_plugin(vtable, err);                            \
     }

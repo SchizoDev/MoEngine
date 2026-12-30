@@ -216,7 +216,8 @@ bool QfnEngine::slot_running_restored(int b, int64_t pos, const uint8_t* head, s
     const size_t row = idx_block > 0 && pos >= 0 ? (size_t) pos / (size_t) idx_block : 0;
     for (int64_t j = 0; z.dead > 0 && j < u.qsa_alloc; ++j) {
         const moengine::core::QsaState& st = u.qsa_states[u.qsa_ord0 + j];
-        if (st.idx_pooled == nullptr || st.idx_dead == nullptr || row >= (size_t) st.max_blocks) {
+        if (st.idx_pooled == nullptr || st.idx_dead == nullptr || st.idx_pooled_rows <= 0 ||
+            row >= (size_t) st.idx_pooled_rows) {
             e = "running state: indexer pooled buffer missing or row out of bounds";
             return false;
         }

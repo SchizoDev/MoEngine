@@ -12,9 +12,11 @@ namespace {
 
 using moengine::program::tokenizer::cpt_flag_table;
 using moengine::program::tokenizer::DecodedCp;
+using moengine::program::tokenizer::is_ascii_letter;
 using moengine::program::tokenizer::kLetter;
 using moengine::program::tokenizer::kMark;
 using moengine::program::tokenizer::kNumber;
+using moengine::program::tokenizer::kOutOfRange;
 using moengine::program::tokenizer::kPunctuation;
 using moengine::program::tokenizer::kSymbol;
 using moengine::program::tokenizer::kWhitespace;

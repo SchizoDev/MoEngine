@@ -26,7 +26,7 @@ inline void check_cuda(cudaError_t err, const char* what) {
     }
 }
 
-__device__ __forceinline__ uint32_t ld_global_cv_u32(const uint32_t* p) {
+__device__ __forceinline__ uint32_t ld_global_cv_u32(const volatile uint32_t* p) {
     uint32_t v;
     asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(v) : "l"(p));
     return v;
