@@ -228,7 +228,12 @@ void InklingSession::run_moe_layer(const LayerWeights& lw, const float* x_f32, f
     }
 
     // 3. Decode / small-batch path (T <= kMaxBatchRows): width-invariant grouped GPU MMVQ + CPU fallback on misses.
-    moengine::kernels::quantize_q8_1_rows(x_f32, T, H, moe_->d_x_q8_1, stream_);
+    // Type 40 (NVFP4) consumes raw FP32 activations directly (`grouped_fp32_impl`); type 46 (MXFP8) consumes Q8_1.
+    const void* gpu_act = static_cast<const void*>(x_f32);
+    if (lw.is_mxfp8) {
+        moengine::kernels::quantize_q8_1_rows(x_f32, T, H, moe_->d_x_q8_1, stream_);
+        gpu_act = moe_->d_x_q8_1;
+    }
     moengine::kernels::moe_plan(moe_->d_ids, T, K, E, d_layer_blobs, moe_->d_grp_ptr, moe_->d_grp_start,
                                 moe_->d_n_groups, moe_->d_ent_dst, moe_->d_ent_tok, stream_);
 
@@ -236,7 +241,7 @@ void InklingSession::run_moe_layer(const LayerWeights& lw, const float* x_f32, f
         lw.is_mxfp8 ? model_.gpu_mxfp8_layout() : model_.gpu_nvfp4_layout();
     moengine::kernels::native_expert_grouped(layout, moe_->d_grp_ptr, moe_->d_grp_start, moe_->d_n_groups,
                                              moe_->d_ent_dst, moe_->d_ent_tok, pairs, pairs,
-                                             moe_->d_x_q8_1, moe_->d_grouped_scratch, moe_->d_expert_y, stream_);
+                                             gpu_act, moe_->d_grouped_scratch, moe_->d_expert_y, stream_);
 
     if (!all_res) {
         // Hybrid CPU fallback for spilled experts (overlapped with GPU via d2h_ev_).
