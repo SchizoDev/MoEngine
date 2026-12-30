@@ -115,6 +115,8 @@ bool KvArena::map(int64_t cells, std::string& err) {
             const uint64_t have = at < a.contents.size() ? std::min<uint64_t>(end - at, a.contents.size() - at) : 0;
             if (cudaMemset(a.base + at, 0, (size_t) (end - at)) != cudaSuccess ||
                 (have > 0 && moengine::core::device_copy(a.base + at, a.contents.data() + at, (size_t) have, cudaMemcpyHostToDevice) != cudaSuccess)) {
+                (void) vmm::unmap(a.base + at, end - at, h);
+                a.extents.pop_back();
                 recount();
                 err = std::string("zeroing new KV pages failed: ") + cudaGetErrorString(cudaGetLastError());
                 return false;

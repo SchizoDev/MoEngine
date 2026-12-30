@@ -117,10 +117,11 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
         r0 += n;
     }
     if (do_ple && !ss_->ple.table->gather_batch(ple_rows, (size_t) R, h_ple_, err)) return false;
-    *(volatile uint32_t*) h_seq_ = 0;
-    *(volatile uint32_t*) h_flag_ = 0;
-    *(volatile uint32_t*) h_flagA_ = 0;
-    *(volatile uint32_t*) h_flagB_ = 0;
+    __atomic_store_n((uint32_t*) h_seq_, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n((uint32_t*) h_flag_, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n((uint32_t*) (h_flag_ + 8), 0u, __ATOMIC_RELEASE);
+    __atomic_store_n((uint32_t*) h_flagA_, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n((uint32_t*) h_flagB_, 0u, __ATOMIC_RELEASE);
     std::atomic_thread_fence(std::memory_order_seq_cst);
     last_t_ = R;
     last_nseg_ = S;

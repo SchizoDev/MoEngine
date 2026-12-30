@@ -389,6 +389,10 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
 }
 ConversationRestore conversation_snapshot_restore(const SavedConversation& image, SessionState& ss,
                                                    const ModelGeometry& g, const QsaState& draft, std::string& error) {
+    if (!image.stage_images.empty()) {
+        (void) fail(error, "a layer split's image restored as a single session");
+        return ConversationRestore::invalid;
+    }
     return conversation_snapshot_restore(image, ss, g, &draft, error);
 }
 } // namespace moengine::core

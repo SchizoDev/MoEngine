@@ -194,9 +194,9 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
         const cudaError_t le = cudaGraphLaunch(commit_exec_, cm_);
         decode_events().record(DecodeEvents::kCommitPost, cm_);
         if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
-        if (gs_split_ && gs_live_) {   // the peer's heads, on its stream behind its window
+        if (gs_split_ && gs_live_ && dm_ != nullptr && dm_->ps != nullptr) {   // the peer's heads, on its stream behind its window
             const OnDevice on(gs_dev_);
-            gs_ca_.n_keep = h_commit_;
+            gs_ca_.n_keep = m_commit_;
             moengine::kernels::gdn_commit_layers(gs_ca_, dm_->ps, kCommitBlocks);
         }
         // set_commit_async: no wait here - the next window's first node waits for the epoch (the host names it in

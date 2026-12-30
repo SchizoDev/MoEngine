@@ -61,11 +61,13 @@ __device__ __forceinline__ void route_row(const float* __restrict__ logits, int3
         values[i] = expf(values[i] - maximum);
         sum += values[i];
     }
-    const float reciprocal = 1.0f / warp_sum(sum);
+    const float denom = warp_sum(sum);
+    const bool valid_sum = isfinite(denom) && denom > 0.0f;
+    const float reciprocal = valid_sum ? 1.0f / denom : 0.0f;
 #pragma unroll
     for (int i = 0; i < REG; ++i) {
-        values[i] *= reciprocal;
-        if (__isnanf(values[i])) values[i] = -FLT_MAX;
+        values[i] = valid_sum ? values[i] * reciprocal : 0.0f;
+        if (__isnanf(values[i])) values[i] = 0.0f;
     }
     float selected = 0.0f, selected_sum = 0.0f;
     for (int rank = 0; rank < KT; ++rank) {

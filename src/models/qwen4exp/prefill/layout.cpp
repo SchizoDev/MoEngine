@@ -47,12 +47,10 @@ bool fused_ring() {
     // EVERY layer: fused_layout() shrinks the MoE buffers to the fused path's needs, so a layer the native kernels do
     // not cover would run MMQ in them at the full chunk and overflow them.  A pack with such a layer keeps MMQ's
     // buffers; its covered layers still take the fused kernels.
-    static const bool all = [&lay] {
-        for (const auto& f : lay.fmt)
-            if (!fused::native_supported(f.gu_type, f.d_type, f.up_type)) return false;
-        return !lay.fmt.empty();
-    }();
-    return all;
+    if (lay.fmt.empty()) return false;
+    for (const auto& f : lay.fmt)
+        if (!fused::native_supported(f.gu_type, f.d_type, f.up_type)) return false;
+    return true;
 }
 
 // the staging pool of a streamed session: every page of one layer (same sequence in init and bytes_needed)
@@ -126,13 +124,31 @@ const MmqPlan& mmq_plan() {
         static const MmqPlan unset;
         return unset;
     }
-    static const MmqPlan plan = [] {
+    const auto& sh = moengine::models::qwen4exp::active_shape();
+    struct PlanKey {
+        bool native = false;
+        int64_t n_layers = 0, n_expert = 0, fmt_size = 0, embd = 0, ff = 0;
+        int gt0 = 0, ut0 = 0, dt0 = 0;
+        bool operator==(const PlanKey& o) const {
+            return native == o.native && n_layers == o.n_layers && n_expert == o.n_expert &&
+                   fmt_size == o.fmt_size && embd == o.embd && ff == o.ff &&
+                   gt0 == o.gt0 && ut0 == o.ut0 && dt0 == o.dt0;
+        }
+    };
+    const int64_t cur_ff = el.native && !el.fmt.empty() ? el.fmt[0].n_ff : sh.ff;
+    const PlanKey key{el.native, el.n_layers, el.n_expert, (int64_t) el.fmt.size(), sh.embd, cur_ff,
+                      el.native && !el.fmt.empty() ? el.fmt[0].gu_type : 42,
+                      el.native && !el.fmt.empty() ? el.fmt[0].up_type : 42,
+                      el.native && !el.fmt.empty() ? el.fmt[0].d_type : 42};
+    static thread_local PlanKey cached_key{};
+    static thread_local bool cached_valid = false;
+    static thread_local MmqPlan plan;
+    if (!cached_valid || !(cached_key == key)) {
         MmqPlan p;
-        const auto& lay = moengine::kernels::cpu::expert_layout();
+        const auto& lay = el;
         // Prefill::peer_bytes calls mmq_plan() during cache sizing before sync_dims(g) updates N/FF.
-        const auto& sh = moengine::models::qwen4exp::active_shape();
         const int64_t plan_n = sh.embd;
-        const int64_t plan_ff = lay.native && !lay.fmt.empty() ? lay.fmt[0].n_ff : sh.ff;
+        const int64_t plan_ff = cur_ff;
         const bool on = mmq::built();
         const int64_t layers = lay.native ? (int64_t) lay.fmt.size() : lay.n_layers;
         p.layer.assign((size_t) std::max<int64_t>(layers, 0), 0);
@@ -170,8 +186,10 @@ const MmqPlan& mmq_plan() {
             p.gu_max = std::max(p.gu_max, mmq::gu_slot_bytes(gt, ut, plan_ff, plan_n));
             p.d_max = std::max(p.d_max, mmq::matrix_bytes(dt, plan_n, plan_ff));
         }
-        return p;
-    }();
+        plan = std::move(p);
+        cached_key = key;
+        cached_valid = true;
+    }
     return plan;
 }
 bool mx8_pack() {
@@ -196,14 +214,11 @@ struct MoeBufs { size_t gu, h, xq, hq; };
 // An NVFP4 pack's prompt experts run on the FP4 tensor cores: the activation planes, token scales and tile tables sit
 // in Xq (the layer's token planes) and Hq (H planes).
 bool fp4_pack() {
-    static const bool any = [] {
-        const auto& lay = moengine::kernels::cpu::expert_layout();
-        if (!lay.native) return false;
-        for (const auto& f : lay.fmt)
-            if (f.gu_type == GGML_TYPE_NVFP4 && f.d_type == GGML_TYPE_NVFP4 && f.tail != 0) return true;
-        return false;
-    }();
-    return any;
+    const auto& lay = moengine::kernels::cpu::expert_layout();
+    if (!lay.native) return false;
+    for (const auto& f : lay.fmt)
+        if (f.gu_type == GGML_TYPE_NVFP4 && f.d_type == GGML_TYPE_NVFP4 && f.tail != 0) return true;
+    return false;
 }
 size_t fp4_x_bytes(size_t tokens, int64_t /*ne*/) {
     return al256(fp4::token_bytes((int64_t) tokens, N)) + al256(tokens * sizeof(float));
@@ -214,17 +229,14 @@ size_t fp4_h_bytes(size_t rows) {
 }
 // Every layer's experts are NVFP4 on the FP4 path, so a chunk of FP4_MIN_TOKENS or more never runs MMQ.
 bool fp4_every_layer() {
-    static const bool all = [] {
-        const auto& lay = moengine::kernels::cpu::expert_layout();
-        const MmqPlan& mp = mmq_plan();
-        if (!lay.native || lay.fmt.empty() || !mp.any || mp.layer.size() < lay.fmt.size()) return false;
-        for (size_t l = 0; l < lay.fmt.size(); ++l)
-            if (!mp.layer[l] || lay.fmt[l].gu_type != GGML_TYPE_NVFP4 || lay.fmt[l].d_type != GGML_TYPE_NVFP4 ||
-                lay.fmt[l].tail == 0)
-                return false;
-        return true;
-    }();
-    return all;
+    const auto& lay = moengine::kernels::cpu::expert_layout();
+    const MmqPlan& mp = mmq_plan();
+    if (!lay.native || lay.fmt.empty() || !mp.any || mp.layer.size() < lay.fmt.size()) return false;
+    for (size_t l = 0; l < lay.fmt.size(); ++l)
+        if (!mp.layer[l] || lay.fmt[l].gu_type != GGML_TYPE_NVFP4 || lay.fmt[l].d_type != GGML_TYPE_NVFP4 ||
+            lay.fmt[l].tail == 0)
+            return false;
+    return true;
 }
 // GPU-grouped host-sync-free flat NVFP4 layout: holds BF16 H and FP4 H planes for all T * K rows (eliminating per-layer
 // cudaStreamSynchronize and CPU scatter while still shrinking total MoE scratch by removing unused GU & tiled Xq).

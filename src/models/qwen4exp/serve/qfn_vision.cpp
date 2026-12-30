@@ -28,6 +28,7 @@ bool QfnEngine::vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string&
     SlotVision& sv = vis_slot[(size_t) b];
     sv.imgs = std::move(imgs);
     const int64_t cells = mrope_cells();
+    if (cells <= 0) { e = "invalid mrope cell count"; return false; }
     const int ranges = (int) ((int64_t) mrope_host.size() / 3 / cells);
     if (!rows || sv.imgs.empty()) {   // the identity rows, shifted past the pictures; the range it leaves is the next read's
         int64_t shift = 0;
@@ -216,22 +217,34 @@ void QfnEngine::vis_detach() {
     if (vis_attached_tokens > 0) vis_enc.detach();
     vis_attached_tokens = 0;
     std::string e;
+    bool ok = true;
+    std::vector<std::pair<int32_t, int32_t>> queued;
+    std::vector<std::pair<int32_t, int32_t>> remaining;
     for (const auto& [i, slot] : p.lent) {
+        if (!ok) { remaining.emplace_back(i, slot); continue; }
         const uint8_t* b = srcp->blob(i / g.n_expert, i % g.n_expert);
         const int64_t nb = (int64_t) moengine::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
         if (b == nullptr || !p.cache->fill_slot_queued(slot, b, e, nb)) {
             moengine::log::error("moengine serve", "image encoder: refilling the expert cache failed: %s", e.c_str());
-            return;
+            remaining.emplace_back(i, slot);
+            ok = false;
+            continue;
         }
         host_res[(size_t) i] = slot;
+        queued.emplace_back(i, slot);
     }
-    if (!p.lent.empty() && !p.cache->sync_queued(e)) {
+    if (!queued.empty() && !p.cache->sync_queued(e)) {
         moengine::log::error("moengine serve", "image encoder: refilling the expert cache failed: %s", e.c_str());
-        return;
+        for (const auto& [i, slot] : queued) {
+            host_res[(size_t) i] = moengine::core::kNotResident;
+            remaining.emplace_back(i, slot);
+        }
     }
-    p.lent.clear();
-    p.lent_chunk = 0;
-    p.first_now = -1;   // the prompt path lays its buffers out again at its next loan
+    p.lent.swap(remaining);
+    if (p.lent.empty()) {
+        p.lent_chunk = 0;
+        p.first_now = -1;   // the prompt path lays its buffers out again at its next loan
+    }
     res_upload();
 }
 

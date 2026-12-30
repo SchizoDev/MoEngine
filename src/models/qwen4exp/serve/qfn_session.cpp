@@ -69,6 +69,7 @@ const int32_t* QfnSession::batch_draw(const moengine::model::BatchView& v, int i
 }
 
 Result QfnSession::decode_window(const moengine::model::DecodeRequest& r) {
+    if (r.n_tokens <= 0) return {Status::Error, "qwen4exp: decode_window called with non-positive token count"};
     QfnSession* self = this;
     std::string err;
     // a lone running slot takes the verifier's solo windows (captured graphs, no segment tables): faster than a batch window of one
@@ -236,12 +237,12 @@ Result QfnSession::copy_logits(int row, float* out) {
 Result QfnSession::resample_row(int row, const float* bias, int32_t& token) {
     if (solo_now()) {
         std::string err;
-        const std::vector<float> b(bias, bias + e_.n_vocab);
+        const std::vector<float> b = bias != nullptr ? std::vector<float>(bias, bias + e_.n_vocab) : std::vector<float>{};
         if (!e_.ver.resample_row(row, e_.solo_pos_, b, token, err)) return {Status::Error, err};
         return {};
     }
     if (row < 0 || row >= rows_) return {Status::Error, "qwen4exp: a draw outside the slot's window"};
-    const std::vector<float> b(bias, bias + e_.n_vocab);
+    const std::vector<float> b = bias != nullptr ? std::vector<float>(bias, bias + e_.n_vocab) : std::vector<float>{};
     std::string err;
     if (!e_.ver.resample_row(r0_ + row, pos0_, b, token, err)) return {Status::Error, err};
     e_.win_out[r0_ + row] = token;
