@@ -448,6 +448,43 @@ std::string qwen4_as_text(const OJson& v) {
     return py_json_dumps(v);
 }
 
+std::string minja_to_json_str(const minja::Value& v, bool sort_keys, const std::string& item_sep,
+                              const std::string& kv_sep) {
+    if (v.is_null()) return "null";
+    if (v.is_boolean()) return v.get<bool>() ? "true" : "false";
+    if (v.is_number_integer()) return std::to_string(v.get<int64_t>());
+    if (v.is_number_float()) {
+        return OJson(v.get<double>()).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+    }
+    if (v.is_string()) {
+        return OJson(v.get<std::string>()).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+    }
+    if (v.is_array()) {
+        std::string out = "[";
+        for (size_t i = 0; i < v.size(); ++i) {
+            if (i > 0) out += item_sep;
+            out += minja_to_json_str(v.at(i), sort_keys, item_sep, kv_sep);
+        }
+        out.push_back(']');
+        return out;
+    }
+    if (v.is_object()) {
+        std::vector<std::string> keys;
+        for (const auto& k : v.keys()) keys.push_back(k.get<std::string>());
+        if (sort_keys) std::sort(keys.begin(), keys.end());
+        std::string out = "{";
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (i > 0) out += item_sep;
+            out += OJson(keys[i]).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+            out += kv_sep;
+            out += minja_to_json_str(v.at(keys[i]), sort_keys, item_sep, kv_sep);
+        }
+        out.push_back('}');
+        return out;
+    }
+    return v.dump(-1, /* to_json= */ true);
+}
+
 }  // namespace
 
 void load_template_context_from_dir(const std::string& model_dir, TemplateContext& ctx) {
@@ -923,6 +960,29 @@ bool render_chat_prompt_exact(DialectKind dialect, const TemplateContext& ctx, c
     try {
         auto root = minja::Parser::parse(ctx.chat_template, {});
         auto mctx = minja::Context::make(minja::Value(ctx_obj));
+        mctx->set(
+            "tojson",
+            minja::simple_function("tojson", {"value", "indent", "ensure_ascii", "sort_keys", "separators"},
+                                   [](const std::shared_ptr<minja::Context>&, minja::Value& args) {
+                                       const int64_t indent = args.get<int64_t>("indent", -1);
+                                       const bool sort_keys = args.get<bool>("sort_keys", false);
+                                       bool has_seps = false;
+                                       std::string item_sep = ", ";
+                                       std::string kv_sep = ": ";
+                                       if (args.contains("separators")) {
+                                           const auto& seps = args.at("separators");
+                                           if (seps.is_array() && seps.size() == 2) {
+                                               item_sep = seps.at(0).get<std::string>();
+                                               kv_sep = seps.at(1).get<std::string>();
+                                               has_seps = true;
+                                           }
+                                       }
+                                       if (indent < 0 && (sort_keys || has_seps)) {
+                                           return minja::Value(
+                                               minja_to_json_str(args.at("value"), sort_keys, item_sep, kv_sep));
+                                       }
+                                       return minja::Value(args.at("value").dump(indent, /* to_json= */ true));
+                                   }));
         std::string rendered = root->render(mctx);
         if (dialect == DialectKind::AddressedAtem &&
             rendered.find("<|patch|>") != std::string::npos &&

@@ -166,8 +166,8 @@ void test_embed_and_attn_res(std::mt19937& rng) {
             for (int c = 0; c < D; ++c) {
                 double v = (s < n_stack)
                                ? bf16_u16_to_f32(h_stk[s][t * D + c])
-                               : static_cast<double>(round_bf16(bf16_u16_to_f32(h_last[t * D + c]) +
-                                                                bf16_u16_to_f32(h_add[t * D + c])));
+                               : (static_cast<double>(bf16_u16_to_f32(h_last[t * D + c])) +
+                                  static_cast<double>(bf16_u16_to_f32(h_add[t * D + c])));
                 srcs[s][c] = v;
                 ss += v * v;
             }

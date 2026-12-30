@@ -334,7 +334,7 @@ std::vector<model::ModelSession::CardExperts> InklingSession::experts_by_card() 
     const auto& c8 = model_.mxfp8_cache();
     const int64_t total = c4.total_experts() + c8.total_experts();
     const int64_t on_card = c4.resident_slots() + c8.resident_slots();
-    return {CardExperts{model_.device_id(), static_cast<uint64_t>(on_card), static_cast<uint64_t>(total)}};
+    return {CardExperts{model_.device_id(), on_card, static_cast<uint64_t>(total)}};
 }
 
 bool InklingSession::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
