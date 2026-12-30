@@ -1,7 +1,9 @@
 add_library(moengine_plugin_gguf STATIC gguf_plugin.cpp gguf_derive.cpp gguf_kernels.cu gguf_quant.cu)
 target_include_directories(moengine_plugin_gguf PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../include ${_gpu_include_directories})
 target_link_libraries(moengine_plugin_gguf PRIVATE warnings ${_gpu_runtime_target} ${_gpu_blas_target})
-target_compile_definitions(moengine_plugin_gguf PRIVATE MOENGINE_GGUF_HAS_CUDA=1)
+if(_gpu_runtime_target)
+  target_compile_definitions(moengine_plugin_gguf PRIVATE MOENGINE_GGUF_HAS_CUDA=1)
+endif()
 
 # Offline Unsloth Dynamic 3.0/3.1 recipe/header extractor and standalone GGUF exporter CLI.
 add_executable(moengine-gguf-pack gguf_pack_main.cpp)

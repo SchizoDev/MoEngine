@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 
 namespace moengine::model {
 
@@ -78,7 +79,7 @@ bool read_gpu_trace(const std::string& path, GpuTrace& t, std::string& err) {
     int64_t head[2];
     bool ok = std::fread(magic, 1, 8, f) == 8 && std::memcmp(magic, kMagic, 8) == 0 && std::fread(head, sizeof head[0], 2, f) == 2 &&
               head[0] > 0 && head[1] >= 0 && head[1] < (1 << 20);
-    if (ok) {
+    if (ok && (head[1] == 0 || (uint64_t) head[0] <= std::numeric_limits<size_t>::max() / (size_t) head[1])) {
         t.n_vocab = head[0];
         t.tokens.resize((size_t) head[1]);
         t.logits.resize((size_t) head[1] * (size_t) head[0]);

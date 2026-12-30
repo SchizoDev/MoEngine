@@ -68,6 +68,7 @@ bool read_scales_f32(const SafetensorsSource& src, const Binding& b, std::vector
 bool pack_role(const SafetensorsSource& src, const Role& r, uint8_t* dst, float& tail, int expert_type,
                std::string& err) {
     if (r.kind == Role::Kind::Nvfp4) {
+        if (r.scale == nullptr) { err = "an NVFP4 expert without its scale"; return false; }
         std::vector<uint8_t> codes((size_t) (r.rows * r.cols / 2)), scales((size_t) (r.rows * r.cols / st::kNvfp4Sub));
         if (!src.stream_rows(*r.weight, 0, r.rows, codes.data(), err)) return false;
         if (!src.stream_rows(*r.scale, 0, r.rows, scales.data(), err)) return false;

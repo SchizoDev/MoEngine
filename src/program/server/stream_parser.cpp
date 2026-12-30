@@ -830,7 +830,8 @@ void StreamParser::step_opensource_xml(bool eof, std::vector<StreamEvent>& out) 
             state_ = 0;
             continue;
         }
-        if (eof) {
+        static constexpr size_t kMaxParserBlockBytes = 4u << 20;
+        if (eof || buf_.size() > kMaxParserBlockBytes) {
             std::vector<ParsedToolCall> parsed;
             parse_opensource_xml_call_block(buf_, parsed, [this] { return next_call_id(); });
             for (auto& tc : parsed) out.push_back(StreamEvent{StreamEvent::Kind::ToolCall, {}, std::move(tc)});
@@ -982,7 +983,8 @@ void StreamParser::step_message_block(bool eof, std::vector<StreamEvent>& out) {
                 }
                 continue;
             }
-            if (eof) {
+            static constexpr size_t kMaxParserBlockBytes = 4u << 20;
+            if (eof || buf_.size() > kMaxParserBlockBytes) {
                 ParsedToolCall tc;
                 if (parse_message_block_tool_call(buf_, tc, [this] { return next_call_id(); })) {
                     out.push_back(StreamEvent{StreamEvent::Kind::ToolCall, {}, std::move(tc)});
@@ -1040,7 +1042,8 @@ void StreamParser::step_message_block(bool eof, std::vector<StreamEvent>& out) {
             }
             continue;
         }
-        if (eof) {
+        static constexpr size_t kMaxParserBlockBytes = 4u << 20;
+        if (eof || buf_.size() > kMaxParserBlockBytes) {
             emit(StreamEvent::Kind::Content, buf_);
             buf_.clear();
             state_ = 0;

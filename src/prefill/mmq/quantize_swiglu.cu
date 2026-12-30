@@ -23,7 +23,7 @@ static __device__ __forceinline__ float exact_swiglu_val(float g, float u, float
         g = fminf(g, limit);
         u = fminf(fmaxf(u, -limit), limit);
     }
-    const float h = g / (1.0f + expf(-g)) * u;
+    const float h = (g < -88.0f) ? 0.0f : (g / (1.0f + expf(-g)) * u);
     return has_tails ? h * sd : h;
 }
 

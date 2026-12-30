@@ -2,6 +2,7 @@
 #include "moengine/vision/video.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -42,13 +43,14 @@ std::vector<int64_t> sample_indices(int64_t total, double src_fps, const VideoOp
 Size fit_video(int frames, int w, int h, const VideoOptions& o) {
     if (frames <= 0 || w <= 0 || h <= 0 || o.max_tokens <= 0 || o.group_tokens <= 0) return {0, 0};
     constexpr int f = 32;
+    if (std::max((double) h, (double) w) / std::min((double) h, (double) w) > 200.0) return {0, 0};
     double hh = h, ww = w;
     if (h < f || w < f) {   // a frame under one merged token is scaled up first, aspect kept
         const double scale = std::max((double) f / h, (double) f / w);
+        if (h * scale > (double) INT_MAX || w * scale > (double) INT_MAX) return {0, 0};
         hh = (double) (int) (h * scale);
         ww = (double) (int) (w * scale);
     }
-    if (std::max(hh, ww) / std::min(hh, ww) > 200) return {0, 0};
     const int64_t max_px = (int64_t) o.max_tokens * 2048, min_px = o.min_volume;
     // the frame count rounded up to whole two-frame groups (a 1-frame clip pairs with itself)
     const int64_t t_bar = (int64_t) ((frames + 1) / 2) * 2;
@@ -146,9 +148,17 @@ bool parse_encv(const std::string& line, std::string& video, std::string& output
     std::vector<std::string> words;
     size_t at = 0;
     while ((at = line.find_first_not_of(' ', at)) != std::string::npos) {
-        const size_t end = std::min(line.find(' ', at), line.size());
-        words.push_back(line.substr(at, end - at));
-        at = end;
+        if (line[at] == '"' || line[at] == '\'') {
+            const char q = line[at++];
+            const size_t end = line.find(q, at);
+            if (end == std::string::npos) { err = "unterminated quoted path in ENCV"; return false; }
+            words.push_back(line.substr(at, end - at));
+            at = end + 1;
+        } else {
+            const size_t end = std::min(line.find(' ', at), line.size());
+            words.push_back(line.substr(at, end - at));
+            at = end;
+        }
     }
     if (words.size() < 3 || words[0] != "ENCV") { err = "expected: ENCV <video> <output> [fps=F] [max_frames=N] [max_tokens=N]"; return false; }
     video = words[1];
@@ -187,9 +197,10 @@ namespace {
 // FFmpeg build, no memory left).
 ff::AVBufferRef* nvdec_device(const Ffmpeg& F, int gpu, void* cuda_context, std::string& why) {
     static std::mutex m;
-    static std::map<int, ff::AVBufferRef*> devices;
+    static std::map<std::pair<int, void*>, ff::AVBufferRef*> devices;
     std::lock_guard<std::mutex> l(m);
-    if (auto it = devices.find(gpu); it != devices.end()) return it->second;
+    const std::pair<int, void*> key{gpu, cuda_context};
+    if (auto it = devices.find(key); it != devices.end()) return it->second;
     ff::AVBufferRef* d = nullptr;
     int r = 0;
     if (cuda_context != nullptr) {
@@ -209,7 +220,7 @@ ff::AVBufferRef* nvdec_device(const Ffmpeg& F, int gpu, void* cuda_context, std:
         why = "FFmpeg cannot open GPU " + std::to_string(gpu) + " for NVDEC: " + F.error_text(r);
         return nullptr;
     }
-    devices[gpu] = d;
+    devices[key] = d;
     return d;
 }
 
@@ -456,15 +467,19 @@ private:
         img.h = h;
         // swscale writes whole blocks of 16 pixels: when the width is not a multiple of 16, rows of w * 3 bytes either
         // lose their last pixels or overrun the buffer, so it writes rows that hold whole blocks and they are packed after
-        const int stride = ((w + 15) & ~15) * 3;
-        img.rgb.resize((size_t) stride * h);
+        if (w <= 0 || h <= 0 || w > INT_MAX - 15) return "FFmpeg returned invalid frame dimensions";
+        const int64_t stride64 = (((int64_t) w + 15) & ~15LL) * 3;
+        if (stride64 <= 0 || stride64 > INT_MAX) return "FFmpeg frame stride overflow";
+        const int stride = (int) stride64;
+        img.rgb.resize((size_t) stride * (size_t) h);
         uint8_t* dst[4] = {img.rgb.data(), nullptr, nullptr, nullptr};
         const int dst_stride[4] = {stride, 0, 0, 0};
-        F.sws_scale(sws, data, linesize, 0, h, dst, dst_stride);
+        const int scaled_h = F.sws_scale(sws, data, linesize, 0, h, dst, dst_stride);
+        if (scaled_h != h) return "FFmpeg failed to convert a video frame";
         if (stride != w * 3)
             for (int r = 1; r < h; ++r)   // row 0 is in place; a row's source and destination can overlap
-                std::memmove(img.rgb.data() + (size_t) r * w * 3, img.rgb.data() + (size_t) r * stride, (size_t) w * 3);
-        img.rgb.resize((size_t) w * h * 3);
+                std::memmove(img.rgb.data() + (size_t) r * (size_t) w * 3, img.rgb.data() + (size_t) r * (size_t) stride, (size_t) w * 3);
+        img.rgb.resize((size_t) w * (size_t) h * 3);
         const Image c = video_frame_to_canvas(img, V.canvas);
         std::memcpy(&V.frames[j.slot * c.rgb.size()], c.rgb.data(), c.rgb.size());
         return "";
@@ -536,7 +551,7 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
     const double seconds = sdur > 0 && sdur != ff::kNoPts ? (double) sdur * ff::q2d(tb)
                          : fdur > 0 && fdur != ff::kNoPts ? (double) fdur / ff::kTimeBase
                          : nb_frames > 0 ? (double) nb_frames / fps : 0.0;
-    if (seconds > o.max_seconds) {
+    if (!(seconds <= o.max_seconds)) {
         err = "the video is " + std::to_string((int64_t) std::ceil(seconds)) + " s long; the limit is " +
               std::to_string((int64_t) o.max_seconds) + " s";
         return false;
@@ -572,7 +587,8 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
     while (k < (size_t) n && (r = rd.next(err)) == 1) {
         if (i++ != out.indices[k]) continue;
         const int fw = ff::field<int>(rd.frm, ff::kFrameWidth), fh = ff::field<int>(rd.frm, ff::kFrameHeight);
-        if (k == 0 && pw > 0 && (fw != pw || fh != ph)) { err = F->version + ": layout check failed"; break; }
+        if (fw <= 0 || fh <= 0) { err = "FFmpeg returned an empty frame"; break; }
+        if (pw > 0 && (fw != pw || fh != ph)) { err = F->version + ": layout check failed"; break; }
         if (frame_over_limit(fw, fh)) break;
         F->av_frame_apply_cropping(rd.frm, 0);
         const int w = ff::field<int>(rd.frm, ff::kFrameWidth), h = ff::field<int>(rd.frm, ff::kFrameHeight);

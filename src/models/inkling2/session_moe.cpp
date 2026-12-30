@@ -1,6 +1,7 @@
 // src/models/inkling2/session_moe.cpp - InklingSession verbatim BF16 projections and hybrid GPU/CPU NVFP4+MXFP8 MoE.
 // Authored by Gemini (Antigravity); faithful to official vLLM Inkling2MoE (SiTU softcaps 4.0 / 25.0).
 #include "models/inkling2/session_internal.hpp"
+#include <algorithm>
 #include "moengine/safetensors/quant_pack.hpp"
 
 namespace moengine::models::inkling2 {
@@ -128,9 +129,18 @@ void InklingSession::run_moe_layer(const LayerWeights& lw, const float* x_f32, f
                     } else {
                         (void) cudaGetLastError();  // clear sticky OOM before borrowing/fallback
                         model_.lend_vram_for_kv(need_stage, /*allow_below_min=*/false);
-                        if (cudaMalloc(&moe_->d_stage_blobs, need_stage) == cudaSuccess) {
-                            moe_->d_stage_bytes = need_stage;
-                        } else {
+                        // Re-snapshot expert VRAM pointers because lend_vram_for_kv may have evicted slots.
+                        miss_experts.clear();
+                        std::fill(h_tbl.begin(), h_tbl.end(), 0ull);
+                        for (int e = 0; e < E; ++e) {
+                            const uint8_t* vptr = cache.peek_raw(lw.sub_idx, e);
+                            if (vptr) h_tbl[static_cast<size_t>(e)] = reinterpret_cast<unsigned long long>(vptr);
+                            else miss_experts.push_back(e);
+                        }
+                        const size_t retry_stage = miss_experts.size() * blob_bytes;
+                        if (retry_stage > 0 && cudaMalloc(&moe_->d_stage_blobs, retry_stage) == cudaSuccess) {
+                            moe_->d_stage_bytes = retry_stage;
+                        } else if (retry_stage > 0) {
                             (void) cudaGetLastError();
                         }
                     }

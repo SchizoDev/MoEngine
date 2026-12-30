@@ -444,6 +444,7 @@ model::SplitSpec split_spec(const Geometry& g, const Options& o, const BlockDraf
 }
 
 Model::~Model() {
+    const core::OnDevice on(dev);
     if (pre_stream) cudaStreamDestroy(pre_stream);
     if (clear_stream) cudaStreamDestroy(clear_stream);
     if (pre_in) cudaEventDestroy(pre_in);
@@ -1364,6 +1365,10 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     }
     prefill::mmq::iota(b.iota, kBatch, nullptr);
     if (const int64_t kept = resident_cells(o.max_context, o.kv_resident); !o.kv_pool && kept < o.max_context && g.attn_layers() > 0) {
+        if (kv_is_quantized_format(o.kv_format()) && !o.kv_int8) {
+            err = o.arch + ": streamed far KV without --kv-pool only supports FP16/BF16 or INT8 KV";
+            return nullptr;
+        }
         // the prompt chunks' VRAM copy of one layer's far cells, laid out as a session's far buffers
         const size_t cells = (size_t) (o.max_context - kept) * g.n_kv * g.head_dim;
         void* p = nullptr;

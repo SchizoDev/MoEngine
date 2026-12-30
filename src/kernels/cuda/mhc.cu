@@ -254,37 +254,51 @@ __global__ void hc_post_kernel(const float* __restrict__ f, const float* __restr
 
 void hc_mixes(const float* x, const float* hc_fn, const float* hc_scale, const float* hc_base, int n_tokens,
               const HcArgs& a, float* workspace, float* coef, void* stream) {
+    if (n_tokens <= 0) return;
     const int flat = kHcMult * a.n_embd;
     if (flat % (kHcSplits * 4) || a.sinkhorn_iters < 1) throw std::invalid_argument("hc_mixes: geometry");
     cudaStream_t st = (cudaStream_t) stream;
-    if (n_tokens >= kHcTokMin && flat / kHcSplits / 4 <= kHcMaxV * kThreads) {
-        const int full = n_tokens / kHcTok, rem = n_tokens - full * kHcTok;   // whole blocks, then the tail in the old kernel
-        hc_partial_tok_kernel<<<dim3(kHcSplits, full), kThreads, 0, st>>>(x, hc_fn, flat, workspace);
-        if (rem)
-            hc_partial_kernel<<<dim3(kHcSplits, kHcCoef, rem), kThreads, 0, st>>>(
-                x + (size_t) full * kHcTok * flat, hc_fn, flat,
-                workspace + (size_t) full * kHcTok * kHcSplits * kSlots);
-    } else {
-        hc_partial_kernel<<<dim3(kHcSplits, kHcCoef, n_tokens), kThreads, 0, st>>>(x, hc_fn, flat, workspace);
+    for (int t0 = 0; t0 < n_tokens; t0 += 65535) {
+        const int chunk = (n_tokens - t0) < 65535 ? (n_tokens - t0) : 65535;
+        const float* xc = x + (size_t) t0 * flat;
+        float* wc = workspace + (size_t) t0 * kHcSplits * kSlots;
+        float* cc = coef + (size_t) t0 * (2 * kHcMult + kHcMult * kHcMult);
+        if (chunk >= kHcTokMin && flat / kHcSplits / 4 <= kHcMaxV * kThreads) {
+            const int full = chunk / kHcTok, rem = chunk - full * kHcTok;   // whole blocks, then the tail in the old kernel
+            hc_partial_tok_kernel<<<dim3(kHcSplits, full), kThreads, 0, st>>>(xc, hc_fn, flat, wc);
+            if (rem)
+                hc_partial_kernel<<<dim3(kHcSplits, kHcCoef, rem), kThreads, 0, st>>>(
+                    xc + (size_t) full * kHcTok * flat, hc_fn, flat,
+                    wc + (size_t) full * kHcTok * kHcSplits * kSlots);
+        } else {
+            hc_partial_kernel<<<dim3(kHcSplits, kHcCoef, chunk), kThreads, 0, st>>>(xc, hc_fn, flat, wc);
+        }
+        hc_coef_kernel<<<chunk, 32, 0, st>>>(wc, hc_scale, hc_base, flat, a.rms_eps, a.hc_eps,
+                                             a.sinkhorn_iters, cc);
     }
-    hc_coef_kernel<<<n_tokens, 32, 0, st>>>(workspace, hc_scale, hc_base, flat, a.rms_eps, a.hc_eps,
-                                            a.sinkhorn_iters, coef);
-    if (!stream) cudaStreamSynchronize(nullptr);
 }
 
 void hc_pre(const float* x, const float* pre, int pre_stride, int n_tokens, int n_embd, float* out, void* stream) {
+    if (n_tokens <= 0 || n_embd <= 0) return;
     const int n4 = n_embd / 4;
-    hc_pre_kernel<<<dim3((n4 + 127) / 128, n_tokens), 128, 0, (cudaStream_t) stream>>>(x, pre, pre_stride, n_embd,
-                                                                                         out);
-    if (!stream) cudaStreamSynchronize(nullptr);
+    for (int t0 = 0; t0 < n_tokens; t0 += 65535) {
+        const int chunk = (n_tokens - t0) < 65535 ? (n_tokens - t0) : 65535;
+        hc_pre_kernel<<<dim3((n4 + 127) / 128, chunk), 128, 0, (cudaStream_t) stream>>>(
+            x + (size_t) t0 * kHcMult * n_embd, pre + (size_t) t0 * pre_stride, pre_stride, n_embd,
+            out + (size_t) t0 * n_embd);
+    }
 }
 
 void hc_post(const float* f, const float* x, const float* coef, int coef_stride, int n_tokens, int n_embd,
              float* out, void* stream) {
+    if (n_tokens <= 0 || n_embd <= 0) return;
     const int n4 = n_embd / 4;
-    hc_post_kernel<<<dim3((n4 + 127) / 128, n_tokens), 128, 0, (cudaStream_t) stream>>>(f, x, coef, coef_stride,
-                                                                                         n_embd, out);
-    if (!stream) cudaStreamSynchronize(nullptr);
+    for (int t0 = 0; t0 < n_tokens; t0 += 65535) {
+        const int chunk = (n_tokens - t0) < 65535 ? (n_tokens - t0) : 65535;
+        hc_post_kernel<<<dim3((n4 + 127) / 128, chunk), 128, 0, (cudaStream_t) stream>>>(
+            f + (size_t) t0 * n_embd, x + (size_t) t0 * kHcMult * n_embd, coef + (size_t) t0 * coef_stride, coef_stride,
+            n_embd, out + (size_t) t0 * kHcMult * n_embd);
+    }
 }
 
 }  // namespace moengine::kernels

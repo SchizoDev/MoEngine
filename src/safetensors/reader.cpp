@@ -12,6 +12,7 @@
 #include <fstream>
 #include <limits>
 #include <set>
+#include <utility>
 
 namespace moengine::safetensors {
 namespace {
@@ -419,6 +420,20 @@ bool parse_shard_header(const std::string& path, ShardHeader& out, std::string& 
             return false;
         }
     }
+    // Reject overlapping [data_begin, data_end) intervals across non-empty tensors (R4-31).
+    std::vector<std::pair<uint64_t, uint64_t>> ranges;
+    ranges.reserve(out.tensors.size());
+    for (const auto& [name, e] : out.tensors) {
+        (void) name;
+        if (e.data_end > e.data_begin) ranges.emplace_back(e.data_begin, e.data_end);
+    }
+    std::sort(ranges.begin(), ranges.end());
+    for (size_t i = 1; i < ranges.size(); ++i) {
+        if (ranges[i - 1].second > ranges[i].first) {
+            err = "safetensors: overlapping tensor data_offsets in " + path;
+            return false;
+        }
+    }
     return true;
 }
 
@@ -431,15 +446,16 @@ bool ShardIndex::open(const std::string& dir_or_file, std::string& err) {
     const fs::path p(dir_or_file);
     std::vector<std::string> shard_paths;
 
-    if (fs::is_regular_file(p)) {
+    std::error_code fs_ec;
+    if (fs::is_regular_file(p, fs_ec)) {
         checkpoint_dir = p.parent_path().string();
         shard_paths.push_back(p.string());
-    } else if (fs::is_directory(p)) {
+    } else if (!fs_ec && fs::is_directory(p, fs_ec)) {
         checkpoint_dir = p.string();
         fs::path idx_path = p / "model.safetensors.index.json";
-        if (!fs::is_regular_file(idx_path)) idx_path = p / "consolidated.safetensors.index.json";
+        if (!fs::is_regular_file(idx_path, fs_ec)) { fs_ec.clear(); idx_path = p / "consolidated.safetensors.index.json"; }
         const fs::path single_path = p / "model.safetensors";
-        if (fs::is_regular_file(idx_path)) {
+        if (fs::is_regular_file(idx_path, fs_ec)) {
             const std::string idx_name = idx_path.filename().string();
             std::error_code ec;
             const uintmax_t idx_size = fs::file_size(idx_path, ec);
@@ -527,13 +543,19 @@ bool ShardIndex::open(const std::string& dir_or_file, std::string& err) {
                 }
                 shard_paths.push_back(canon_shard.string());
             }
-        } else if (fs::is_regular_file(single_path)) {
+        } else if (fs::is_regular_file(single_path, fs_ec)) {
             shard_paths.push_back(single_path.string());
         } else {
-            for (const auto& ent : fs::directory_iterator(p)) {
-                if (ent.is_regular_file() && ent.path().extension() == ".safetensors") {
+            fs_ec.clear();
+            for (const auto& ent : fs::directory_iterator(p, fs_ec)) {
+                std::error_code entry_ec;
+                if (ent.is_regular_file(entry_ec) && ent.path().extension() == ".safetensors") {
                     shard_paths.push_back(ent.path().string());
                 }
+            }
+            if (fs_ec) {
+                err = "safetensors: cannot list directory " + dir_or_file + ": " + fs_ec.message();
+                return false;
             }
             std::sort(shard_paths.begin(), shard_paths.end());
         }
@@ -581,7 +603,10 @@ constexpr uint64_t kPageAlign = 4096;
 void drop_pages(int fd, uint64_t begin, uint64_t bytes) {
     if (bytes == 0) return;
     const uint64_t start_off = (begin / kPageAlign) * kPageAlign;
-    const uint64_t end_off = ((begin + bytes + kPageAlign - 1) / kPageAlign) * kPageAlign;
+    if (bytes > std::numeric_limits<uint64_t>::max() - begin) return;
+    const uint64_t raw_end = begin + bytes;
+    if (raw_end > std::numeric_limits<uint64_t>::max() - (kPageAlign - 1)) return;
+    const uint64_t end_off = ((raw_end + kPageAlign - 1) / kPageAlign) * kPageAlign;
     moengine::platform::advise_dontneed(fd, start_off, end_off - start_off);
 }
 
@@ -646,9 +671,15 @@ bool stream_rows_dontneed(const std::string& shard_path, uint64_t file_offset, u
     while (row < rows) {
         // whole rows per window, so the read is one span from the window's first row to its last
         uint64_t span = row_bytes, n = 1;
-        while (n < rows - row && span + file_stride <= chunk_bytes) {
+        while (n < rows - row && span <= chunk_bytes && file_stride <= chunk_bytes - span) {
             span += file_stride;
             ++n;
+        }
+        if (row > std::numeric_limits<uint64_t>::max() / file_stride ||
+            row * file_stride > std::numeric_limits<uint64_t>::max() - file_offset) {
+            err = "safetensors: row offset overflow on " + shard_path;
+            moengine::platform::close_fd(fd);
+            return false;
         }
         window.resize(static_cast<size_t>(span));
         const uint64_t begin = file_offset + row * file_stride;

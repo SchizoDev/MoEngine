@@ -1,5 +1,6 @@
 // src/models/hy4flash/session_forward.cpp - Hy4Session prefill/decode forward loops, vision, sampling, and continuous batching.
 #include "models/hy4flash/session_internal.hpp"
+#include <climits>
 
 namespace moengine::models::hy4flash {
 
@@ -509,14 +510,19 @@ model::Result Hy4Session::decode_window(const model::DecodeRequest& r) {
 
         moengine::kernels::sample_tokens(d_logits_, r.n_tokens, m.vocab_size, hist_dev, hist_len,
                                          sp, d_sample_out_, cu);
-        std::vector<int32_t> picks(static_cast<size_t>(r.n_tokens));
-        if (cudaMemcpyAsync(picks.data(), d_sample_out_, static_cast<size_t>(r.n_tokens) * sizeof(int32_t),
+        int32_t* picks_ptr = (h_sample_out_ && r.n_tokens <= kMaxBatchRows) ? h_sample_out_ : nullptr;
+        std::vector<int32_t> picks_fallback;
+        if (!picks_ptr) {
+            picks_fallback.resize(static_cast<size_t>(r.n_tokens));
+            picks_ptr = picks_fallback.data();
+        }
+        if (cudaMemcpyAsync(picks_ptr, d_sample_out_, static_cast<size_t>(r.n_tokens) * sizeof(int32_t),
                             cudaMemcpyDeviceToHost, cu) != cudaSuccess ||
             cudaStreamSynchronize(cu) != cudaSuccess) {
             return {model::Status::Error, "hy4flash: sample readback failed"};
         }
-        if (r.row_tokens) std::memcpy(r.row_tokens, picks.data(), static_cast<size_t>(r.n_tokens) * sizeof(int32_t));
-        if (r.next_token) *r.next_token = picks.back();
+        if (r.row_tokens) std::memcpy(r.row_tokens, picks_ptr, static_cast<size_t>(r.n_tokens) * sizeof(int32_t));
+        if (r.next_token) *r.next_token = picks_ptr[r.n_tokens - 1];
     } else if (r.logits != nullptr) {
         if (cudaStreamSynchronize(cu) != cudaSuccess) {
             return {model::Status::Error, "hy4flash: logits stream synchronize failed"};
@@ -583,8 +589,8 @@ model::Result Hy4Session::prefill_chunk(const model::PrefillRequest& r) {
         done += step;
         if (r.progress) r.progress(done);
     }
-    cudaStreamSynchronize(static_cast<cudaStream_t>(stream_));
     if (!r.more) {
+        cudaStreamSynchronize(static_cast<cudaStream_t>(stream_));
         shrink_swa_ring_to_base(r.pos + done, /*preserve_live=*/true);
         shrink_shared_scratch_to_base();
     }
@@ -836,9 +842,18 @@ bool Hy4Session::batch_forward(const model::BatchView& v, std::string& err) {
         const int32_t* hist_dev = nullptr;
         int hist_len = 0;
         if (r.history != nullptr && r.history_len > 0 && sp.penalty_last_n > 0) {
-            const int need = r.n_tokens * r.history_len;
+            const int64_t need64 = static_cast<int64_t>(r.n_tokens) * static_cast<int64_t>(r.history_len);
+            if (need64 <= 0 || need64 > INT32_MAX) {
+                err = "hy4flash: history buffer size overflow";
+                return false;
+            }
+            const int need = static_cast<int>(need64);
             if (need > history_cap_) {
-                if (d_history_) cudaFree(d_history_);
+                if (d_history_) {
+                    cudaFree(d_history_);
+                    d_history_ = nullptr;
+                    history_cap_ = 0;
+                }
                 if (cudaMalloc(&d_history_, static_cast<size_t>(need) * sizeof(int32_t)) != cudaSuccess) {
                     err = "hy4flash: history alloc failed";
                     return false;

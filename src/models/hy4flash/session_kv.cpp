@@ -93,6 +93,10 @@ model::Result Hy4Session::ensure_kv_capacity(int64_t need_tokens) {
 
 
 void Hy4Session::kv_trim(int64_t positions) {
+    if (stream_) {
+        // sync-ok: drain in-flight compute kernels before trimming/unmapping VMM KV extents
+        cudaStreamSynchronize(static_cast<cudaStream_t>(stream_));
+    }
     const Hy4Meta& m = model_.meta();
     const uint64_t kv_row_bytes = static_cast<uint64_t>(m.kv_latent_dim()) * 2ull;
     const uint64_t idx_row_bytes = static_cast<uint64_t>(m.index_head_dim) * 2ull;

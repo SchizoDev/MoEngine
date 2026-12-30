@@ -303,7 +303,7 @@ bool ExpertPool::split_by_groups(const std::vector<std::vector<int>>& groups) {
     int max_cpu = 0;
     for (const auto& g : groups) {
         if (g.empty()) return false;
-        for (int c : g) max_cpu = (std::max)(max_cpu, c);
+        for (int c : g) { if (c < 0) return false; max_cpu = (std::max)(max_cpu, c); }
     }
     std::vector<int> cg((size_t) max_cpu + 1, -1);
     for (int g = 0; g < G; ++g)
@@ -679,11 +679,15 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
     if (n_groups_ > 0) {
         // each group's share of the rows in its own list, the same parts per expert in each
         const int G = n_groups_;
-        group_gu_parts_ = (std::min)((int) f.n_ff / G, (std::max)(1, (fused_gu_parts_ + G - 1) / G));
-        group_d_parts_ = (std::min)((int) f.n_embd / G, (std::max)(1, (fused_d_parts_ + G - 1) / G));
+        const int gu_p = (std::min)((int) f.n_ff / G, (std::max)(1, (fused_gu_parts_ + G - 1) / G));
+        const int d_p = (std::min)((int) f.n_embd / G, (std::max)(1, (fused_d_parts_ + G - 1) / G));
+        const int64_t per64 = (int64_t) n * ((int64_t) gu_p + (int64_t) d_p);
+        if (gu_p >= 1 && d_p >= 1 && per64 > 0 && per64 <= 0xffff) {
+        group_gu_parts_ = gu_p;
+        group_d_parts_ = d_p;
         group_tail_ = (std::max)(1, fused_tail_ / G);
         for (int e = 0; e < n; ++e) fused_[(size_t) e].gu_left.store(G * group_gu_parts_, std::memory_order_relaxed);
-        const int per = n * (group_gu_parts_ + group_d_parts_);
+        const int per = (int) per64;
         tasks = G * per;
         mode_ = 9;
         njobs_ = tasks;
@@ -696,6 +700,7 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
         pend_tasks_ = tasks;
         pend_n_ = n;
         return true;
+        }
     }
     mode_ = 8;
     njobs_ = tasks;

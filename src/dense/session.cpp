@@ -367,7 +367,7 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         st.picks = st.arena.take<int32_t>(kWindow);
     }
     st.n_keep = st.arena.take<int32_t>(4);
-    const bool last_attn_vram = m.n_attn > 0 && !kv_is_quantized_format(kv_format_of(g, m.n_attn - 1, m.o)) &&
+    const bool last_attn_vram = m.n_attn > 0 && !kv_is_quantized_format(kv_format_of(g, ai0 + m.n_attn - 1, m.o)) &&
                                 !(per_layer_host && (size_t) (m.n_attn - 1) < m.host_kv_layer.size() &&
                                   m.host_kv_layer[(size_t) (m.n_attn - 1)] != 0);
     if (!st.n_keep || (ng && !st.gdn) || (last_attn_vram && !st.vc.back())) {
@@ -400,11 +400,17 @@ void drop_graphs(SessionState& st) {
                 st.wg[b][t] = nullptr;
             }
             st.wg_dma_prefix[b][t] = -1;
+            for (auto& kv : st.wg_by_dma[b][t])
+                if (kv.second) cudaGraphExecDestroy(kv.second);
+            st.wg_by_dma[b][t].clear();
             if (st.tree_wg[b][t]) {
                 cudaGraphExecDestroy(st.tree_wg[b][t]);
                 st.tree_wg[b][t] = nullptr;
             }
             st.tree_wg_dma_prefix[b][t] = -1;
+            for (auto& kv : st.tree_wg_by_dma[b][t])
+                if (kv.second) cudaGraphExecDestroy(kv.second);
+            st.tree_wg_by_dma[b][t].clear();
         }
     for (cudaGraphExec_t& e : st.bd_wg)
         if (e) {
@@ -434,6 +440,10 @@ class Session final : public model::BatchSession {
 public:
     explicit Session(Model& m) : m_(m), g_(m.g) {}
     ~Session() override {
+        const core::OnDevice on(m_.dev);
+        if (st_.stream) (void) cudaStreamSynchronize(st_.stream);
+        if (st_.side) (void) cudaStreamSynchronize(st_.side);
+        if (m_.host_copy_stream) (void) cudaStreamSynchronize(m_.host_copy_stream);
         if (shape_windows_) moengine::log::info("moengine dense tree", "windows %lld, nodes %lld, branches %lld", shape_windows_, shape_nodes_, shape_branches_);
         if (st_.far_host_array.backed() > 0) {
             const uint64_t b = st_.far_host_array.backed();
@@ -791,6 +801,10 @@ public:
         for (const Layer& L : m_.w.layers)
             if (L.attn_gate.w != nullptr) { has_split_gate = true; break; }
         const bool tree_supported = !has_split_gate && g_.head_dim == 256;
+        if (has_tree_ && !tree_supported) {
+            moengine::log::warn("moengine dense tree", "%s: ignoring draft tree (split_gate=%d, head_dim=%d)",
+                                m_.o.arch.c_str(), has_split_gate ? 1 : 0, (int) g_.head_dim);
+        }
         const bool use_tree = tree_supported && has_tree_ && r.tree_accepted != nullptr && T >= 2 && T <= h_dtree_.n_nodes && r.tokens[0] == h_dtree_.tokens[0];
         bool branch_tree = false;
         if (use_tree)
@@ -1004,6 +1018,10 @@ protected:
         for (const Layer& L : m_.w.layers)
             if (L.attn_gate.w != nullptr) { has_split_gate = true; break; }
         const bool tree_supported = !has_split_gate && g_.head_dim == 256;
+        if (has_tree_ && !tree_supported) {
+            moengine::log::warn("moengine dense tree", "%s: ignoring draft tree in batch_reserve (split_gate=%d, head_dim=%d)",
+                                m_.o.arch.c_str(), has_split_gate ? 1 : 0, (int) g_.head_dim);
+        }
         batch_use_tree_ = tree_supported && has_tree_ && r.tree_accepted != nullptr && r.n_tokens >= 2 &&
                           r.n_tokens <= h_dtree_.n_nodes && r.tokens[0] == h_dtree_.tokens[0];
         has_tree_ = false;
@@ -1417,6 +1435,10 @@ public:
         const int64_t near_pos = st_.far_at < m_.o.max_context ? std::min<int64_t>(clamped, st_.far_at) : clamped;
         bool refused = false;
         std::string err;
+        const int64_t prev_near = st_.pooled.empty() ? 0 : st_.pooled.backed();
+        auto rollback_near = [&]() {
+            if (!st_.pooled.empty() && st_.pooled.backed() > prev_near) st_.pooled.trim(prev_near, m_.kv_pool);
+        };
         // new pages are cleared on the model's clear stream (the greatest priority, nothing queued on it)
         if (!st_.pooled.empty() && !st_.pooled.back(near_pos, m_.kv_pool, m_.clear_stream, refused, err))
             return {refused ? Status::Refused : Status::Error, m_.o.arch + ": " + err};
@@ -1457,6 +1479,7 @@ public:
             if (grow > 0) {
                 const std::lock_guard<std::mutex> lk(m_.host_kv_pool.mu);
                 if (!m_.host_kv_pool.pool.take(grow)) {
+                    rollback_near();
                     return {Status::Refused, m_.o.arch + ": the host KV pool has no room for " +
                             std::to_string((long long) clamped) + " positions (" +
                             std::to_string(m_.host_kv_pool.pool.free() >> 20) + " MiB free, " +
@@ -1479,6 +1502,7 @@ public:
                         if (pr.arr->backed() > pr.prev) pr.arr->trim(pr.prev);
                     }
                     m_.host_kv_pool.pool.give(grow);
+                    rollback_near();
                     return {oom ? Status::Refused : Status::Error, m_.o.arch + ": " + err};
                 }
                 if (got < grow) m_.host_kv_pool.pool.give(grow - got);
@@ -1493,6 +1517,7 @@ public:
                 const uint64_t grow = st_.far_host_array.growth(want_bytes);
                 if (grow > 0) {
                     if (!m_.host_kv_pool.pool.take(grow)) {
+                        rollback_near();
                         return {Status::Refused, m_.o.arch + ": the host KV pool has no room for " +
                                 std::to_string((long long) clamped) + " positions (" +
                                 std::to_string(m_.host_kv_pool.pool.free() >> 20) + " MiB free, " +
@@ -1500,6 +1525,7 @@ public:
                     }
                     if (!st_.far_host_array.ensure(want_bytes, m_.host_kv_reserve_bytes, err)) {
                         m_.host_kv_pool.pool.give(grow);
+                        rollback_near();
                         return {st_.far_host_array.out_of_memory() ? Status::Refused : Status::Error,
                                 m_.o.arch + ": " + err};
                     }
@@ -1516,7 +1542,7 @@ public:
         const core::OnDevice on(m_.dev);
         const int64_t clamped = std::max<int64_t>(0, positions);
         if (clamped <= 0 && (!st_.pooled.empty() || st_.has_per_layer_host_kv)) {
-            if (!sync_chain(st_)) return;
+            if (!sync_chain(st_)) (void) cudaGetLastError();
             if (m_.host_copy_stream) (void) cudaStreamSynchronize(m_.host_copy_stream);
             drop_graphs(st_);
         }
@@ -1735,6 +1761,8 @@ public:
         }
         // Trim ONLY VRAM pool pages; keep host-resident ElasticHostArray planes untouched in place (0 bytes copied).
         const core::OnDevice on(m_.dev);
+        if (!sync_chain(st_)) (void) cudaGetLastError();
+        if (m_.host_copy_stream) (void) cudaStreamSynchronize(m_.host_copy_stream);
         drop_graphs(st_);
         if (!st_.pooled.empty()) st_.pooled.trim(0, m_.kv_pool);
         return {};

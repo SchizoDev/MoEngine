@@ -64,8 +64,12 @@ void PeerExperts::close() {
         std::string e;
         raise(0, nullptr, nullptr, e);   // an armed share's wait ends
         On on(device_);
-        if (stream_) cudaStreamSynchronize(stream_);
-        if (refill_) cudaStreamSynchronize(refill_);
+        if (stream_) {
+            if (cudaStreamSynchronize(stream_) != cudaSuccess) (void) cudaGetLastError();
+        }
+        if (refill_) {
+            if (cudaStreamSynchronize(refill_) != cudaSuccess) (void) cudaGetLastError();
+        }
         cache_.close();
         if (d_x_) cudaFree(d_x_);
         if (d_out_) cudaFree(d_out_);
@@ -81,7 +85,9 @@ void PeerExperts::close() {
         if (stream_) cudaStreamDestroy(stream_);
         if (refill_) cudaStreamDestroy(refill_);
         for (cudaEvent_t e : marks_) cudaEventDestroy(e);
-        if (fetch_) cudaStreamSynchronize(fetch_);
+        if (fetch_) {
+            if (cudaStreamSynchronize(fetch_) != cudaSuccess) (void) cudaGetLastError();
+        }
         if (scratch_base_) cudaFree(scratch_base_);
         if (d_fplan_) cudaFree(d_fplan_);
         if (h_fplan_) cudaFreeHost(h_fplan_);
@@ -381,6 +387,13 @@ bool PeerExperts::plan(int64_t layer, const int32_t* ids, int64_t n_tok, int64_t
         for (int64_t j = 0; j < i; ++j)
             if (kind[j] == 2 && ids[j] == ids[i]) { seen = true; break; }
         if (seen) continue;
+        if (layer < 0 || layer >= n_layers_ || ids[i] < 0 || ids[i] >= n_expert_) {
+            err = "peer experts: layer or expert id out of range";
+            ok = false;
+            groups = rows = 0;
+            row_of_.clear();
+            break;
+        }
         const int32_t slot = res_[(size_t) (layer * n_expert_ + ids[i])];
         if (slot < 0) {
             err = "peer experts: an entry was planned for the peer but is not resident";
@@ -473,15 +486,32 @@ bool PeerExperts::raise(int64_t layer, const int32_t* ids, const int32_t* kind, 
 }
 
 bool PeerExperts::open_scratch(int n, uint64_t bytes, std::string& err) {
-    On on(device_);
+    if (n <= 0 || bytes > std::numeric_limits<uint64_t>::max() - 255) {
+        err = "peer experts: invalid scratch geometry";
+        return false;
+    }
     const uint64_t stride = (bytes + 255) / 256 * 256;
+    if (stride > std::numeric_limits<uint64_t>::max() / (uint64_t) n) {
+        err = "peer experts: scratch allocation overflows uint64_t";
+        return false;
+    }
+    On on(device_);
     const bool ok = ck(cudaMalloc((void**) &scratch_base_, stride * (uint64_t) n), "scratch slots", err) &&
                     ck(cudaStreamCreateWithFlags(&fetch_, cudaStreamNonBlocking), "fetch stream", err) &&
                     ck(cudaEventCreateWithFlags(&fetch_ev_, cudaEventDisableTiming), "fetch event", err) &&
                     ck(cudaHostAlloc(&h_fplan_, sizeof(Meta), cudaHostAllocPortable | cudaHostAllocMapped), "fetched plan staging", err) &&
                     ck(cudaHostGetDevicePointer(&fplan_map_, h_fplan_, 0), "mapped fetched plan", err) &&
                     ck(cudaMalloc(&d_fplan_, sizeof(Meta)), "fetched plan", err);
-    if (!ok) return false;   // no slot to fetch into; close() frees what was taken
+    if (!ok) {
+        if (fetch_) (void) cudaStreamSynchronize(fetch_);
+        if (d_fplan_) { (void) cudaFree(d_fplan_); d_fplan_ = nullptr; }
+        if (h_fplan_) { (void) cudaFreeHost(h_fplan_); h_fplan_ = nullptr; }
+        fplan_map_ = nullptr;
+        if (fetch_ev_) { (void) cudaEventDestroy(fetch_ev_); fetch_ev_ = nullptr; }
+        if (fetch_) { (void) cudaStreamDestroy(fetch_); fetch_ = nullptr; }
+        if (scratch_base_) { (void) cudaFree(scratch_base_); scratch_base_ = nullptr; }
+        return false;
+    }
     scratch_bytes_ = stride;
     scratch_.assign((size_t) n, -1);
     return true;
@@ -522,10 +552,18 @@ bool PeerExperts::plan_fetched(const int32_t* ids, int64_t n, const int32_t* kin
             err = "peer experts: an entry was planned in a scratch slot that holds no such expert";
             return false;
         }
+        if (groups >= kMetaMax || armed_k_ <= 0) {
+            err = "peer experts: fetched plan metadata overflow or invalid armed_k";
+            return false;
+        }
         m.ptr[groups] = (unsigned long long) (scratch_base_ + (uint64_t) s * scratch_bytes_);
         m.start[groups] = rows;
         for (int64_t j = i; j < n; ++j)
             if (kind[j] == 3 && ids[j] == ids[i]) {
+                if (rows >= kMetaMax) {
+                    err = "peer experts: fetched plan row count exceeds kMetaMax";
+                    return false;
+                }
                 m.dst[rows] = rows;
                 m.tok[rows] = (int32_t) (j / armed_k_);
                 m.out_row[rows] = (int32_t) j;
@@ -686,8 +724,10 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         const uint8_t* b = src_->blob(s.layer, s.in);
         if (slot < 0 || b == nullptr) continue;
         if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_bytes(s.layer), cudaMemcpyHostToDevice,
-                                refill_), "refill", err))
+                                refill_), "refill", err)) {
+            (void) cudaEventRecord(refill_ev_, refill_);
             return false;
+        }
         res_[out] = kNotResident;              // evicted now: the CPU computes it meanwhile
         pending_.emplace_back((int32_t) in, slot);
         ++swaps_;
@@ -841,7 +881,7 @@ bool PeerExperts::sleep(std::string& err) {
     On on(device_);
     if (cache_.shrink(0, err)) return true;
     std::string e2;   // the slots kept their bytes: they are the tier again
-    give_back_wait(asleep_, e2);
+    if (!give_back_wait(asleep_, e2) && !e2.empty()) err += "; rollback failed: " + e2;
     return false;
 }
 

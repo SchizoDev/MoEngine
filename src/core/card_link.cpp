@@ -45,6 +45,7 @@ double probe_h2d_gbps(std::string* samples) {
     void* d = nullptr;
     if (cudaMallocHost(&h, kBytes) != cudaSuccess) return -1.0;
     if (cudaMalloc(&d, kBytes) != cudaSuccess) {
+        (void) cudaGetLastError();
         cudaFreeHost(h);
         return -1.0;
     }

@@ -2,6 +2,7 @@
 #include "moengine/vision/preprocess.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -19,7 +20,8 @@ namespace moengine::vision {
 
 bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err, int64_t max_pixels, std::vector<uint8_t>* alpha) {
     if (data == nullptr || len == 0) { err = "empty image"; return false; }
-    const int n = (int) std::min<size_t>(len, 0x7fffffff);
+    if (len > (size_t) INT_MAX) { err = "image buffer exceeds 2 GiB limit"; return false; }
+    const int n = (int) len;
     int w = 0, h = 0, c = 0;
     // The header first: a file that claims more pixels than the guard allows is refused before the decode allocates
     // anything.  stb's own size checks still apply afterwards.
@@ -117,6 +119,7 @@ Size fit_size(int w, int h, const Geometry& g) {
             }
         }
     }
+    if (wb <= 0 || hb <= 0 || wb > INT_MAX || hb > INT_MAX) return {0, 0};
     return {(int) wb, (int) hb};
 }
 

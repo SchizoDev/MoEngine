@@ -389,11 +389,17 @@ bool load_steering_bank_safetensors(const std::string& path, int32_t model_layer
         err = path + ": " + tensor->name + " is " + num(D) + " wide, the model's hidden size is " + num(model_hidden);
         return false;
     }
-    if (const std::string* depth = meta("n_layers"); depth != nullptr && std::atoi(depth->c_str()) != L) {
+    auto parse_pos_int = [](const std::string& s, int32_t expected) {
+        if (s.empty()) return false;
+        char* end = nullptr;
+        const long v = std::strtol(s.c_str(), &end, 10);
+        return end == s.c_str() + s.size() && v == (long) expected;
+    };
+    if (const std::string* depth = meta("n_layers"); depth != nullptr && !parse_pos_int(*depth, L)) {
         err = path + ": metadata says " + *depth + " layers, the tensor holds " + num(L);
         return false;
     }
-    if (const std::string* width = meta("hidden_size"); width != nullptr && std::atoi(width->c_str()) != D) {
+    if (const std::string* width = meta("hidden_size"); width != nullptr && !parse_pos_int(*width, D)) {
         err = path + ": metadata says hidden_size " + *width + ", the tensor is " + num(D) + " wide";
         return false;
     }

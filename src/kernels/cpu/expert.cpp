@@ -195,10 +195,16 @@ CpuFeatures cpu_features() {
 }
 
 void act_quant_q8_1(const float* x, int n, ActQ& a) {
-    a.nchunks = n / QKA;
+    const int cap = (int) (sizeof(a.scale) / sizeof(a.scale[0]));
+    const int raw = n > 0 ? (n / QKA) : 0;
+    if (raw > cap) {
+        moengine::log::error("moengine", "act_quant_q8_1: %d chunks exceeds ActQ capacity %d", raw, cap);
+    }
+    a.nchunks = raw > cap ? cap : raw;
     // AVX-512, the same operations per element as the scalar loop below (max of |x|, one multiply,
     // +-0.5 away from zero, truncation, clamp), so the result is bitwise the scalar one.  The scalar loop is a
     // visible cost per speculative round.
+#if defined(__AVX512F__)
     {
         const __m512 half = _mm512_set1_ps(0.5f), mhalf = _mm512_set1_ps(-0.5f), zero = _mm512_setzero_ps();
         const __m512i lo = _mm512_set1_epi32(-127), hi = _mm512_set1_epi32(127);
@@ -225,6 +231,7 @@ void act_quant_q8_1(const float* x, int n, ActQ& a) {
         }
         return;
     }
+#endif
     for (int k = 0; k < a.nchunks; ++k) {
         const float* xb = x + k * QKA;
         float amax = 0.f;

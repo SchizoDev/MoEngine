@@ -563,11 +563,15 @@ model::Result InklingSession::decode_window(const model::DecodeRequest& r) {
             hist_len = r.history_len;
             const size_t total_hist = static_cast<size_t>(n_draw) * static_cast<size_t>(hist_len);
             if (total_hist > history_cap_) {
-                if (d_history_) cudaFree(d_history_);
-                history_cap_ = total_hist;
-                if (cudaMalloc(&d_history_, history_cap_ * sizeof(int32_t)) != cudaSuccess) {
+                if (d_history_) {
+                    cudaFree(d_history_);
+                    d_history_ = nullptr;
+                    history_cap_ = 0;
+                }
+                if (cudaMalloc(&d_history_, total_hist * sizeof(int32_t)) != cudaSuccess) {
                     return {model::Status::Error, "inkling2: sampler history alloc failed"};
                 }
+                history_cap_ = total_hist;
             }
             if (cudaMemcpyAsync(d_history_, r.history, total_hist * sizeof(int32_t),
                                 cudaMemcpyHostToDevice, cu) != cudaSuccess) {
@@ -700,21 +704,34 @@ model::Result InklingSession::row_logprobs(int row0, int n, const int32_t* picks
     }
     const size_t need_scratch = moengine::kernels::row_logprobs_scratch_floats(n, V);
     if (need_scratch > lp_scratch_floats_) {
-        if (d_lp_scratch_) cudaFree(d_lp_scratch_);
-        lp_scratch_floats_ = need_scratch;
-        if (cudaMalloc(&d_lp_scratch_, lp_scratch_floats_ * sizeof(float)) != cudaSuccess) {
+        if (d_lp_scratch_) {
+            cudaFree(d_lp_scratch_);
+            d_lp_scratch_ = nullptr;
+            lp_scratch_floats_ = 0;
+        }
+        if (cudaMalloc(&d_lp_scratch_, need_scratch * sizeof(float)) != cudaSuccess) {
             return {model::Status::Error, "inkling2: row_logprobs scratch alloc failed"};
         }
+        lp_scratch_floats_ = need_scratch;
     }
     if (n > lp_cap_rows_) {
-        if (d_lp_picks_) cudaFree(d_lp_picks_);
-        if (d_lp_out_) cudaFree(d_lp_out_);
-        lp_cap_rows_ = n;
-        if (cudaMalloc(&d_lp_picks_, static_cast<size_t>(lp_cap_rows_) * sizeof(int32_t)) != cudaSuccess ||
-            cudaMalloc(&d_lp_out_, static_cast<size_t>(lp_cap_rows_) * moengine::kernels::kLogprobStride * sizeof(float)) !=
+        if (d_lp_picks_) {
+            cudaFree(d_lp_picks_);
+            d_lp_picks_ = nullptr;
+        }
+        if (d_lp_out_) {
+            cudaFree(d_lp_out_);
+            d_lp_out_ = nullptr;
+        }
+        lp_cap_rows_ = 0;
+        if (cudaMalloc(&d_lp_picks_, static_cast<size_t>(n) * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc(&d_lp_out_, static_cast<size_t>(n) * moengine::kernels::kLogprobStride * sizeof(float)) !=
                 cudaSuccess) {
+            if (d_lp_picks_) { cudaFree(d_lp_picks_); d_lp_picks_ = nullptr; }
+            if (d_lp_out_) { cudaFree(d_lp_out_); d_lp_out_ = nullptr; }
             return {model::Status::Error, "inkling2: row_logprobs buffer alloc failed"};
         }
+        lp_cap_rows_ = n;
     }
     cudaStream_t cu = static_cast<cudaStream_t>(stream_);
     if (cudaMemcpyAsync(d_lp_picks_, picks, static_cast<size_t>(n) * sizeof(int32_t), cudaMemcpyHostToDevice, cu) !=
@@ -852,12 +869,16 @@ const int32_t* InklingSession::batch_draw(const model::BatchView& v, int i, std:
         hist_len = v.reqs[i].history_len;
         const size_t total_hist = static_cast<size_t>(n_draw) * static_cast<size_t>(hist_len);
         if (total_hist > history_cap_) {
-            if (d_history_) cudaFree(d_history_);
-            history_cap_ = total_hist;
-            if (cudaMalloc(&d_history_, history_cap_ * sizeof(int32_t)) != cudaSuccess) {
+            if (d_history_) {
+                cudaFree(d_history_);
+                d_history_ = nullptr;
+                history_cap_ = 0;
+            }
+            if (cudaMalloc(&d_history_, total_hist * sizeof(int32_t)) != cudaSuccess) {
                 err = "batch history alloc failed";
                 return nullptr;
             }
+            history_cap_ = total_hist;
         }
         cudaMemcpyAsync(d_history_, v.reqs[i].history, total_hist * sizeof(int32_t), cudaMemcpyHostToDevice, v.stream);
         hist_dev = d_history_;

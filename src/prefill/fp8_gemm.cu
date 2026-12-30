@@ -515,8 +515,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     }
     static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
     int dev = 0;
-    cudaGetDevice(&dev);
-    if (dev < 0 || dev >= 64) { moengine::log::error("moengine", "prefill fp8: device %d out of range", dev); return; }
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { moengine::log::error("moengine", "prefill fp8: device %d out of range", dev); return; }
     if (!raised[dev].load(std::memory_order_acquire)) {
         if (cudaFuncSetAttribute(gemm_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) != cudaSuccess ||
             cudaFuncSetAttribute(gemm_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) != cudaSuccess) {

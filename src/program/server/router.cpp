@@ -686,6 +686,29 @@ bool ModelRouter::activate_or_acquire(const std::string& requested_model, bool t
             if (victim < 0) {
                 moengine::log::error("moengine serve", "failed to load model %s: %s",
                                      target.cfg.served_name.c_str(), out_err.c_str());
+                // R1-03: rollback wake of the previous parked active model if target cold-load failed.
+                if (outgoing_idx >= 0 && outgoing_idx != idx &&
+                    static_cast<size_t>(outgoing_idx) < entries_.size()) {
+                    auto& prev = entries_[static_cast<size_t>(outgoing_idx)];
+                    bool can_rollback = false;
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        can_rollback = prev.parked && prev.ptr && prev.ptr->alive() && prev.ptr->asleep();
+                    }
+                    if (can_rollback) {
+                        std::map<std::string, std::string> rkv;
+                        std::string rerr;
+                        const auto rrc = prev.ptr->wake_process(rkv, rerr);
+                        if (rrc == EngineClient::ControlResult::Ok) {
+                            std::lock_guard<std::mutex> lk(mu_);
+                            prev.parked = false;
+                            prev.parked_mib = 0;
+                            active_idx_ = outgoing_idx;
+                            moengine::log::info("moengine serve", "rolled back to previous model %s after load failure",
+                                                prev.cfg.served_name.c_str());
+                        }
+                    }
+                }
                 return false;
             }
             auto& ve = entries_[static_cast<size_t>(victim)];
@@ -770,7 +793,8 @@ bool ModelRouter::unload_model(const std::string& name, std::string& out_err) {
             out_err = "model '" + name + "' not found";
             return false;
         }
-        if (entries_[static_cast<size_t>(idx)].in_flight_leases > 0) {
+        const auto& ent = entries_[static_cast<size_t>(idx)];
+        if (ent.in_flight_leases > 0 || (ent.ptr && ent.ptr->alive() && ent.ptr->is_busy())) {
             out_err = "cannot unload while requests are running";
             return false;
         }
@@ -796,7 +820,8 @@ bool ModelRouter::sleep_model(const std::string& name, int64_t ram_keep_mib,
             out_err = "model '" + name + "' not found";
             return false;
         }
-        if (entries_[static_cast<size_t>(idx)].in_flight_leases > 0) {
+        const auto& ent = entries_[static_cast<size_t>(idx)];
+        if (ent.in_flight_leases > 0 || (ent.ptr && ent.ptr->alive() && ent.ptr->is_busy())) {
             out_err = "SLEEP: not while requests are active";
             return false;
         }
@@ -807,12 +832,19 @@ bool ModelRouter::sleep_model(const std::string& name, int64_t ram_keep_mib,
     {
         std::lock_guard<std::mutex> lk(mu_);
         e.parked = true;
+        int64_t pmib = 0;
         if (auto it = out_kv.find("parked_mib"); it != out_kv.end()) {
-            const long long v = std::strtoll(it->second.c_str(), nullptr, 10);
-            if (v > 0) {
-                e.parked_mib = v;
-                e.last_known_ram_mib = std::max(e.last_known_ram_mib, e.parked_mib);
-            }
+            pmib = std::strtoll(it->second.c_str(), nullptr, 10);
+        } else if (auto it2 = out_kv.find("ram_keep_mib"); it2 != out_kv.end()) {
+            pmib = std::strtoll(it2->second.c_str(), nullptr, 10);
+        } else if (auto it3 = out_kv.find("ram_mib"); it3 != out_kv.end()) {
+            pmib = std::strtoll(it3->second.c_str(), nullptr, 10);
+        } else if (auto it4 = out_kv.find("host_mib"); it4 != out_kv.end()) {
+            pmib = std::strtoll(it4->second.c_str(), nullptr, 10);
+        }
+        if (pmib > 0) {
+            e.parked_mib = pmib;
+            e.last_known_ram_mib = std::max(e.last_known_ram_mib, e.parked_mib);
         }
     }
     return true;
@@ -821,11 +853,28 @@ bool ModelRouter::sleep_model(const std::string& name, int64_t ram_keep_mib,
 bool ModelRouter::wake_model(const std::string& name, std::map<std::string, std::string>& out_kv, std::string& out_err) {
     std::lock_guard<std::mutex> swap_lk(swap_mu_);
     int idx = -1;
+    int outgoing_idx = -1;
     {
         std::lock_guard<std::mutex> lk(mu_);
         idx = find_index_locked(name);
         if (idx < 0) {
             out_err = "model '" + name + "' not found";
+            return false;
+        }
+        if (active_idx_ >= 0 && active_idx_ != idx &&
+            static_cast<size_t>(active_idx_) < entries_.size()) {
+            const auto& outgoing = entries_[static_cast<size_t>(active_idx_)];
+            if (outgoing.ptr && outgoing.ptr->alive() && !outgoing.ptr->asleep()) {
+                if (outgoing.in_flight_leases > 0 || outgoing.ptr->is_busy()) {
+                    out_err = "active model '" + outgoing.cfg.served_name + "' is busy; retry wake shortly";
+                    return false;
+                }
+                outgoing_idx = active_idx_;
+            }
+        }
+    }
+    if (outgoing_idx >= 0) {
+        if (!park_or_unload_swap_locked(outgoing_idx, out_err)) {
             return false;
         }
     }

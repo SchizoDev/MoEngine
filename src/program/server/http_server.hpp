@@ -240,6 +240,7 @@ private:
     double total_decode_ms_ = 0.0;
     BestRecord best_decode_;
     BestRecord best_prefill_;
+    std::string last_active_model_id_;
     std::mutex sf_mu_;
     std::map<std::string, moengine::Json> safetensors_cache_;
     std::mutex gpu_mu_;

@@ -660,15 +660,16 @@ template <bool SWIGLU, bool ADD, bool BF = false> void launch(Params p, const vo
 }
 
 // `bf16`: the output rows are BF16, written by tensor stores (16-byte aligned, a multiple of 16 bytes apart).
-void check(const void* a, const void* b, int64_t rows, int64_t K, int64_t tokens, const void* act, const void* dst, int64_t ld,
+bool check(const void* a, const void* b, int64_t rows, int64_t K, int64_t tokens, const void* act, const void* dst, int64_t ld,
            const char* what, bool bf16 = false, const float* gs = nullptr) {
     const auto al = [](const void* v, size_t n) { return (reinterpret_cast<uintptr_t>(v) & (n - 1)) == 0; };
     if (rows <= 0 || rows % 128 || K <= 0 || K % 256 || tokens <= 0 || ld < rows || (ld & (bf16 ? 7 : 1)) || !al(a, 16) || !al(b, 16) ||
         !al(act, 16) || !al(dst, bf16 ? 16 : 8) || (bf16 && !al(gs, 16))) {
         moengine::log::error("moengine", "fp4 dense: %s: rows %lld K %lld tokens %lld ld %lld", what, (long long) rows, (long long) K,
                            (long long) tokens, (long long) ld);
-        return;
+        return false;
     }
+    return true;
 }
 
 }  // namespace
@@ -721,7 +722,7 @@ void rms_norm_quantize(const float* x, const float* w, float eps, int64_t rows, 
 
 void product(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs, int64_t tokens,
              float* dst, int64_t ld, bool add, void* stream) {
-    check(w, w, rows, K, tokens, act, dst, ld, "product");
+    if (!check(w, w, rows, K, tokens, act, dst, ld, "product")) return;
     Params p{};
     p.gs = gs;
     p.ws[0] = w_scale;
@@ -733,7 +734,7 @@ void product(const void* w, const float* w_scale, int64_t rows, int64_t K, const
 
 void product_bf16(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs,
                   int64_t tokens, uint16_t* dst, int64_t ld, void* stream) {
-    check(w, w, rows, K, tokens, act, dst, ld, "product_bf16", true, gs);
+    if (!check(w, w, rows, K, tokens, act, dst, ld, "product_bf16", true, gs)) return;
     Params p{};
     p.gs = gs;
     p.ws[0] = w_scale;
@@ -744,7 +745,7 @@ void product_bf16(const void* w, const float* w_scale, int64_t rows, int64_t K, 
 
 void product_add_bf16(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs,
                       int64_t tokens, uint16_t* dst, int64_t ld, void* stream) {
-    check(w, w, rows, K, tokens, act, dst, ld, "product_add_bf16", true, gs);
+    if (!check(w, w, rows, K, tokens, act, dst, ld, "product_add_bf16", true, gs)) return;
     Params p{};
     p.gs = gs;
     p.ws[0] = w_scale;
@@ -772,11 +773,13 @@ void rms_norm_quantize(const uint16_t* x, const float* w, float eps, int64_t row
 
 void swiglu(const void* w_gate, const void* w_up, const float* s_gate, const float* s_up, int64_t rows, int64_t K,
             const void* act, const float* gs, int64_t tokens, uint16_t* dst, int64_t ld, void* stream, float* amax) {
-    check(w_gate, w_up, rows, K, tokens, act, dst, ld, "swiglu", true, gs);
+    if (!check(w_gate, w_up, rows, K, tokens, act, dst, ld, "swiglu", true, gs)) return;
     Params p{};
     p.amax = amax;
-    if (amax && cudaMemsetAsync(amax, 0, (size_t) tokens * sizeof(float), (cudaStream_t) stream) != cudaSuccess)
-        ck(cudaGetLastError(), "swiglu amax");
+    if (amax) {
+        const cudaError_t me = cudaMemsetAsync(amax, 0, (size_t) tokens * sizeof(float), (cudaStream_t) stream);
+        if (me != cudaSuccess) { ck(me, "swiglu amax"); return; }
+    }
     p.gs = gs;
     p.ws[0] = s_gate;
     p.ws[1] = s_up;

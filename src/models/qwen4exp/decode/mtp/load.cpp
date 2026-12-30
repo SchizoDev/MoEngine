@@ -46,6 +46,8 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         const uint64_t dense_in = files.dense.size();
         uint64_t dense_size = dense_in;
         std::vector<uint64_t> from;   // each tensor's offset in the file's dense section, before it is re-placed
+        from.reserve(tensors_.size());
+        for (const auto& t : tensors_) from.push_back(t.off);
         const cudaError_t alloc = cudaMalloc((void**) &dense_, dense_size);
         if (alloc != cudaSuccess) {
             size_t free_bytes = 0, total_bytes = 0;

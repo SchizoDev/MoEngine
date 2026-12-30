@@ -103,6 +103,10 @@ bool Prefill::Run::Chunk::ple_layer(int64_t l) {
         const int64_t HD = moengine::kernels::ple_hc_dim();
         const uint64_t per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * 2 + 4096;
         const int64_t SB = std::min<int64_t>(T, (int64_t) (m.region_bytes / per_token));
+        if (SB <= 0) {
+            err = "prefill PLE: scratch region is smaller than one token";
+            return false;
+        }
         for (int64_t s0 = 0; s0 < T; s0 += SB) {
             const int64_t nb = std::min(SB, T - s0);
             uint8_t* q = m.region;
@@ -118,9 +122,17 @@ bool Prefill::Run::Chunk::ple_layer(int64_t l) {
                 to_bf16(emb, e16, nb * N, m.cs);
                 m.gemm.bf16(e16, pw.key_bf16, key, nb, HD, N);
             } else {
+                if (pw.key_native_data == nullptr) {
+                    err = "prefill PLE: key projection weights are missing";
+                    return false;
+                }
                 to_f16(emb, e16, nb * N, m.cs);
                 m.gemm.native(e16, pw.key_native_type, pw.key_native_data, key, nb, HD, N);
                 to_bf16(emb, e16, nb * N, m.cs);
+            }
+            if (pw.value_bf16 == nullptr) {
+                err = "prefill PLE: value projection BF16 weights are missing";
+                return false;
             }
             m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
             try {

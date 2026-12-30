@@ -86,8 +86,8 @@ struct RopeReg {
 };
 RopeReg rope_tab[kMropeDevices] = {};
 }  // namespace
-void rope_table_set(const float* cos_tab, const float* sin_tab, int max_pos, const RopeScaling& scaling) {
-    rope_tab[mrope_dev()] = RopeReg{RopeTab{cos_tab, sin_tab, max_pos}, scaling};
+void rope_table_set(const float*, const float*, int, const RopeScaling&) {
+    // intentionally unused: native_rope_apply computes angles on device to match pinned ggml rope.cu
 }
 void rope_table_release(const float* cos_tab) {
     // every device's entry that points at it (the caller may free it from another current device)

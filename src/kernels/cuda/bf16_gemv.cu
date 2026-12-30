@@ -151,12 +151,7 @@ inline void finish(void* stream, const char* what) {
         moengine::log::error("moengine", "%s launch: %s", what, cudaGetErrorString(e));
         return;
     }
-    if (stream != nullptr) return;
-    const cudaError_t s = cudaDeviceSynchronize();
-    if (s != cudaSuccess) {
-        moengine::log::error("moengine", "%s: %s", what, cudaGetErrorString(s));
-        return;
-    }
+    (void) stream;
 }
 
 }  // namespace

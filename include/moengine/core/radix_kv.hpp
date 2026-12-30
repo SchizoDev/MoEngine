@@ -73,6 +73,7 @@ struct RadixKey {
 struct RadixImageSpan {
     int64_t start = 0;
     uint64_t hash = 0;
+    int64_t len = 0;
 };
 
 /// The 64-bit hash of one block's tokens (FNV-1a over their bytes, seeded so a tree and the conversation store can hash

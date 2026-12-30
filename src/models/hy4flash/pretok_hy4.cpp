@@ -10,7 +10,17 @@
 namespace moengine::models::hy4flash {
 namespace {
 
-using namespace moengine::program::tokenizer;
+using moengine::program::tokenizer::cpt_flag_table;
+using moengine::program::tokenizer::DecodedCp;
+using moengine::program::tokenizer::is_ascii_letter;
+using moengine::program::tokenizer::kLetter;
+using moengine::program::tokenizer::kMark;
+using moengine::program::tokenizer::kNumber;
+using moengine::program::tokenizer::kOutOfRange;
+using moengine::program::tokenizer::kPunctuation;
+using moengine::program::tokenizer::kSymbol;
+using moengine::program::tokenizer::kWhitespace;
+using moengine::program::tokenizer::peek_cp;
 
 inline bool is_cjk_kana(uint32_t cp) {
     return (cp >= 0x4E00u && cp <= 0x9FA5u) ||

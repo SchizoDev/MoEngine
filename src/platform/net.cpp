@@ -333,4 +333,11 @@ std::string host_machine_name() {
     return s;
 }
 
+bool is_valid_ipv6_literal(std::string_view s) {
+    if (s.empty() || s.size() > 64) return false;
+    std::string tmp(s);
+    unsigned char buf[16];
+    return ::inet_pton(AF_INET6, tmp.c_str(), buf) == 1;
+}
+
 }  // namespace moengine::platform

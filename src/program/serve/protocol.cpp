@@ -174,26 +174,66 @@ bool Runtime::admit_parking(uint64_t need, uint64_t floor, const char* what, siz
 
 bool Runtime::next_line(std::string& out) {
     const Clock::time_point t0 = Clock::now();
-    std::unique_lock<std::mutex> lk(in_mu);
-    in_cv.wait(lk, [&] { return !in_lines.empty() || in_eof; });
-    gap_idle_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();   // idle (decode_gaps.hpp)
-    if (in_lines.empty()) return false;
-    out = std::move(in_lines.front());
-    in_lines.pop_front();
-    return true;
+    for (;;) {
+        std::deque<std::string> replies;
+        bool done = false;
+        bool got = false;
+        {
+            std::unique_lock<std::mutex> lk(in_mu);
+            in_cv.wait(lk, [&] { return !in_lines.empty() || !pending_prompt_replies_.empty() || in_eof; });
+            if (!pending_prompt_replies_.empty()) replies.swap(pending_prompt_replies_);
+            if (!in_lines.empty()) {
+                out = std::move(in_lines.front());
+                in_lines.pop_front();
+                got = true;
+                done = true;
+            } else if (in_eof) {
+                done = true;
+            }
+        }
+        if (!replies.empty()) {
+            for (const std::string& r : replies) std::printf("%s\n", r.c_str());
+            std::fflush(stdout);
+        }
+        if (done) {
+            gap_idle_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();   // idle (decode_gaps.hpp)
+            return got;
+        }
+    }
 }
 
 // the same, waiting at most `ms`: 1 a line, 0 none came, -1 the input ended
 int Runtime::next_line_within(std::string& out, int ms) {
     const Clock::time_point t0 = Clock::now();
-    std::unique_lock<std::mutex> lk(in_mu);
-    const bool came = in_cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return !in_lines.empty() || in_eof; });
-    gap_idle_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();   // idle (decode_gaps.hpp)
-    if (!came) return 0;
-    if (in_lines.empty()) return -1;
-    out = std::move(in_lines.front());
-    in_lines.pop_front();
-    return 1;
+    const Clock::time_point deadline = t0 + std::chrono::milliseconds(ms);
+    for (;;) {
+        std::deque<std::string> replies;
+        int status = 0;   // 0 keep waiting/timeout, 1 got line, -1 eof
+        bool timed_out = false;
+        {
+            std::unique_lock<std::mutex> lk(in_mu);
+            const bool came = in_cv.wait_until(
+                lk, deadline, [&] { return !in_lines.empty() || !pending_prompt_replies_.empty() || in_eof; });
+            if (!pending_prompt_replies_.empty()) replies.swap(pending_prompt_replies_);
+            if (!in_lines.empty()) {
+                out = std::move(in_lines.front());
+                in_lines.pop_front();
+                status = 1;
+            } else if (in_eof) {
+                status = -1;
+            } else if (!came) {
+                timed_out = true;
+            }
+        }
+        if (!replies.empty()) {
+            for (const std::string& r : replies) std::printf("%s\n", r.c_str());
+            std::fflush(stdout);
+        }
+        if (status != 0 || timed_out) {
+            gap_idle_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();   // idle (decode_gaps.hpp)
+            return status;
+        }
+    }
 }
 
 bool Runtime::halted() {
@@ -264,6 +304,7 @@ int Runtime::init_protocol() {
             return (std::ptrdiff_t) moengine::platform::pipe_read(0, chunk, sizeof chunk);
         };
         auto getline_fd = [&](std::string& out) -> bool {
+            constexpr size_t kMaxLineBytes = 16u << 20;
             for (;;) {
                 const size_t nlpos = buf.find('\n');
                 if (nlpos != std::string::npos) {
@@ -271,10 +312,18 @@ int Runtime::init_protocol() {
                     buf.erase(0, nlpos + 1);
                     return true;
                 }
+                if (buf.size() >= kMaxLineBytes) {
+                    buf.clear();
+                    return false;
+                }
                 const std::ptrdiff_t n = read_some();
                 if (n == -2) return false;
                 if (n < 0 && errno == EINTR) continue;
-                if (n <= 0) {
+                if (n < 0) {
+                    buf.clear();
+                    return false;
+                }
+                if (n == 0) {
                     if (buf.empty()) return false;
                     out.swap(buf);
                     buf.clear();
@@ -324,10 +373,11 @@ int Runtime::init_protocol() {
                     char* nb_end = nullptr;
                     errno = 0;
                     const long long parsed = std::strtoll(tk[i].c_str(), &nb_end, 10);
-                    if (nb_end != tk[i].c_str() && *nb_end == '\0' && errno == 0) nbytes = parsed;
+                    if (nb_end != tk[i].c_str() && (size_t) (nb_end - tk[i].c_str()) == tk[i].size() && errno == 0) nbytes = parsed;
                 }
             }
-            if (tk.size() < lead || (is_geni && emb_path.empty()) || nbytes < 0 || nbytes > (1LL << 31)) {
+            constexpr long long kMaxTextPayloadBytes = 256LL << 20;
+            if (tk.size() < lead || (is_geni && emb_path.empty()) || nbytes < 0 || nbytes > kMaxTextPayloadBytes) {
                 line_out = is_geni
                                ? "ERR_GENT bad header: GENIT <max_new> [k=v ...] <emb_path> <nbytes> [plain=a:b,...]"
                                : "ERR_GENT bad header: GENT <max_new> [k=v ...] <nbytes> [plain=a:b,...]";
@@ -338,11 +388,16 @@ int Runtime::init_protocol() {
             if (!text_tokenizer_note.empty()) { line_out = "ERR_GENT " + text_tokenizer_note; return true; }
             std::vector<moengine::program::Tokenizer::Span> spans;
             for (size_t p = 0; p < plain_text.size();) {
+                const char* s1 = plain_text.c_str() + p;
+                errno = 0;
                 char* e1 = nullptr;
-                const unsigned long long a = std::strtoull(plain_text.c_str() + p, &e1, 10);
-                if (*e1 != ':') break;
+                const unsigned long long a = std::strtoull(s1, &e1, 10);
+                if (errno != 0 || e1 == s1 || *e1 != ':') { line_out = "ERR_GENT bad plain= span"; return true; }
+                const char* s2 = e1 + 1;
+                errno = 0;
                 char* e2 = nullptr;
-                const unsigned long long b = std::strtoull(e1 + 1, &e2, 10);
+                const unsigned long long b = std::strtoull(s2, &e2, 10);
+                if (errno != 0 || e2 == s2 || (*e2 != ',' && *e2 != '\0')) { line_out = "ERR_GENT bad plain= span"; return true; }
                 spans.push_back({(size_t) a, (size_t) b});
                 p = (size_t) (e2 - plain_text.c_str());
                 if (p < plain_text.size() && plain_text[p] == ',') ++p;
@@ -354,16 +409,18 @@ int Runtime::init_protocol() {
             if (tk[0] == "PROMPT") {
                 const size_t n = tids.size();
                 const uint64_t handle = hold_prompt({std::move(tids), false});
-                std::printf("PROMPT %llu %zu\n", (unsigned long long) handle, n);
-                std::fflush(stdout);
+                enqueue_prompt_reply("PROMPT " + std::to_string((unsigned long long) handle) + " " + std::to_string(n));
                 line_out.clear();
                 return true;
             }
             std::lock_guard<std::mutex> lk(gent_mu);
+            constexpr size_t kGentIdsMax = 256;
+            if (gent_ids.size() >= kGentIdsMax) {
+                line_out = "ERR_GENT too many queued prompts";
+                return true;
+            }
             const uint64_t seq = ++gent_seq;
             gent_ids[seq] = std::move(tids);
-            constexpr size_t kGentIdsMax = 256;
-            while (gent_ids.size() > kGentIdsMax) gent_ids.erase(gent_ids.begin());   // cap unclaimed requests
             line_out = is_geni ? (head + " " + emb_path + " @" + std::to_string(seq))
                                : (head + " @" + std::to_string(seq));
             return true;
@@ -381,6 +438,7 @@ int Runtime::init_protocol() {
                     trace_ticket_.store(t);   // the ticket before state 1, so the command thread finds it
                     trace_state_.store(1);
                 } else trace_state_.store(2);
+                continue;
             }
             if (l.rfind("PROMPTI", 0) == 0) {
                 take_prompt_ids(l);
@@ -392,9 +450,9 @@ int Runtime::init_protocol() {
                 const bool prompt = l.rfind("PROMPT ", 0) == 0;
                 std::string rewritten;
                 const bool framed = take_text(l, rewritten);
-                if (prompt && !rewritten.empty()) {   // refused: said at once, like the answer
-                    std::printf("PROMPT ERR %s\n", rewritten.rfind("ERR_GENT ", 0) == 0 ? rewritten.c_str() + 9 : rewritten.c_str());
-                    std::fflush(stdout);
+                if (prompt && !rewritten.empty()) {   // refused: enqueued for the command thread
+                    enqueue_prompt_reply(std::string("PROMPT ERR ") +
+                                         (rewritten.rfind("ERR_GENT ", 0) == 0 ? rewritten.c_str() + 9 : rewritten.c_str()));
                     rewritten.clear();
                 }
                 if (prompt) {

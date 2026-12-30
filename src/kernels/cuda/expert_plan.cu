@@ -5,6 +5,7 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <stdexcept>
 #include <string>
 
@@ -188,10 +189,17 @@ void moe_plan(const int32_t* ids, int rows, int k, int n_expert, const unsigned 
         launch_pdl(moe_plan_kernel<256>, dim3(1), dim3(256), smem(256), (cudaStream_t) stream, ids, n, n_expert, blobs, ptr,
                    start, n_groups, dst, tok, k, tally, rec_blobs, rec_n);
     else {
-        static const bool wide = cudaFuncSetAttribute(moe_plan_kernel<512>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                      (int) smem(512) - (int) ((size_t) n * sizeof(int32_t)) +
-                                                          kPlanMaxPairs * (int) sizeof(int32_t)) == cudaSuccess;
-        if (!wide) throw std::runtime_error("moe_plan: the 512-expert plan's shared memory");
+        static std::atomic<bool> wide[64];
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64)
+            throw std::runtime_error("moe_plan: invalid CUDA device");
+        if (!wide[dev].load(std::memory_order_acquire)) {
+            if (cudaFuncSetAttribute(moe_plan_kernel<512>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     (int) smem(512) - (int) ((size_t) n * sizeof(int32_t)) +
+                                         kPlanMaxPairs * (int) sizeof(int32_t)) != cudaSuccess)
+                throw std::runtime_error("moe_plan: the 512-expert plan's shared memory");
+            wide[dev].store(true, std::memory_order_release);
+        }
         launch_pdl(moe_plan_kernel<512>, dim3(1), dim3(512), smem(512), (cudaStream_t) stream, ids, n, n_expert, blobs, ptr,
                    start, n_groups, dst, tok, k, tally, rec_blobs, rec_n);
     }

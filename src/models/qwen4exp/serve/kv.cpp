@@ -14,7 +14,7 @@ int64_t QfnEngine::cache_floor_slots() {
     if (!pf_parts.empty() && pf_parts[0].first >= 0) {
         const int64_t k = part_slots(pf_parts[0], 256);
         f = k + 128;
-        if (o.prefill_auto) f = std::max<int64_t>(f, (k * 100 + auto_lend_pct - 1) / auto_lend_pct);
+        if (o.prefill_auto && auto_lend_pct > 0) f = std::max<int64_t>(f, (k * 100 + auto_lend_pct - 1) / auto_lend_pct);
     }
     f = moengine::program::floor_with_chunk(f, min_cache_slots());
     return std::min<int64_t>(f, xcache.full_slots());
@@ -399,12 +399,14 @@ bool QfnEngine::kv_fit(moengine::core::SessionState& s, int64_t cells, std::stri
             add = (int64_t) moengine::core::session_kv_grow_bytes(s, cells);
         }
     }
+    bool shrank = false;
     if (add > room && xcache.segmented()) {
         // whole tail segments: everything from the first one at or past `keep` goes
         const int64_t gran = (int64_t) std::max<uint64_t>(moengine::core::vmm::granularity(), 1);
         const int64_t keep = std::max<int64_t>(0, (xcache.mapped_bytes() - (add - room)) / gran * gran);
         if (kv_keep_routed && !move_routed_below(xcache.slots_after_shrink(keep), "elastic KV", e)) return false;
         if (!xcache.shrink(keep, e)) return false;
+        shrank = true;
         const int64_t live = xcache.slots();
         std::vector<int32_t> off;
         for (size_t i = 0; i < host_res.size(); ++i)
@@ -417,7 +419,11 @@ bool QfnEngine::kv_fit(moengine::core::SessionState& s, int64_t cells, std::stri
         relend();
         // a long prompt's cells take a block of CUDA0's cache: its experts go to the peer; a short request's few
         // are left to the adaptive rounds
-        if (cells - had >= kPeerTakeCells && !peer_take(off, e)) return false;
+        if (cells - had >= kPeerTakeCells && !peer_take(off, e)) {
+            std::string rerr;
+            (void) cache_regrow(rerr);
+            return false;
+        }
     }
     {   // what the shrink freed, against what the grow needs: a cache that cannot give more leaves the request short of room
         size_t fa = 0, ta = 0;
@@ -425,6 +431,7 @@ bool QfnEngine::kv_fit(moengine::core::SessionState& s, int64_t cells, std::stri
         const int64_t left = std::max<int64_t>(0, (int64_t) fa - ((int64_t) o.vram_reserve_mib << 20) - headroom);
         if (add > left) {
             kv_short = true;
+            if (shrank) { std::string rerr; (void) cache_regrow(rerr); }
             e = "elastic KV: +" + std::to_string(add >> 20) + " MiB of KV and state would pass the VRAM the pool may use (" +
                 std::to_string(left >> 20) + " MiB left above the reserve and the window graphs' room)";
             return false;
@@ -432,6 +439,7 @@ bool QfnEngine::kv_fit(moengine::core::SessionState& s, int64_t cells, std::stri
     }
     if (!moengine::core::session_kv_map(s, cells, e)) {
         kv_short = e.rfind(moengine::core::kKvNoVram, 0) == 0;   // no VRAM beyond the prediction: the request waits for room, as a refused fit
+        if (shrank) { std::string rerr; (void) cache_regrow(rerr); }
         e = "elastic KV: " + e;
         return false;
     }

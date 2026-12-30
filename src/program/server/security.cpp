@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include "moengine/platform/net.hpp"
 #include <fstream>
 
 namespace moengine::program::serve_cpp {
@@ -59,12 +60,8 @@ bool is_ipv4(std::string_view s) {
 }
 
 bool is_ipv6(std::string_view s) {
-    if (s.find(':') == std::string_view::npos) return false;
-    for (char c : s) {
-        const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == ':' || c == '.';
-        if (!ok) return false;
-    }
-    return true;
+    if (s.find(':') == std::string_view::npos || s.size() > 64) return false;
+    return moengine::platform::is_valid_ipv6_literal(s);
 }
 
 bool name_in(std::string_view name, const std::set<std::string>& names) {
@@ -222,7 +219,7 @@ bool host_allowed(std::string_view host, const SecurityPolicy& policy) {
     if (policy.any_host) return true;
     const std::string name = host_name(trimmed);
     if (name.empty()) return false;
-    if (is_ip(name) || name == "localhost") return true;
+    if (is_loopback_name(name) || name == "localhost") return true;
     const std::string_view suffix = ".localhost";
     if (name.size() > suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) {
         return true;
@@ -249,11 +246,7 @@ bool origin_allowed(std::string_view origin, std::string_view host, const Securi
     }
     const std::string h_low = lower_copy(trim_copy(host));
     if (!h_low.empty() && rest == h_low) return true;
-    const std::string_view suffix = ".localhost";
-    if (is_loopback_name(name) ||
-        (name.size() > suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0)) {
-        return true;
-    }
+    if (h_low.empty() && is_loopback_name(name)) return true;
     return name_in(name, policy.host_names);
 }
 

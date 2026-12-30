@@ -222,7 +222,7 @@ int sm_count() {
     static std::mutex mu;
     static std::map<int, int> known;
     int dev = plan_dev.load(std::memory_order_relaxed);
-    if (dev < 0) cudaGetDevice(&dev);
+    if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) return 1;
     std::lock_guard<std::mutex> lock(mu);
     const auto it = known.find(dev);
     if (it != known.end()) return it->second;
@@ -237,7 +237,7 @@ int resident(const Kernel& k) {
     static std::mutex mu;
     static std::map<std::pair<int, const void*>, int> known;   // per device and kernel: blocks per SM
     int dev = 0;
-    cudaGetDevice(&dev);
+    if (cudaGetDevice(&dev) != cudaSuccess) return sm_count();
     int per_sm = 0;
     {
         std::lock_guard<std::mutex> lock(mu);
@@ -245,7 +245,7 @@ int resident(const Kernel& k) {
         if (it != known.end()) {
             per_sm = it->second;
         } else {
-            cudaFuncSetAttribute(k.fn, cudaFuncAttributeMaxDynamicSharedMemorySize, k.smem);
+            if (cudaFuncSetAttribute(k.fn, cudaFuncAttributeMaxDynamicSharedMemorySize, k.smem) != cudaSuccess) { check("window gemm: smem opt-in"); return sm_count(); }
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, k.fn, k.threads, k.smem);
             check("window gemm: occupancy");
             per_sm = known[{dev, (const void*) k.fn}] = std::max(1, per_sm);

@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -214,9 +216,19 @@ bool load_tiktoken(const std::string& dir, int64_t vocab_size, std::vector<std::
             err = "tiktoken.model: bad base64";
             return false;
         }
-        t.rank = std::atoll(line.c_str() + sp + 1);
+        const char* rbeg = line.c_str() + sp + 1;
+        const char* rend = line.c_str() + line.size();
+        const auto rc = std::from_chars(rbeg, rend, t.rank);
+        if (rc.ec != std::errc{} || rc.ptr != rend || t.rank < 0) {
+            err = "tiktoken.model: invalid rank";
+            return false;
+        }
         ranked.push_back(std::move(t));
         if (end == text.size()) break;
+    }
+    if (vocab_size <= 0) {
+        err = "tiktoken.model: invalid vocabulary size";
+        return false;
     }
     if (ranked.size() > (size_t) vocab_size) {
         err = "tiktoken.model: more entries than the config's vocabulary";
@@ -430,8 +442,8 @@ bool load_tekken(const std::string& dir, int64_t spec_vocab_size, std::vector<st
     }
 
     const int64_t target = spec_vocab_size > 0 ? spec_vocab_size : default_vocab_size;
-    if (target <= 0) {
-        err = "tekken.json: no vocabulary size";
+    if (target <= 0 || default_num_special_tokens < 0) {
+        err = "tekken.json: invalid vocabulary or special token size";
         return false;
     }
     // fill the whole id space with control-token placeholders first; the entries below overwrite what they name
@@ -459,8 +471,8 @@ bool load_tekken(const std::string& dir, int64_t spec_vocab_size, std::vector<st
     std::vector<RankedToken> kept;
     kept.reserve(ranked.size());
     for (const RankedToken& t : ranked) {
+        if (t.rank < 0 || t.rank >= target - default_num_special_tokens) continue;
         const int64_t id = default_num_special_tokens + t.rank;
-        if (id >= target) continue;
         tokens[(size_t) id] = spell(t.raw);
         types[(size_t) id] = kTokenNormal;
         kept.push_back(t);
@@ -582,9 +594,13 @@ void put_meta_value(std::string& out, const MetaValue& v) {
         case MetaType::BOOL: out += v.u ? "true" : "false"; break;
         case MetaType::F32:
         case MetaType::F64: {
-            char buf[40];
-            std::snprintf(buf, sizeof buf, "%.17g", v.f);
-            out += buf;
+            if (!std::isfinite(v.f)) {
+                out += "null";
+            } else {
+                char buf[40];
+                std::snprintf(buf, sizeof buf, "%.17g", v.f);
+                out += buf;
+            }
             break;
         }
         case MetaType::STRING: put_json_string(out, v.s); break;
@@ -868,6 +884,10 @@ bool TokenizerSections::load(const std::string& dir, const TokenizerSpec& spec, 
                                     : "the tokenizer.json is a byte-fallback BPE, which the model's pre-tokenizer does not read");
             return false;
         }
+        if (spec.vocab_size <= 0) {
+            err = "tokenizer.json: invalid vocabulary size";
+            return false;
+        }
         tokens.assign((size_t) spec.vocab_size, {});
         token_types.assign((size_t) spec.vocab_size, kTokenUnused);
         if (spec.byte_fallback) {
@@ -892,6 +912,10 @@ bool TokenizerSections::load(const std::string& dir, const TokenizerSpec& spec, 
             }
             for (size_t i = 0; i < merge_pairs.size(); ++i) {
                 const size_t sp = merge_pairs[i].find(' ');
+                if (sp == std::string::npos) {
+                    err = "tokenizer.json: malformed merge '" + merge_pairs[i] + "' (missing space)";
+                    return false;
+                }
                 const std::string a = merge_pairs[i].substr(0, sp), b = merge_pairs[i].substr(sp + 1);
                 auto ia = spelled.find(a), ib = spelled.find(b);
                 if (ia == spelled.end() || ib == spelled.end()) {

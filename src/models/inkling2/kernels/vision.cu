@@ -1,6 +1,7 @@
 // src/models/inkling2/kernels/vision.cu - Blackwell CUDA kernels for Inkling 2 vision tower (inkling2v).
 // Authored by Gemini (Antigravity); faithful to official vLLM Inkling2VisionEncoder / ops/vision.py.
 #include "moengine/models/inkling2/vision_kernels.hpp"
+#include "moengine/log.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -126,7 +127,7 @@ __global__ void vision_embed_tokens_kernel(const uint16_t* __restrict__ patch_em
     float sum = 0.0f;
     if (row == 0) {
         int ri = 0;
-        for (int d = threadIdx.x; d < dim; d += kThreads, ++ri) {
+        for (int d = threadIdx.x; d < dim && ri < kMaxRegs; d += kThreads, ++ri) {
             const float h = round_bf16_f32_d(bf16_to_f32_d(class_emb[d]) + bf16_to_f32_d(cls_pos[d]));
             reg[ri] = h;
             sum += h;
@@ -338,7 +339,7 @@ __global__ void vision_scaled_res_norm_kernel(uint16_t* __restrict__ hidden,
     float reg[kMaxRegs];
     float sum = 0.0f;
     int ri = 0;
-    for (int d = threadIdx.x; d < dim; d += kThreads, ++ri) {
+    for (int d = threadIdx.x; d < dim && ri < kMaxRegs; d += kThreads, ++ri) {
         const float ug = round_bf16_f32_d(bf16_to_f32_d(up[d]) * bf16_to_f32_d(gamma[d]));
         const uint16_t hb = f32_to_bf16_d(bf16_to_f32_d(hp[d]) + ug);
         hp[d] = hb;
@@ -452,7 +453,11 @@ void vision_rotary_qk_2d(uint16_t* qkv_bf16, int grid_h, int grid_w,
 
 void vision_full_attn(const uint16_t* qkv_bf16, int T_vit, int num_heads, int head_dim,
                       float scale, uint16_t* out_bf16, void* stream) {
-    if (T_vit <= 0 || head_dim != 64) return;
+    if (T_vit <= 0) return;
+    if (head_dim != 64) {
+        moengine::log::warn("inkling2 vision", "unsupported head_dim=%d (only 64 supported)", head_dim);
+        return;
+    }
     const int bx = (T_vit + 3) / 4;
     vision_full_attn_hd64_kernel<<<dim3(bx, num_heads), 128, 0, static_cast<cudaStream_t>(stream)>>>(
         qkv_bf16, T_vit, num_heads, scale, out_bf16);

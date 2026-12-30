@@ -28,6 +28,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <climits>
 #include <cstddef>
 #include <condition_variable>
 #include <deque>
@@ -214,7 +215,15 @@ int adapter_generate(moengine::model::ModelSession* sess, const std::vector<int6
         moengine::log::error("moengine generate", "every --image needs an --image-at");
         return 2;
     }
-    std::vector<int32_t> toks(prompt.begin(), prompt.end());
+    std::vector<int32_t> toks;
+    toks.reserve(prompt.size());
+    for (int64_t id : prompt) {
+        if (id < 0 || id > INT32_MAX) {
+            moengine::log::error("moengine generate", "prompt token id out of int32 range: %lld", (long long) id);
+            return 2;
+        }
+        toks.push_back((int32_t) id);
+    }
     // the pictures, encoded before the prompt runs
     std::vector<AdapterImage> blocks(images.size());
     for (size_t i = 0; i < images.size(); ++i) {

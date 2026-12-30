@@ -327,12 +327,17 @@ bool parse_serve_config_json(const std::string& json_text, const std::string& ba
                     return false;
                 }
             }
-            if (k == "ram-utilization" && v.is_number() && out.ram_utilization == 0.0) {
+            if (k == "ram-utilization" && v.is_number()) {
                 if (v.as_double() <= 0.0 || v.as_double() > 1.0) {
                     err = "ram-utilization must be in (0, 1]";
                     return false;
                 }
+                if (out.ram_floor_mib > 0) {
+                    err = "config cannot set both ram-utilization and ram-reserve-mib";
+                    return false;
+                }
                 out.ram_utilization = v.as_double();
+                continue;
             }
             if (k == "fit-max-tokens" && v.is_bool()) {
                 shared_fit_max_tokens = v.b;

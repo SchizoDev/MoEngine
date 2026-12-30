@@ -66,6 +66,7 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         bool parsed = true;
         if (a == "--help" || a == "-h") { usage(); return 0; }
         else if (a == "--model") o.model = next("--model");
+        else if (a.rfind("--model=", 0) == 0) o.model = a.substr(8);
         else if (a == "--tokens") {
             if (have_tokens) { moengine::log::error("moengine", "supply one token input only"); return 2; }
             std::string e;
@@ -104,7 +105,7 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--dflash2-dir") o.dflash2_dir = next("--dflash2-dir");
         else if (a == "--lora") {
             o.lora_path = next("--lora");
-            o.lossy.push_back({"--lora " + o.lora_path, "runtime LoRA adapter overlay: " + o.lora_path});
+            if (!missing_val) o.lossy.push_back({"--lora " + o.lora_path, "runtime LoRA adapter overlay: " + o.lora_path});
         }
         else if (a == "--lora-scale") {
             const char* raw = next("--lora-scale");
@@ -580,8 +581,8 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             }
             if (code != 0) return code;
         }
-        if (missing_val) return 2;
         }
+        if (missing_val) return 2;
     }
     if (o.vram_profile == "16g") {
         // Composable 16 GiB consumer-card defaults: never silently re-quantizes weights.

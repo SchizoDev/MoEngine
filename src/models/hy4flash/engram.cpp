@@ -141,7 +141,8 @@ void EngramTables::compute_rows(int ei, const int32_t* tokens, int T, int64_t po
                 else if (prev_tokens != nullptr) raw_id = prev_tokens[off - 1 - t];
                 cid = map_tok(raw_id);
             }
-            mixed[off] = cid * lt.multipliers[static_cast<size_t>(off)];
+            mixed[off] = static_cast<int64_t>(static_cast<uint64_t>(cid) *
+                                              static_cast<uint64_t>(lt.multipliers[static_cast<size_t>(off)]));
         }
         int64_t rolling = mixed[0];
         for (int order = 2; order <= max_ngram_size_; ++order) {

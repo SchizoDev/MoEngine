@@ -254,8 +254,15 @@ __device__ void router_select_token(const float* __restrict__ logits, const floa
     __syncthreads();
     if (e == 0 && gate == 2) {   // softmax over the chosen logits, the largest first
         float sum = 0.f;
-        for (int r = 0; r < k; ++r) sum += expf(sh.sel[r] - sh.sel[0]);
-        for (int r = 0; r < k; ++r) weights[r] = expf(sh.sel[r] - sh.sel[0]) / sum * scale;
+        if (isfinite(sh.sel[0])) {
+            for (int r = 0; r < k; ++r) sum += expf(sh.sel[r] - sh.sel[0]);
+        }
+        if (isfinite(sum) && sum > 0.f) {
+            for (int r = 0; r < k; ++r) weights[r] = expf(sh.sel[r] - sh.sel[0]) / sum * scale;
+        } else {
+            const float u = scale / (float) k;
+            for (int r = 0; r < k; ++r) weights[r] = u;
+        }
     } else if (e == 0) {
         float sum = 0.f;
         for (int r = 0; r < k; ++r) sum += sh.sel[r];
@@ -409,12 +416,13 @@ router_select_warp_kernel(const float* __restrict__ logits, const float* __restr
         if ((bi & 31) == lane) used |= 1u << (bi >> 5);
     }
     if (gate == 2) {   // softmax over the chosen logits, the largest first
-        const float x = expf(sel_s - __shfl_sync(0xffffffffu, sel_s, 0));
+        const float s0 = __shfl_sync(0xffffffffu, sel_s, 0);
+        const float x = isfinite(s0) ? expf(sel_s - s0) : 0.f;
         float sum = 0.f;
         for (int r = 0; r < k; ++r) sum += __shfl_sync(0xffffffffu, x, r);
         if (lane < k) {
             ids[(size_t) t * k + lane] = sel_id;
-            weights[(size_t) t * k + lane] = x / sum * scale;
+            weights[(size_t) t * k + lane] = (isfinite(sum) && sum > 0.f) ? (x / sum * scale) : (scale / (float) k);
         }
         return;
     }
@@ -522,7 +530,6 @@ void router_select(const float* logits, const float* bias, int n_tokens, const R
     else
         launch_pdl(router_select_kernel, dim3(n_tokens), dim3(a.n_expert), 0, st, logits, bias, a.n_expert, a.k, a.weight_scale,
                    (int) a.gate, ids, weights);
-    if (!stream) cudaStreamSynchronize(nullptr);
 }
 
 }  // namespace moengine::kernels

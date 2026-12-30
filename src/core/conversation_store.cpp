@@ -71,6 +71,8 @@ struct Header {
     uint32_t state_cvec;                 // 1: the loaded control vector was on
     int32_t state_lora, state_steer, state_alpha;   // CacheModifierKey: the slot's LoRA and steering
     uint32_t state_mode;
+    int32_t state_lora_milli;
+    uint32_t state_pad;
     uint64_t identity, key, prefix_key, file_bytes;
     int64_t geometry[18];
     int64_t layer_lo, layer_hi;
@@ -140,7 +142,7 @@ struct ReadFd {
 uint64_t key_of(const int32_t* ids, size_t n, const std::vector<ConversationImageKey>& imgs, uint64_t state_hash) {
     uint64_t h = conversation_store_hash(ids, n * sizeof(int32_t), 1 + state_hash);
     for (const auto& k : imgs) {
-        if (k.start >= (int64_t) n) continue;
+        if (k.start < 0 || k.start >= (int64_t) n) continue;
         h = conversation_store_hash(&k.start, sizeof k.start, h);
         h = conversation_store_hash(&k.hash, sizeof k.hash, h);
     }
@@ -169,6 +171,7 @@ ConversationStateKey state_of(const Header& h) {
     k.mod.steer_id = h.state_steer;
     k.mod.alpha_milli = h.state_alpha;
     k.mod.steer_mode = h.state_mode;
+    k.mod.lora_milli = h.state_lora_milli;
     return k;
 }
 
@@ -178,6 +181,8 @@ void set_state(Header& h, const ConversationStateKey& k) {
     h.state_steer = k.mod.steer_id;
     h.state_alpha = k.mod.alpha_milli;
     h.state_mode = k.mod.steer_mode;
+    h.state_lora_milli = k.mod.lora_milli;
+    h.state_pad = 0;
 }
 
 // the images of `all` that start before `tokens`

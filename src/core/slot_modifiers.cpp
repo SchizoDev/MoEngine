@@ -29,10 +29,14 @@ CacheModifierKey make_cache_modifier_key(const SlotModifier& m, int32_t lora_mil
         k.lora_id = m.lora_id;
         k.lora_milli = lora_milli;
     }
-    const bool steer_on = m.steer_id >= 0 && std::isfinite(m.steer_alpha) && std::fabs(m.steer_alpha) >= 1e-4f;
+    const bool steer_on = m.steer_id >= 0 && std::isfinite(m.steer_alpha) && std::fabs(m.steer_alpha) >= 5e-4f;
     if (steer_on) {
         k.steer_id = m.steer_id;
-        k.alpha_milli = static_cast<int32_t>(std::lround(static_cast<double>(m.steer_alpha) * 1000.0));
+        const double scaled = static_cast<double>(m.steer_alpha) * 1000.0;
+        constexpr double kMaxMilli = static_cast<double>(std::numeric_limits<int32_t>::max());
+        constexpr double kMinMilli = static_cast<double>(std::numeric_limits<int32_t>::min());
+        const double clamped = std::max(kMinMilli, std::min(kMaxMilli, scaled));
+        k.alpha_milli = static_cast<int32_t>(std::lround(clamped));
         k.steer_mode = m.flags & kSteerModeMask;
     }
     return k;
@@ -358,7 +362,9 @@ const LoraAdapterMeta* LoraPool::meta(int32_t lora_id) const {
 
 float LoraPool::adapter_scale(int32_t lora_id) const {
     const LoraAdapterMeta* m = meta(lora_id);
-    return m == nullptr || m->rank <= 0 ? 1.0f : m->alpha / static_cast<float>(m->rank);
+    if (m == nullptr || m->rank <= 0 || !std::isfinite(m->alpha)) return 1.0f;
+    const float s = m->alpha / static_cast<float>(m->rank);
+    return std::isfinite(s) ? s : 1.0f;
 }
 
 int32_t LoraPool::module_index(int32_t lora_id, const std::string& module) const {
@@ -376,6 +382,7 @@ bool LoraPool::delta_f32(int32_t lora_id, int32_t module, const float* x, float*
     }
     const LoraTensor& t = (*ts)[static_cast<size_t>(module)];
     const float effective_scale = scale * adapter_scale(lora_id);
+    if (!std::isfinite(scale) || !std::isfinite(effective_scale)) return false;
     std::vector<float> ax(static_cast<size_t>(t.rank), 0.0f);
     for (int32_t r = 0; r < t.rank; ++r) {   // A x
         const float* row = t.a.data() + static_cast<size_t>(r) * static_cast<size_t>(t.in_dim);

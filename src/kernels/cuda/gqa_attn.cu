@@ -1565,7 +1565,7 @@ void gqa_decode_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
                      int64_t pos0, int T, float* scratch, int64_t max_cells, float* out, void* stream,
                      const int32_t* pos_dev, KvInt8 q8, const float* gate_q, uint16_t* gated16, KvFar far_kv,
                      const uint32_t* tree_mask) {
-    if (T < 1 || T > kGqaMaxWindow || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX || pos0 + T > max_cells) {
+    if (T < 1 || T > kGqaMaxWindow || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX || pos0 < 0 || max_cells <= 0 || pos0 + T > max_cells) {
         moengine::log::error("moengine", "gqa_decode_attn: invalid arguments");
         return;
     }
@@ -1581,7 +1581,7 @@ void gqa_decode_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
 
 void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* segs, int n_seg, float* scratch,
                           int64_t max_cells, float* out, void* stream, const float* gate_q, uint16_t* gated16) {
-    if (n_seg < 1 || n_seg > kMaxSegs || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX) {
+    if (n_seg < 1 || n_seg > kMaxSegs || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX || max_cells <= 0) {
         moengine::log::error("moengine", "gqa_decode_attn_segs: invalid arguments");
         return;
     }
@@ -1589,7 +1589,7 @@ void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* se
     d.n = n_seg;
     for (int k = 0; k < n_seg; ++k) {
         const GqaSeg& g = segs[k];
-        if (g.T < 1 || g.pos0 + g.T > max_cells || d.row0[k] + g.T > kGqaMaxWindow ||
+        if (g.T < 1 || g.pos0 < 0 || g.pos0 + g.T > max_cells || d.row0[k] + g.T > kGqaMaxWindow ||
             (g.q8.bf16 != segs[0].q8.bf16) || (g.q8.bf16 && g.q8.k)) {
             moengine::log::error("moengine", "gqa_decode_attn_segs: invalid segment");
             return;
@@ -1649,7 +1649,7 @@ void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, co
     d.n = n_seg;
     for (int k = 0; k < n_seg; ++k) {
         const GqaWindowSeg& g = segs[k];
-        if (g.T < 1 || g.window <= 0 || g.pos0 < 0 || g.cap <= 0 || g.hi < g.pos0 + g.T || g.min_pos < 0 ||
+        if (g.T < 1 || g.T > kGqaMaxWindow || g.window <= 0 || g.pos0 < 0 || g.cap <= 0 || g.hi < g.pos0 + g.T || g.min_pos < 0 ||
             g.min_pos > g.pos0 || (g.q8.k != nullptr) != (segs[0].q8.k != nullptr) ||
             (g.q8.fp4 && !(g.q8.k != nullptr)) || (g.q8.bf16 != segs[0].q8.bf16) || (g.q8.bf16 && g.q8.k)) {
             moengine::log::error("moengine", "gqa_window_attn_segs: invalid segment");

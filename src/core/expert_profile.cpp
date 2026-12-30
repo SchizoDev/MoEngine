@@ -7,6 +7,8 @@
 #include <filesystem>
 #include <limits>
 #include <utility>
+#include "moengine/platform/file.hpp"
+#include "moengine/platform/system.hpp"
 
 namespace moengine::core {
 
@@ -115,7 +117,8 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
     }
     const uint32_t hdr[5] = {1u, (uint32_t) n_layers, (uint32_t) n_expert, (uint32_t) ranked.size(),
                              (uint32_t) ranked.size()};
-    const std::string tmp = path + ".tmp";
+    const long long pid = (long long) moengine::platform::process_id();
+    const std::string tmp = path + "." + std::to_string(pid) + ".tmp";
     std::FILE* f = std::fopen(tmp.c_str(), "wb");
     if (f == nullptr) {
         err = "write_expert_profile: cannot create " + tmp;
@@ -123,7 +126,9 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
     }
     bool ok = std::fwrite(hdr, 4, 5, f) == 5 &&
               (pairs.empty() || std::fwrite(pairs.data(), 2, pairs.size(), f) == pairs.size()) &&
-              std::fwrite(table.data(), 4, table.size(), f) == table.size();
+              std::fwrite(table.data(), 4, table.size(), f) == table.size() &&
+              std::fflush(f) == 0;
+    if (ok) ok = moengine::platform::sync_fd(moengine::platform::file_fd(f));
     ok = (std::fclose(f) == 0) && ok;
     std::error_code ec;
     if (ok) std::filesystem::rename(tmp, path, ec);

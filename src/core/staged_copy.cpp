@@ -86,16 +86,20 @@ bool StagedCopy::copy(void* dst, const void* src, uint64_t bytes, std::string& e
             ok = cudaMemcpyAsync(dst, src, (size_t) bytes, cudaMemcpyHostToDevice, dst_stream_) == cudaSuccess;
         } else {
             const int b = next_;
-            next_ = (next_ + 1) % kBufs;
             {
                 const OnDevice on(src_dev_);
                 ok = cudaMemcpyAsync(dst, src, (size_t) bytes, cudaMemcpyDeviceToHost, src_stream_) == cudaSuccess &&
                      cudaEventRecord(d2h_[b], src_stream_) == cudaSuccess;
             }
-            const OnDevice on(dst_dev_);
-            ok = ok && cudaStreamWaitEvent(dst_stream_, d2h_[b], 0) == cudaSuccess &&
-                 cudaEventRecord(h2d_[b], dst_stream_) == cudaSuccess;
-            live_[b] = ok;
+            if (ok) {
+                const OnDevice on(dst_dev_);
+                ok = cudaStreamWaitEvent(dst_stream_, d2h_[b], 0) == cudaSuccess &&
+                     cudaEventRecord(h2d_[b], dst_stream_) == cudaSuccess;
+            }
+            if (ok) {
+                live_[b] = true;
+                next_ = (next_ + 1) % kBufs;
+            }
         }
         if (!ok) err = std::string("a staged copy between two cards: ") + cudaGetErrorString(cudaGetLastError());
         return ok;
@@ -119,6 +123,15 @@ bool StagedCopy::copy(void* dst, const void* src, uint64_t bytes, std::string& e
         }
         if (!ok) {
             err = std::string("a staged copy between two cards: ") + cudaGetErrorString(cudaGetLastError());
+            {
+                const OnDevice on(src_dev_);
+                if (src_stream_) (void) cudaStreamSynchronize(src_stream_);
+            }
+            {
+                const OnDevice on(dst_dev_);
+                if (dst_stream_) (void) cudaStreamSynchronize(dst_stream_);
+            }
+            (void) cudaGetLastError();
             return false;
         }
         live_[b] = true;
@@ -143,17 +156,21 @@ bool StagedCopy::copy_2d(void* dst, size_t dst_pitch, const void* src, size_t sr
                                    dst_stream_) == cudaSuccess;
         } else {
             const int b = next_;
-            next_ = (next_ + 1) % kBufs;
             {
                 const OnDevice on(src_dev_);
                 ok = cudaMemcpy2DAsync(dst, dst_pitch, src, src_pitch, width, rows, cudaMemcpyDeviceToHost,
                                        src_stream_) == cudaSuccess &&
                      cudaEventRecord(d2h_[b], src_stream_) == cudaSuccess;
             }
-            const OnDevice on(dst_dev_);
-            ok = ok && cudaStreamWaitEvent(dst_stream_, d2h_[b], 0) == cudaSuccess &&
-                 cudaEventRecord(h2d_[b], dst_stream_) == cudaSuccess;
-            live_[b] = ok;
+            if (ok) {
+                const OnDevice on(dst_dev_);
+                ok = cudaStreamWaitEvent(dst_stream_, d2h_[b], 0) == cudaSuccess &&
+                     cudaEventRecord(h2d_[b], dst_stream_) == cudaSuccess;
+            }
+            if (ok) {
+                live_[b] = true;
+                next_ = (next_ + 1) % kBufs;
+            }
         }
         if (!ok) err = std::string("a staged copy between two cards: ") + cudaGetErrorString(cudaGetLastError());
         return ok;
@@ -190,6 +207,15 @@ bool StagedCopy::copy_2d(void* dst, size_t dst_pitch, const void* src, size_t sr
         }
         if (!ok) {
             err = std::string("a staged copy between two cards: ") + cudaGetErrorString(cudaGetLastError());
+            {
+                const OnDevice on(src_dev_);
+                if (src_stream_) (void) cudaStreamSynchronize(src_stream_);
+            }
+            {
+                const OnDevice on(dst_dev_);
+                if (dst_stream_) (void) cudaStreamSynchronize(dst_stream_);
+            }
+            (void) cudaGetLastError();
             return false;
         }
         live_[b] = true;

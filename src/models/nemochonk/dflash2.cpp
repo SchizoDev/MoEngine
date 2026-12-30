@@ -85,12 +85,13 @@ bool Dflash2Drafter::bind(const DenseMatrix* head, const uint16_t* tok_embedding
                 moengine::kernels::row_logprobs_scratch_floats(B, static_cast<int>(n_vocab))) *
                 sizeof(float),
             ok));
-    picks_ = static_cast<int32_t*>(dev(64 * sizeof(int32_t), ok));
+    const size_t n_picks = static_cast<size_t>(std::max(64, B));
+    picks_ = static_cast<int32_t*>(dev(n_picks * sizeof(int32_t), ok));
     if (!ok) {
         err = "dflash2: out of device memory for target head buffers";
         return false;
     }
-    cudaMemset(picks_, 0, 64 * sizeof(int32_t));
+    cudaMemset(picks_, 0, n_picks * sizeof(int32_t));
 
     spec::Dflash2TargetHooks hooks;
     hooks.embed = [this, tok_embeddings](const int32_t* d_tok, int T, float* d_out, cudaStream_t s) {

@@ -108,7 +108,7 @@ int main() {
     CHECK(vt->read_expert(repo, 0, 2, got_exp.data(), got_exp.size(), err, sizeof(err)) == 0);
     CHECK(got_exp == exp_payload);
 
-    // CPU expert hook round-trip
+    // CPU expert hook must fail closed (refuse placeholder diagonal multiply per Pillar 3) without modifying out_act.
     const size_t stride = vt->cpu_act_stride(repo, 0);
     CHECK(stride == 4 * sizeof(float));
     std::vector<uint8_t> scratch(stride, 0);
@@ -118,11 +118,9 @@ int main() {
     const uint8_t* blobs[1] = {got_exp.data()};
     const float routing_w[1] = {0.5f};
     vt->moe_cpu(repo, 0, scratch.data(), blobs, routing_w, 1, out_act);
-    // expected: 0.5 * [2*1, -1*2, 0.5*4, 4*(-0.5)] = [1.0, -1.0, 1.0, -1.0]
-    CHECK(std::fabs(out_act[0] - 1.0f) < 1e-6f);
-    CHECK(std::fabs(out_act[1] + 1.0f) < 1e-6f);
-    CHECK(std::fabs(out_act[2] - 1.0f) < 1e-6f);
-    CHECK(std::fabs(out_act[3] + 1.0f) < 1e-6f);
+    for (int i = 0; i < 4; ++i) {
+        CHECK(out_act[i] == 0.0f);
+    }
 
     vt->close(repo);
     fs::remove_all(dir, ec);

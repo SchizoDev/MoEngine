@@ -208,9 +208,19 @@ bool QfnEngine::slot_running_restored(int b, int64_t pos, const uint8_t* head, s
     moengine::core::ConversationStateSizes z;
     if (!moengine::core::conversation_session_sizes(g, u, z, e)) return false;
     // the indexer's spare pooled row is a copy of the partial block's dead keys
-    const size_t row = (size_t) pos / (size_t) moengine::kernels::qsa_real_shapes().idx_block;
+    const int64_t idx_block = moengine::kernels::qsa_real_shapes().idx_block;
+    if (z.dead > 0 && (pos < 0 || idx_block <= 0)) {
+        e = "running state: invalid position or indexer block size";
+        return false;
+    }
+    const size_t row = idx_block > 0 && pos >= 0 ? (size_t) pos / (size_t) idx_block : 0;
     for (int64_t j = 0; z.dead > 0 && j < u.qsa_alloc; ++j) {
         const moengine::core::QsaState& st = u.qsa_states[u.qsa_ord0 + j];
+        if (st.idx_pooled == nullptr || st.idx_dead == nullptr || st.idx_pooled_rows <= 0 ||
+            row >= (size_t) st.idx_pooled_rows) {
+            e = "running state: indexer pooled buffer missing or row out of bounds";
+            return false;
+        }
         if (cudaMemcpyAsync(st.idx_pooled + row * (size_t) g.idx_key_dim, st.idx_dead, z.dead, cudaMemcpyDeviceToDevice, nullptr) != cudaSuccess) {
             e = std::string("running state: ") + cudaGetErrorString(cudaGetLastError());
             return false;

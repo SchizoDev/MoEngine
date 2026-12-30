@@ -131,6 +131,8 @@ void ElasticExpertCache::init_device_table(int n_moe, int n_exp) {
     if (num_moe_layers_ == 0 || num_experts_ == 0) {
         num_moe_layers_ = n_moe;
         num_experts_ = n_exp;
+    } else if (num_moe_layers_ != n_moe || num_experts_ != n_exp) {
+        return;
     }
     if (h_expert_table_.size() != total) {
         h_expert_table_.assign(total, nullptr);
@@ -153,7 +155,8 @@ void ElasticExpertCache::init_device_table(int n_moe, int n_exp) {
 
 void ElasticExpertCache::free_device_table() {
     if (d_expert_table_) {
-        cudaFree(d_expert_table_);
+        if (cudaDeviceSynchronize() != cudaSuccess) (void) cudaGetLastError();
+        if (cudaFree(d_expert_table_) != cudaSuccess) (void) cudaGetLastError();
         d_expert_table_ = nullptr;
     }
     h_expert_table_.clear();

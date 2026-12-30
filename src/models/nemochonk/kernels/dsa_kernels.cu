@@ -58,8 +58,10 @@ __device__ __forceinline__ float pow2_scale(float amax, float amax_floor = 0.0f,
     const float eff_amax = fmaxf(amax, amax_floor);
     const float s = fmaxf(eff_amax / 448.0f, scale_floor);
     if (s == 0.0f) return 0.0f;
+    if (!isfinite(s)) return 0.0f;
     const uint32_t b = __float_as_uint(s);
-    return __uint_as_float((b + 0x7FFFFFu) & 0x7F800000u);
+    const uint32_t rounded = (b + 0x7FFFFFu) & 0x7F800000u;
+    return __uint_as_float(rounded >= 0x7F800000u ? 0x7F000000u : rounded);
 }
 
 __device__ __forceinline__ uint8_t to_e4m3(float x) {

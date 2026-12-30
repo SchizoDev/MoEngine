@@ -23,6 +23,9 @@ __device__ __constant__ int8_t kIq4nlVals[16] = {
 };
 
 __device__ __forceinline__ int nearest_int(float v) {
+    if (!isfinite(v)) return 0;
+    if (v > 2147483520.0f) return 2147483520;
+    if (v < -2147483648.0f) return -2147483648;
     return static_cast<int>(rintf(v));
 }
 

@@ -76,6 +76,7 @@ constexpr float kClipStd[3] = {0.26862954f, 0.26130258f, 0.27577711f};
 
 InklingVisionEncoder::~InklingVisionEncoder() {
     if (dev_arena_) {
+        if (device_id_ >= 0) (void)cudaSetDevice(device_id_);
         cudaFree(dev_arena_);
         dev_arena_ = nullptr;
     }
@@ -301,6 +302,7 @@ bool InklingVisionEncoder::ensure_vram(InklingModel& model, std::string& err) {
         err = "inkling2 vision: cudaSetDevice failed";
         return false;
     }
+    device_id_ = model.device_id();
     const uint64_t need = arena_bytes_ + (128ull << 20);  // weights + activation headroom
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b < need) {
@@ -327,6 +329,7 @@ bool InklingVisionEncoder::ensure_vram(InklingModel& model, std::string& err) {
 void InklingVisionEncoder::release_vram(InklingModel& model) {
     std::lock_guard<std::mutex> lk(mu_);
     if (!dev_arena_) return;
+    if (model.device_id() >= 0) (void)cudaSetDevice(model.device_id());
     cudaFree(dev_arena_);
     dev_arena_ = nullptr;
     model.regrow_expert_caches();
@@ -401,6 +404,7 @@ model::Result InklingVisionEncoder::encode_image(const uint8_t* data, size_t byt
               (cublasSetStream(cb, cu) == CUBLAS_STATUS_SUCCESS);
 
     auto cleanup = [&]() {
+        if (cu) (void)cudaStreamSynchronize(cu);  // sync-ok: drain vision kernels before freeing work buffer/stream
         if (cb) cublasDestroy(cb);
         if (cu) cudaStreamDestroy(cu);
         if (d_work) cudaFree(d_work);

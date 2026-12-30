@@ -259,19 +259,42 @@ struct RegexToGbnf {
                 }
                 hi = lo;
             } else {
+                auto is_digits = [](const std::string& s) {
+                    if (s.empty()) return false;
+                    for (unsigned char c : s) {
+                        if (c < '0' || c > '9') return false;
+                    }
+                    return true;
+                };
                 const std::string s1 = body.substr(0, comma);
                 const std::string s2 = body.substr(comma + 1);
-                lo = s1.empty() ? 0 : static_cast<int>(std::strtol(s1.c_str(), &ep, 10));
-                if (!s1.empty() && (!ep || *ep != '\0')) {
-                    err = "guided_regex: invalid repeat lower bound";
-                    return {};
+                if (!s1.empty()) {
+                    if (!is_digits(s1)) {
+                        err = "guided_regex: invalid repeat lower bound";
+                        return {};
+                    }
+                    errno = 0;
+                    const long lv = std::strtol(s1.c_str(), &ep, 10);
+                    if (errno == ERANGE || !ep || *ep != '\0' || lv < 0 || lv > 512) {
+                        err = "guided_regex: invalid repeat lower bound";
+                        return {};
+                    }
+                    lo = static_cast<int>(lv);
+                } else {
+                    lo = 0;
                 }
                 if (!s2.empty()) {
-                    hi = static_cast<int>(std::strtol(s2.c_str(), &ep, 10));
-                    if (!ep || *ep != '\0' || hi < lo || hi > 512) {
+                    if (!is_digits(s2)) {
                         err = "guided_regex: invalid repeat upper bound";
                         return {};
                     }
+                    errno = 0;
+                    const long hv = std::strtol(s2.c_str(), &ep, 10);
+                    if (errno == ERANGE || !ep || *ep != '\0' || hv < lo || hv > 512) {
+                        err = "guided_regex: invalid repeat upper bound";
+                        return {};
+                    }
+                    hi = static_cast<int>(hv);
                 } else if (lo > 512) {
                     err = "guided_regex: repeat count exceeds limit (512)";
                     return {};
@@ -421,7 +444,7 @@ bool build_grammar_wire(const moengine::Json& body, bool grammar_enabled, std::s
     }
     for (const char* k : {"guided_json", "guided_regex", "guided_choice", "guided_grammar"}) {
         if (const moengine::Json* v = body.get(k); v && !v->is_null()) {
-            if (guided_key != k) ++guided_count;
+            ++guided_count;
             guided_key = k;
             guided_val = v;
         }

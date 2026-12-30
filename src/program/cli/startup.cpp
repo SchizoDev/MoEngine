@@ -92,6 +92,8 @@ std::optional<int> find_model(int argc, char** argv, const model::ModelAdapter*&
         const std::string a = argv[i];
         if (a == "--model" && i + 1 < argc) {
             path = argv[++i];
+        } else if (a.rfind("--model=", 0) == 0) {
+            path = a.substr(8);
         } else if (a == "--help" || a == "-h") {
             saw_help = true;
         }

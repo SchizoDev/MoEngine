@@ -7,6 +7,7 @@
 #include "moengine/core/model_file.hpp"
 #include "moengine/platform/mapped_file.hpp"
 
+#include <climits>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -20,7 +21,14 @@ struct TensorRef {
     std::vector<int64_t> ne;         ///< ggml order: ne[0] is the contiguous axis
     const void* data = nullptr;
     size_t bytes = 0;
-    int64_t elems() const { int64_t n = 1; for (int64_t d : ne) n *= d; return n; }
+    int64_t elems() const {
+        int64_t n = 1;
+        for (int64_t d : ne) {
+            if (d <= 0 || n > INT64_MAX / d) return 0;
+            n *= d;
+        }
+        return n;
+    }
 };
 
 struct Hparams {

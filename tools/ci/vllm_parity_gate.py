@@ -153,7 +153,10 @@ def _stream_sse_chat_core(
             data_str = line[5:].strip()
             if data_str == "[DONE]":
                 break
-            chunk = json.loads(data_str)
+            try:
+                chunk = json.loads(data_str)
+            except json.JSONDecodeError:
+                continue
             chunks_seen += 1
             usage = chunk.get("usage")
             ct = usage.get("completion_tokens") if isinstance(usage, dict) else None
@@ -197,7 +200,7 @@ def _stream_sse_chat_core(
                 conn.close()
                 t_end = time.monotonic()
                 ttft_ms = (t_first - t0) * 1000.0 if t_first is not None else (t_end - t0) * 1000.0
-                return 499, "".join(content_parts), "".join(reasoning_parts), list(tool_acc.values()), ttft_ms, 0.0
+                return 499, "".join(content_parts), "".join(reasoning_parts), [tool_acc[k] for k in sorted(tool_acc)], ttft_ms, 0.0
         t_end = time.monotonic()
         ttft_ms = (t_first - t0) * 1000.0 if t_first is not None else (t_end - t0) * 1000.0
         n_tok = completion_tokens if (completion_tokens is not None and completion_tokens > 0) else token_chunks
@@ -483,7 +486,7 @@ def run_tier3(
         st, content, reasoning, tool_calls, ttft_ms, tpot_ms = _stream_sse_chat_timed(
             f"{candidate_url.rstrip('/')}/v1/chat/completions", payload, api_key=api_key
         )
-        valid_tool_json = True
+        valid_tool_json = len(tool_calls) > 0
         for tc in tool_calls:
             try:
                 json.loads(tc["arguments"])

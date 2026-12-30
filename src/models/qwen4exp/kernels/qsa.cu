@@ -546,7 +546,10 @@ inline unsigned grid_for(long long n, int threads) {
 namespace {
 
 int32_t* step_scratch() {
-    static int32_t* d_step = nullptr;
+    static int32_t* d_step_dev[64] = {};
+    int cur_dev = 0;
+    cudaGetDevice(&cur_dev);
+    int32_t*& d_step = d_step_dev[(cur_dev >= 0 && cur_dev < 64) ? cur_dev : 0];
     if (d_step == nullptr) {
         if (cudaMalloc(&d_step, qsa_step_bytes()) != cudaSuccess) {
             moengine::log::error("moengine", "qsa: step upload: cudaMalloc failed");

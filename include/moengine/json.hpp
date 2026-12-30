@@ -1,6 +1,7 @@
 // include/moengine/json.hpp - unified JSON value, RFC-8259 parser/serializer, and forward scanner/UTF-8 helpers.
 #pragma once
 
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -37,7 +38,15 @@ inline uint32_t next_cp(std::string_view s, size_t& i) {
     const uint8_t c = static_cast<uint8_t>(s[i++]);
     int extra = c >= 0xF0u ? 3 : c >= 0xE0u ? 2 : c >= 0xC0u ? 1 : 0;
     uint32_t v = extra == 3 ? (c & 0x07u) : extra == 2 ? (c & 0x0Fu) : extra == 1 ? (c & 0x1Fu) : c;
-    while (extra-- > 0 && i < s.size()) v = (v << 6) | (static_cast<uint8_t>(s[i++]) & 0x3Fu);
+    while (extra > 0) {
+        if (i >= s.size()) return 0xFFFDu;
+        const uint8_t cont = static_cast<uint8_t>(s[i]);
+        if ((cont & 0xC0u) != 0x80u) return 0xFFFDu;
+        ++i;
+        --extra;
+        v = (v << 6) | (cont & 0x3Fu);
+    }
+    if (v >= 0xD800u && v <= 0xDFFFu) return 0xFFFDu;
     return v;
 }
 
@@ -119,7 +128,11 @@ struct Scan {
         ws();
         const size_t b = i;
         v = 0;
-        while (i < s.size() && s[i] >= '0' && s[i] <= '9') v = v * 10 + (s[i++] - '0');
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+            const int d = s[i++] - '0';
+            if (v > (INT64_MAX - d) / 10) return false;
+            v = v * 10 + d;
+        }
         return i > b;
     }
 };

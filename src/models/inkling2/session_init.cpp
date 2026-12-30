@@ -1,4 +1,5 @@
 // src/models/inkling2/session_init.cpp - InklingSession lifecycle, shared scratch, SWA/conv rings, and telemetry.
+#include <algorithm>
 // Authored by Gemini (Antigravity).
 #include "models/inkling2/session_internal.hpp"
 
@@ -15,8 +16,23 @@ InklingSession::~InklingSession() {
     drain_stream();
     invalidate_decode_graphs();
     model_.unregister_session(this);
+    if (shared_owner_) {
+        auto& sibs = shared_owner_->shared_siblings_;
+        sibs.erase(std::remove(sibs.begin(), sibs.end(), this), sibs.end());
+    }
     if (!shared_owner_) {
         free_shared_scratch();
+        if (cublas_) {
+            cublasDestroy(static_cast<cublasHandle_t>(cublas_));
+            cublas_ = nullptr;
+        }
+        for (InklingSession* sib : shared_siblings_) {
+            if (sib) {
+                sib->propagate_shared_from(this);
+                sib->shared_owner_ = nullptr;
+            }
+        }
+        shared_siblings_.clear();
     }
     if (d_logit_bias_) cudaFree(d_logit_bias_);
     if (d_history_) cudaFree(d_history_);
@@ -358,8 +374,14 @@ void InklingSession::propagate_shared_from(const InklingSession* owner) {
 
 bool InklingSession::ensure_shared_scratch(int T) {
     InklingSession* owner = shared_owner_ ? shared_owner_ : this;
-    if (T <= owner->scratch_cap_) {
+    auto broadcast = [&]() {
+        for (InklingSession* sib : owner->shared_siblings_) {
+            if (sib) sib->propagate_shared_from(owner);
+        }
         if (shared_owner_) propagate_shared_from(owner);
+    };
+    if (T <= owner->scratch_cap_) {
+        broadcast();
         return true;
     }
     const int target = std::min(kSubChunk, std::max(T, kBaseScratch));
@@ -368,15 +390,19 @@ bool InklingSession::ensure_shared_scratch(int T) {
         // Shed elastic experts to make room for prefill scratch if needed.
         model_.lend_vram_for_kv(256ull << 20, /*allow_below_min=*/false);
         if (!owner->alloc_shared_scratch(target)) {
+            broadcast();
             return false;
         }
     }
-    if (shared_owner_) propagate_shared_from(owner);
+    broadcast();
     return true;
 }
 
 model::Result InklingSession::init(InklingSession* shared_owner) {
     shared_owner_ = shared_owner;
+    if (shared_owner_) {
+        shared_owner_->shared_siblings_.push_back(this);
+    }
     if (cudaSetDevice(model_.device_id()) != cudaSuccess) {
         return {model::Status::Error, "inkling2: cudaSetDevice failed in session init"};
     }

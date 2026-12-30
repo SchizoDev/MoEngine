@@ -40,9 +40,44 @@ std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& p
 uint64_t Runtime::hold_prompt(HeldPrompt&& p) {
     std::lock_guard<std::mutex> lk(gent_mu);
     const uint64_t handle = ++gent_seq;
-    while (prompts.size() >= prompts_cap()) prompts.erase(prompts.begin());   // a request that never freed its prompt
+    // evict oldest unpinned handles past cap; never drop an in-flight handle with refs > 0
+    while (prompts.size() >= prompts_cap()) {
+        auto ev = prompts.begin();
+        while (ev != prompts.end() && ev->second.refs > 0) ++ev;
+        if (ev == prompts.end()) break;
+        prompts.erase(ev);
+    }
     prompts[handle] = std::move(p);
     return handle;
+}
+
+void Runtime::release_prompt(uint64_t handle) {
+    std::lock_guard<std::mutex> lk(gent_mu);
+    const auto it = prompts.find(handle);
+    if (it == prompts.end()) return;
+    if (it->second.refs > 0) --it->second.refs;
+    if (it->second.refs == 0 && it->second.pending_free) prompts.erase(it);
+}
+
+void Runtime::enqueue_prompt_reply(std::string line) {
+    {
+        std::lock_guard<std::mutex> lk(in_mu);
+        pending_prompt_replies_.push_back(std::move(line));
+    }
+    in_cv.notify_one();
+}
+
+void Runtime::flush_prompt_replies() {
+    std::deque<std::string> batch;
+    {
+        std::lock_guard<std::mutex> lk(in_mu);
+        if (pending_prompt_replies_.empty()) return;
+        batch.swap(pending_prompt_replies_);
+    }
+    for (const std::string& line : batch) {
+        std::printf("%s\n", line.c_str());
+    }
+    std::fflush(stdout);
 }
 
 void Runtime::take_prompt_ids(const std::string& cmd) {
@@ -56,22 +91,23 @@ void Runtime::take_prompt_ids(const std::string& cmd) {
     std::vector<int64_t> v;
     std::string pe;
     if (!cli::parse_i64_list(at, v, pe)) {
-        std::printf("PROMPT ERR bad request: %s\n", pe.c_str());
-        std::fflush(stdout);
+        enqueue_prompt_reply("PROMPT ERR bad request: " + pe);
         return;
     }
     p.ids.assign(v.begin(), v.end());
     const size_t n = p.ids.size();
     const uint64_t handle = hold_prompt(std::move(p));
-    std::printf("PROMPT %llu %zu\n", (unsigned long long) handle, n);
-    std::fflush(stdout);
+    enqueue_prompt_reply("PROMPT " + std::to_string((unsigned long long) handle) + " " + std::to_string(n));
 }
 
 void Runtime::prompt_command(const std::string& cmd) {
     const uint64_t handle = std::strtoull(cmd.c_str() + 6, nullptr, 10);
     if (cmd.rfind("PFREE ", 0) == 0) {
         std::lock_guard<std::mutex> lk(gent_mu);
-        prompts.erase(handle);
+        const auto it = prompts.find(handle);
+        if (it == prompts.end()) return;
+        if (it->second.refs > 0) it->second.pending_free = true;
+        else prompts.erase(it);
         return;
     }
     HeldPrompt p;

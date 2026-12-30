@@ -226,7 +226,10 @@ bool render_chat_prompt(DialectKind dialect, const moengine::Json& messages_arr,
                         const std::string ajson = normalize_args_json(fn->get("arguments"));
                         if (moengine::parse_json(ajson, arg_obj, jerr) && arg_obj.is_object()) {
                             for (const auto& [k, v] : arg_obj.members) {
-                                const std::string vs = v.is_string() ? v.s : dump_json(v);
+                                std::string vs = v.is_string() ? v.s : dump_json(v);
+                                for (size_t pos = 0; (pos = vs.find("</atem:", pos)) != std::string::npos; pos += 4) {
+                                    vs.replace(pos, 2, "&lt;/");
+                                }
                                 calls += "<atem:parameter name=\"" + html_escape_attr(k) + "\">" + vs + "</atem:parameter>";
                             }
                         }
@@ -286,7 +289,10 @@ bool render_chat_prompt(DialectKind dialect, const moengine::Json& messages_arr,
                         const std::string ajson = normalize_args_json(fn->get("arguments"));
                         if (moengine::parse_json(ajson, arg_obj, jerr) && arg_obj.is_object()) {
                             for (const auto& [k, v] : arg_obj.members) {
-                                const std::string vs = v.is_string() ? v.s : dump_json(v);
+                                std::string vs = v.is_string() ? v.s : dump_json(v);
+                                for (size_t pos = 0; (pos = vs.find("</arg_value:opensource>", pos)) != std::string::npos; pos += 4) {
+                                    vs.replace(pos, 2, "&lt;/");
+                                }
                                 body += "<arg_key:opensource>" + k + "</arg_key:opensource><arg_value:opensource>" + vs +
                                         "</arg_value:opensource>";
                             }

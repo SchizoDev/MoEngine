@@ -8,6 +8,7 @@
 // transcribed from the headers of FFmpeg 6.0/6.1, 7.0/7.1, 8.0 and 9.0 (each pair of the same major has one layout).
 #pragma once
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -46,7 +47,7 @@ constexpr int kHwDeviceCuda = 2;            // AV_HWDEVICE_TYPE_CUDA
 constexpr int kRangeMpeg = 1;               // AVCOL_RANGE_MPEG (limited)
 constexpr int kRangeJpeg = 2;               // AVCOL_RANGE_JPEG (full)
 constexpr int kNumDataPointers = 8;         // AV_NUM_DATA_POINTERS
-constexpr int kErrorEagain = -11;           // AVERROR(EAGAIN)
+constexpr int kErrorEagain = -EAGAIN;           // AVERROR(EAGAIN)
 constexpr int kErrorEof = -541478725;       // AVERROR_EOF: FFERRTAG('E','O','F',' ')
 constexpr int64_t kNoPts = INT64_MIN;       // AV_NOPTS_VALUE
 constexpr int kTimeBase = 1000000;          // AV_TIME_BASE

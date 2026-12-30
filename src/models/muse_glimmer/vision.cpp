@@ -4,6 +4,7 @@
 #include "models/muse_glimmer/kernels/vision_kernels.hpp"
 #include "models/muse_glimmer/vision_math.hpp"
 
+#include "moengine/core/on_device.hpp"
 #include "moengine/platform/memory.hpp"
 #include "moengine/safetensors/reader.hpp"
 #include "moengine/vision/preprocess.hpp"
@@ -147,6 +148,7 @@ struct VisionEncoder::Impl {
     std::mutex mu;
     VisionConfig cfg;
     bool pinned = false;
+    int device = -1;
     uint8_t* host = nullptr;
     uint64_t host_bytes = 0;
     void* map_base = nullptr;
@@ -162,8 +164,12 @@ struct VisionEncoder::Impl {
 
     ~Impl() {
         if (host != nullptr) {
-            if (pinned) cudaFreeHost(host);
-            else moengine::platform::free_region(map_base, map_bytes);
+            if (pinned) {
+                if (device >= 0) (void) cudaSetDevice(device);
+                cudaFreeHost(host);
+            } else {
+                moengine::platform::free_region(map_base, map_bytes);
+            }
         }
     }
 
@@ -329,6 +335,7 @@ bool VisionEncoder::stage(const st::ShardIndex& index, const VisionConfig& cfg, 
     auto m = std::make_unique<Impl>();
     m->cfg = cfg;
     m->pinned = pinned;
+    (void) cudaGetDevice(&m->device);
     Planner pl{&index, 0, {}};
     const int H = cfg.hidden, F = cfg.intermediate, PH = cfg.projector_hidden, E = cfg.text_hidden,
               outH = cfg.out_hidden;
@@ -491,6 +498,10 @@ bool VisionEncoder::run_planar(const std::vector<float>& planar, int w, int h, s
         return false;
     }
     std::lock_guard<std::mutex> lk(impl_->mu);
+    if (impl_->device < 0) {
+        (void) cudaGetDevice(&impl_->device);
+    }
+    const core::OnDevice on(impl_->device);
     if (!impl_->resident && (impl_->pinned || !impl_->read_all(err))) {
         if (err.empty()) err = "muse vision: pinned host weights are not resident";
         return false;
@@ -554,6 +565,20 @@ bool VisionEncoder::run_planar(const std::vector<float>& planar, int w, int h, s
     const int adchunk = std::min(n_merged, 128);
     const uint64_t deq_elems = std::max<uint64_t>((uint64_t) H * H, (uint64_t) F * H);
     constexpr uint64_t kAttnScratchBytes = 16ull << 20;
+    auto check_cu_scratch = [&](const std::vector<int>& cu) -> bool {
+        for (size_t seg = 0; seg + 1 < cu.size(); ++seg) {
+            const int Lseg = cu[seg + 1] - cu[seg];
+            if (Lseg <= 0) continue;
+            const uint64_t need = align256((uint64_t) c.heads * (uint64_t) Lseg * 4) +
+                                  (uint64_t) c.heads * (uint64_t) Lseg * 2;
+            if (need > kAttnScratchBytes) return false;
+        }
+        return true;
+    };
+    if (!check_cu_scratch(win.cu_full) || !check_cu_scratch(win.cu_window)) {
+        err = "muse vision: attention scratch is too small for the image segment length";
+        return false;
+    }
     const uint64_t ad1_bytes = (uint64_t) PH * outH * 2;
     const uint64_t ad2_bytes = (uint64_t) PH * PH * 2;
     const uint64_t proj_bytes = (uint64_t) E * PH * 2;

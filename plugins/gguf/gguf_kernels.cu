@@ -606,7 +606,9 @@ int dispatch_decode_gemv(uint32_t ggml_type, const uint8_t* w_u8, const float* x
 
 __global__ void f32_to_bf16_kernel(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, size_t n) {
     const size_t i4 = (static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 4u;
-    if (i4 + 3u < n) {
+    const bool aligned = ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(dst) & 7u) == 0u);
+    if (aligned && i4 + 3u < n) {
         const float4 v = *reinterpret_cast<const float4*>(src + i4);
         const __nv_bfloat162 b0 = __floats2bfloat162_rn(v.x, v.y);
         const __nv_bfloat162 b1 = __floats2bfloat162_rn(v.z, v.w);
@@ -615,7 +617,7 @@ __global__ void f32_to_bf16_kernel(const float* __restrict__ src, __nv_bfloat16*
         out.y = *reinterpret_cast<const uint32_t*>(&b1);
         *reinterpret_cast<uint2*>(dst + i4) = out;
     } else {
-        for (size_t i = i4; i < n && i < i4 + 4u; ++i) dst[i] = __float2bfloat16(src[i]);
+        for (size_t i = i4; i < n && i < i4 + 4u; ++i) dst[i] = __float2bfloat16_rn(src[i]);
     }
 }
 
@@ -878,7 +880,10 @@ int launch_dequant_bf16(uint32_t type, const uint8_t* w_tile, __nv_bfloat16* dst
                  reinterpret_cast<const uint16_t*>(w_tile), dst, static_cast<size_t>(elems)); break;
     case 0:  f32_to_bf16_kernel<<<static_cast<unsigned>(((elems + 3) / 4 + 255) / 256), 256, 0, stream>>>(
                  reinterpret_cast<const float*>(w_tile), dst, static_cast<size_t>(elems)); break;
-    case 30: cudaMemcpyAsync(dst, w_tile, static_cast<size_t>(elems) * 2u, cudaMemcpyDeviceToDevice, stream); break;
+    case 30:
+        if (cudaMemcpyAsync(dst, w_tile, static_cast<size_t>(elems) * 2u, cudaMemcpyDeviceToDevice, stream) != cudaSuccess)
+            return 2;
+        break;
     default: return 1;
     }
     return cudaGetLastError() == cudaSuccess ? 0 : 2;
@@ -889,6 +894,7 @@ int launch_dequant_bf16(uint32_t type, const uint8_t* w_tile, __nv_bfloat16* dst
 struct Context {
     cublasHandle_t cublas = nullptr;
     void* cublas_ws = nullptr;
+    size_t cublas_ws_bytes = 0;
 };
 
 Context* create_context() { return new Context(); }
@@ -896,6 +902,10 @@ Context* create_context() { return new Context(); }
 void destroy_context(Context* ctx) {
     if (ctx == nullptr) return;
     if (ctx->cublas != nullptr) {
+        cudaStream_t s = nullptr;
+        if (cublasGetStream(ctx->cublas, &s) == CUBLAS_STATUS_SUCCESS) {
+            (void) cudaStreamSynchronize(s);
+        }
         cublasDestroy(ctx->cublas);
         ctx->cublas = nullptr;
     }
@@ -972,11 +982,12 @@ int linear_f32(Context* ctx, uint32_t ggml_type, const void* w_dev, int64_t rows
     if (ctx == nullptr || ctx->cublas == nullptr || workspace == nullptr) return 5;
     uint8_t* ws = static_cast<uint8_t*>(workspace);
     const size_t cb_ws = std::min(kCublasWsBytes, workspace_sz / 2u);
-    if (ctx->cublas_ws != ws) {
-        cublasSetWorkspace(ctx->cublas, ws, cb_ws);
+    if (ctx->cublas_ws != ws || ctx->cublas_ws_bytes != cb_ws) {
+        if (cublasSetWorkspace(ctx->cublas, ws, cb_ws) != CUBLAS_STATUS_SUCCESS) return 5;
         ctx->cublas_ws = ws;
+        ctx->cublas_ws_bytes = cb_ws;
     }
-    cublasSetStream(ctx->cublas, stream);
+    if (cublasSetStream(ctx->cublas, stream) != CUBLAS_STATUS_SUCCESS) return 5;
 
     const size_t rem_ws = workspace_sz > cb_ws ? (workspace_sz - cb_ws) : 0u;
     const size_t row_bf16_bytes = static_cast<size_t>(cols) * sizeof(__nv_bfloat16);

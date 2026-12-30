@@ -848,7 +848,8 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                                           : cudaMemcpyAsync((uint8_t*) it.dev + out_off, src, (size_t) out_len,
                                                             cudaMemcpyHostToDevice, ds->stream);
                 if (e != cudaSuccess) { fail(std::string("copy to device ") + std::to_string(it.device) + ": " + cudaGetErrorString(e)); break; }
-                (void) cudaEventRecord(ds->ev[s], ds->stream);
+                const cudaError_t re = cudaEventRecord(ds->ev[s], ds->stream);
+                if (re != cudaSuccess) { fail(std::string("event record on device ") + std::to_string(it.device) + ": " + cudaGetErrorString(re)); break; }
                 pending[s] = true;
                 pending_dev[s] = it.device;
             }
@@ -862,7 +863,8 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
 
         // every copy this worker issued is complete before the plan is
         for (auto& [d, s] : devs) {
-            (void) cudaSetDevice(d);
+            const cudaError_t se = cudaSetDevice(d);
+            if (se != cudaSuccess) { fail(std::string("select device ") + std::to_string(d) + ": " + cudaGetErrorString(se)); continue; }
             const cudaError_t e = cudaStreamSynchronize(s->stream);
             if (e != cudaSuccess) fail(std::string("copy to device ") + std::to_string(d) + ": " + cudaGetErrorString(e));
         }

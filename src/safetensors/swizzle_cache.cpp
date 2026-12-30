@@ -8,7 +8,9 @@
 #include <atomic>
 #include <cstdint>
 #include <limits>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -20,7 +22,7 @@ constexpr char kFooterMagic[4] = {'S', 'W', 'Z', 'E'};
 constexpr uint32_t kKindRaw = 0;
 constexpr uint32_t kKindSections = 1;
 constexpr size_t kHeaderFixed = sizeof(kMagic) + sizeof(uint32_t) * 2;
-constexpr size_t kFooterSize = sizeof(kFooterMagic) + sizeof(uint32_t) + sizeof(uint64_t);
+constexpr size_t kFooterSize = sizeof(kFooterMagic) + sizeof(uint32_t) + sizeof(uint64_t) + sizeof(uint64_t);
 
 std::atomic<uint64_t> g_tmp_seq{0};
 
@@ -57,6 +59,42 @@ void fnv1a_field(uint64_t& h, const std::string& s) {
     fnv1a_u64(h, static_cast<uint64_t>(s.size()));
     fnv1a_bytes(h, s.data(), s.size());
 }
+
+std::mutex& active_hash_mu() {
+    static std::mutex mu;
+    return mu;
+}
+
+std::unordered_map<int, uint64_t>& active_hashes() {
+    static std::unordered_map<int, uint64_t> m;
+    return m;
+}
+
+struct ActiveHashScope {
+    int fd = -1;
+    explicit ActiveHashScope(int f) : fd(f) {
+        std::lock_guard<std::mutex> lock(active_hash_mu());
+        active_hashes()[fd] = fnv1a_init();
+    }
+    uint64_t finish() {
+        if (fd < 0) return fnv1a_init();
+        uint64_t h = fnv1a_init();
+        std::lock_guard<std::mutex> lock(active_hash_mu());
+        auto it = active_hashes().find(fd);
+        if (it != active_hashes().end()) {
+            h = it->second;
+            active_hashes().erase(it);
+        }
+        fd = -1;
+        return h;
+    }
+    ~ActiveHashScope() {
+        if (fd >= 0) {
+            std::lock_guard<std::mutex> lock(active_hash_mu());
+            active_hashes().erase(fd);
+        }
+    }
+};
 
 std::string hex_of(uint64_t v) {
     static constexpr char kHex[] = "0123456789abcdef";
@@ -140,6 +178,7 @@ bool publish_impl(const std::string& dir, const SwizzleCacheKey& key, const std:
         SwizzleCacheWriter w(fd);
         ok = write_header(w, key);
         const uint64_t header_end = w.bytes_written();
+        ActiveHashScope hash_scope(fd);
         if (ok && sections != nullptr) {
             if (sections->size() > (size_t) std::numeric_limits<uint32_t>::max()) {
                 w.fail("swizzle cache: too many sections");
@@ -170,6 +209,7 @@ bool publish_impl(const std::string& dir, const SwizzleCacheKey& key, const std:
                 ok = false;
             }
         }
+        const uint64_t payload_hash = hash_scope.finish();
         if (ok && !w.ok()) {
             if (err.empty()) err = w.error().empty() ? "swizzle cache: write failed" : w.error();
             ok = false;
@@ -181,7 +221,8 @@ bool publish_impl(const std::string& dir, const SwizzleCacheKey& key, const std:
         if (ok) {
             const uint64_t payload_bytes = w.bytes_written() - header_end;
             const uint32_t kind = (sections != nullptr) ? kKindSections : kKindRaw;
-            ok = w.write(kFooterMagic, sizeof kFooterMagic) && write_u32(w, kind) && write_u64(w, payload_bytes);
+            ok = w.write(kFooterMagic, sizeof kFooterMagic) && write_u32(w, kind) &&
+                 write_u64(w, payload_bytes) && write_u64(w, payload_hash);
             if (!ok && err.empty()) err = w.error().empty() ? "swizzle cache: footer write failed" : w.error();
         }
         if (ok && !moengine::platform::sync_fd(fd)) {
@@ -213,6 +254,13 @@ bool SwizzleCacheWriter::write(const void* data, uint64_t bytes) {
     if (!moengine::platform::pwrite_all(fd_, data, bytes, written_)) {
         fail("swizzle cache: write failed");
         return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(active_hash_mu());
+        auto it = active_hashes().find(fd_);
+        if (it != active_hashes().end()) {
+            fnv1a_bytes(it->second, data, static_cast<size_t>(bytes));
+        }
     }
     written_ += bytes;
     return true;
@@ -287,8 +335,23 @@ std::string SwizzleCache::lookup(const std::string& dir, const SwizzleCacheKey& 
     }
     const uint32_t kind = read_u32_le(ftr + 4);
     const uint64_t payload_bytes = read_u64_le(ftr + 8);
+    const uint64_t expected_hash = read_u64_le(ftr + 16);
     const uint64_t payload_end = size - kFooterSize;
     if (payload_bytes == 0 || payload_bytes != payload_end - header_size) return close_and_miss();
+    {
+        uint64_t actual_hash = fnv1a_init();
+        std::vector<uint8_t> hbuf(64 * 1024);
+        uint64_t rem = payload_bytes;
+        uint64_t hoff = header_size;
+        while (rem > 0) {
+            const size_t chunk = static_cast<size_t>(std::min<uint64_t>(rem, hbuf.size()));
+            if (!moengine::platform::pread_all(fd, hbuf.data(), chunk, hoff)) return close_and_miss();
+            fnv1a_bytes(actual_hash, hbuf.data(), chunk);
+            hoff += chunk;
+            rem -= chunk;
+        }
+        if (actual_hash != expected_hash) return close_and_miss();
+    }
     if (kind == kKindSections) {
         uint64_t off = header_size;
         if (payload_end - off < 4) return close_and_miss();

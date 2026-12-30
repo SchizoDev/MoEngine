@@ -100,6 +100,10 @@ bool register_model_view(const core::ModelFile& file, std::string& err) {
                   ", which the GGUF view cannot serve";
             return false;
         } else {
+            if (off->u64() > std::numeric_limits<uint64_t>::max() - sec->offset) {
+                err = file.path() + ": tensor " + name + " offset overflows section base";
+                return false;
+            }
             ti.offset = sec->offset + off->u64();
         }
         view->tensors.push_back(std::move(ti));

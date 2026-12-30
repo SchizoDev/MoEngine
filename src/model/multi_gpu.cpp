@@ -225,7 +225,7 @@ std::vector<int> deal_experts(const std::vector<uint64_t>& bytes, const std::vec
             }
             if (best < 0) return owner;
             const size_t b = (size_t) best;
-            if (used[b] + bytes[i] > room[b]) {
+            if (bytes[i] > room[b] || used[b] > room[b] - bytes[i]) {
                 open[b] = false;
                 continue;
             }

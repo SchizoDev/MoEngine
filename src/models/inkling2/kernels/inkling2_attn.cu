@@ -169,9 +169,14 @@ __global__ void attn_kv_prepare_kernel(AttnPrepareArgs a, int T, bool update_rin
     const int64_t cell_off = (slot * a.H_kv + h) * a.D + lane * 4;
     void* cache_base = is_v ? a.segs.v_cache[s] : a.segs.k_cache[s];
     if (a.fp8_kv) {
+        // Unit-scale E4M3 KV (ABI has no per-head scale tensor): guard NaN/Inf -> 0 and clamp to [-448, 448].
+        // Exact E4M3 normal range: min normal = 2^-6 (0.015625), max normal = 448.0.
         uint8_t* dst = static_cast<uint8_t*>(cache_base) + cell_off;
         #pragma unroll
-        for (int i = 0; i < 4; ++i) dst[i] = f32_to_e4m3_d(y4[i] * scale_v);
+        for (int i = 0; i < 4; ++i) {
+            const float v = y4[i] * scale_v;
+            dst[i] = f32_to_e4m3_d(isfinite(v) ? fminf(fmaxf(v, -448.0f), 448.0f) : 0.0f);
+        }
     } else {
         uint16_t* dst = static_cast<uint16_t*>(cache_base) + cell_off;
         #pragma unroll

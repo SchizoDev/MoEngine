@@ -1122,17 +1122,25 @@ model::Result NemochonkSession::run_decode_doorbell(const int32_t* tokens, int T
     if (can_graph) {
         if (!decode_graphs_[T][snap_idx][bucket]) {
             cudaGraph_t graph = nullptr;
-            if (cudaStreamBeginCapture(cu, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+            cudaError_t ce = cudaStreamBeginCapture(cu, cudaStreamCaptureModeThreadLocal);
+            if (ce == cudaSuccess) {
                 record_decode_doorbell_body(T, save_gdp_snaps, true, 0, max_keys);
-                if (cudaStreamEndCapture(cu, &graph) == cudaSuccess && graph != nullptr) {
+                ce = cudaStreamEndCapture(cu, &graph);
+                if (ce == cudaSuccess && graph != nullptr) {
                     cudaGraphExec_t exec = nullptr;
-                    if (cudaGraphInstantiate(&exec, graph, 0) == cudaSuccess) {
+                    ce = cudaGraphInstantiate(&exec, graph, 0);
+                    if (ce == cudaSuccess) {
                         decode_graphs_[T][snap_idx][bucket] = exec;
                     }
                     cudaGraphDestroy(graph);
                 }
             }
             if (!decode_graphs_[T][snap_idx][bucket]) {
+                (void) cudaGetLastError();
+                moengine::log::warn("moengine nemochonk",
+                                    "decode CUDA graph capture failed (T=%d, snap=%d, bucket=%d): %s; "
+                                    "falling back to eager decode",
+                                    T, snap_idx, bucket, cudaGetErrorString(ce));
                 graph_capture_failed_[T][snap_idx][bucket] = true;
             }
         }
@@ -1238,6 +1246,7 @@ bool NemochonkSession::ensure_prefill_staging(std::string& err) {
 }
 
 model::Result NemochonkSession::prefill_chunk(const model::PrefillRequest& r) {
+    if (r.n_tokens <= 0) return {};
     if (!ensure_kv_capacity(r.pos + r.n_tokens)) {
         return {model::Status::Error, "nemochonk: elastic KV grow failed"};
     }
@@ -1381,9 +1390,19 @@ model::Result NemochonkSession::prefill_embeddings(const float* rows, int n_rows
         settle_dflash2_pending(static_cast<int>(pos - last_window_pos_));
     const auto& m = model_.meta();
     const int32_t img_token = m.vision.image_token_id >= 0 ? m.vision.image_token_id : 0;
+    bool windows = false;
+    if (n_rows >= 16) {
+        std::string serr;
+        if (!ensure_prefill_staging(serr)) {
+            moengine::log::warn("moengine nemochonk",
+                                "vision prefill staging: %s; reading in decode windows", serr.c_str());
+            model_.reclaim_vram_from_kv();
+            windows = true;
+        }
+    }
     int done = 0;
     while (done < n_rows) {
-        const int chunk = std::min(prefill_cap_, n_rows - done);
+        const int chunk = windows ? std::min(kMaxSpecWindow, n_rows - done) : std::min(prefill_cap_, n_rows - done);
         const int64_t chunk_pos = pos + done;
         model::Result res = run_tokens(nullptr, chunk, chunk_pos, false, false,
                                        rows + static_cast<size_t>(done) * m.dim, 1);
@@ -1423,6 +1442,9 @@ model::Result NemochonkSession::prefill_embeddings(const float* rows, int n_rows
 model::Result NemochonkSession::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens <= 0 || r.n_tokens > logit_rows_) {
         return {model::Status::Error, "nemochonk: invalid decode window size"};
+    }
+    if (r.pos < 0 || r.pos + r.n_tokens > max_ctx_) {
+        return {model::Status::Refused, "nemochonk: position exceeds max_context"};
     }
     if (!ensure_kv_capacity(r.pos + r.n_tokens)) {
         return {model::Status::Error, "nemochonk: elastic KV grow failed"};
@@ -1488,11 +1510,21 @@ model::Result NemochonkSession::decode_window(const model::DecodeRequest& r) {
             int need = r.n_tokens * r.history_len;
             if (need > history_cap_) {
                 dev_free(d_history_);
-                dev_alloc(d_history_, static_cast<size_t>(need));
+                history_cap_ = 0;
+                if (!dev_alloc(d_history_, static_cast<size_t>(need))) {
+                    (void) cudaGetLastError();
+                    return {model::Status::Error, "nemochonk: cudaMalloc failed for sampling history"};
+                }
                 history_cap_ = need;
             }
-            cudaMemcpyAsync(d_history_, r.history, static_cast<size_t>(need) * sizeof(int32_t), cudaMemcpyHostToDevice,
-                            cu);
+            const cudaError_t hme = cudaMemcpyAsync(d_history_, r.history,
+                                                    static_cast<size_t>(need) * sizeof(int32_t),
+                                                    cudaMemcpyHostToDevice, cu);
+            if (hme != cudaSuccess) {
+                (void) cudaGetLastError();
+                return {model::Status::Error,
+                        std::string("nemochonk: sampling history copy failed: ") + cudaGetErrorString(hme)};
+            }
             d_hist = d_history_;
             hist_len = r.history_len;
         }

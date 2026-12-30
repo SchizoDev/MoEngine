@@ -1,7 +1,9 @@
 add_library(moengine_plugin_exl3 STATIC exl3_plugin.cpp exl3_kernels.cu)
 target_include_directories(moengine_plugin_exl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../include ${_gpu_include_directories})
 target_link_libraries(moengine_plugin_exl3 PRIVATE warnings ${_gpu_runtime_target} ${_gpu_blas_target})
-target_compile_definitions(moengine_plugin_exl3 PRIVATE MOENGINE_EXL3_HAS_CUDA=1)
+if(_gpu_runtime_target)
+  target_compile_definitions(moengine_plugin_exl3 PRIVATE MOENGINE_EXL3_HAS_CUDA=1)
+endif()
 
 if(BUILD_TESTING)
   add_executable(plugin_exl3_test exl3_plugin_test.cpp)

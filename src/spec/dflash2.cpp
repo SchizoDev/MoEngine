@@ -236,7 +236,8 @@ bool Dflash2Drafter::load(const core::FileRange& section, const core::Json& meta
         }
         if (f == wg::Format::Q8) wg::q8_planes(q8d, rows, K, d, nullptr);
         else kernels::nvfp4p::from_q8(q8d, rows, K, d, sc, nullptr);
-        if (cudaDeviceSynchronize() != cudaSuccess) {
+        // One-time load-time quantization: synchronize only the default stream before reusing staging buffer.
+        if (cudaStreamSynchronize(nullptr) != cudaSuccess) {
             err = "dflash2: rounding " + name + " failed on the device";
             return m;
         }
@@ -262,6 +263,10 @@ bool Dflash2Drafter::load(const core::FileRange& section, const core::Json& meta
     norm_ = f32("norm.weight", N);
     sel_h_ = bf("candidate_selector.hidden_projection.weight", (int64_t) c_.rank * N);
     {
+        if (c_.rank <= 0) {
+            err = "dflash2: invalid selector rank";
+            return false;
+        }
         const core::Json* t = tens->get("candidate_selector.predecessor_codebook");
         const core::Json* b = t ? t->get("bytes") : nullptr;
         sel_rows_ = b ? (int64_t) (b->u64() / 2 / (uint64_t) c_.rank) : 0;
@@ -341,13 +346,15 @@ bool Dflash2Drafter::load(const core::FileRange& section, const core::Json& meta
     att_scr_ = (float*) dev(kernels::gqa_decode_scratch_floats(att_cells_ + B, B, c_.n_head, c_.head_dim) * 4, ok);
     selh_ = (float*) dev((size_t) B * c_.rank * 4, ok);
     lp_ = (float*) dev((size_t) B * kernels::kLogprobStride * 4, ok);
-    tok_ = (int32_t*) dev(64 * 4, ok);
-    ids_ = (int32_t*) dev(64 * 4, ok);
-    conf_ = (float*) dev(64 * 4, ok);
+    const size_t n_tok_cap = (size_t) std::max(64, B);
+    const size_t n_meta_cap = (size_t) std::max(64, 1 + 3 * B);
+    tok_ = (int32_t*) dev(n_tok_cap * 4, ok);
+    ids_ = (int32_t*) dev(n_tok_cap * 4, ok);
+    conf_ = (float*) dev(n_tok_cap * 4, ok);
     d_tree_ = (kernels::DraftTree*) dev(sizeof(kernels::DraftTree), ok);
-    if (!ok || cudaHostAlloc((void**) &h_meta_, 64 * 4, cudaHostAllocDefault) != cudaSuccess ||
-        cudaHostAlloc((void**) &h_ids_, 64 * 4, cudaHostAllocDefault) != cudaSuccess ||
-        cudaHostAlloc((void**) &h_conf_, 64 * 4, cudaHostAllocDefault) != cudaSuccess ||
+    if (!ok || cudaHostAlloc((void**) &h_meta_, n_meta_cap * 4, cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc((void**) &h_ids_, n_tok_cap * 4, cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc((void**) &h_conf_, n_tok_cap * 4, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &h_tree_, sizeof(kernels::DraftTree), cudaHostAllocDefault) != cudaSuccess) {
         err = "dflash2: out of device memory for its rings and scratch";
         return false;
@@ -627,7 +634,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
 }
 
 int Dflash2Drafter::take(cudaStream_t s, int32_t* ids, float* conf, int max_n) {
-    cudaStreamSynchronize(s);
+    if (max_n <= 0 || cudaStreamSynchronize(s) != cudaSuccess) return 0;
     const int n = std::min(drafts(), max_n);
     std::copy(h_ids_, h_ids_ + n, ids);
     if (conf != nullptr) std::copy(h_conf_, h_conf_ + n, conf);
@@ -652,7 +659,7 @@ bool Dflash2Drafter::draft_tree(int sess, int32_t anchor, int64_t pos, int n_nod
 }
 
 bool Dflash2Drafter::take_tree(cudaStream_t s, kernels::DraftTree& out) {
-    cudaStreamSynchronize(s);
+    if (cudaStreamSynchronize(s) != cudaSuccess) return false;
     out = *h_tree_;
     return out.n_nodes >= 1 && out.n_nodes <= 32;
 }

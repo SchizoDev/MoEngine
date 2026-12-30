@@ -151,6 +151,11 @@ struct Hy4FetchScratch {
     bool released = false;
     float bus_share[kBusRegimes] = {kBusShareInit, kBusShareInit};
     uint32_t observations[kBusRegimes] = {0, 0};
+
+    Hy4FetchScratch() = default;
+    ~Hy4FetchScratch();
+    Hy4FetchScratch(const Hy4FetchScratch&) = delete;
+    Hy4FetchScratch& operator=(const Hy4FetchScratch&) = delete;
 };
 
 /// Shared double-buffered prefill expert streaming state (serialized engine thread, owned by slot 0, aliased by siblings).

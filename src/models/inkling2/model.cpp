@@ -284,6 +284,7 @@ bool load_f32_tensor_host(const st::ShardIndex& index, const std::string& name, 
 InklingModel::InklingModel() = default;
 
 InklingModel::~InklingModel() {
+    if (device_id_ >= 0) (void)cudaSetDevice(device_id_);
     drain_all_sessions();
     wait_dma_host();
     nvfp4_cache_.free_device_table();
@@ -852,7 +853,7 @@ bool InklingModel::lend_vram_for_kv(uint64_t need_bytes, bool allow_below_min) {
         wait_dma_host();
     }
     if (freed > 0) invalidate_graphs();
-    return freed > 0;
+    return freed >= need_bytes;
 }
 
 void InklingModel::regrow_expert_caches() {

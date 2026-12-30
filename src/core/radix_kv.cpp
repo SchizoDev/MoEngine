@@ -118,8 +118,21 @@ std::vector<TokenBlockHash> radix_hash_blocks(const int32_t* tokens, int64_t n_t
         uint64_t h = radix_block_hash(tokens + lo, block_tokens, seed);
         if (imgs != nullptr && n_imgs > 0) {
             for (size_t i = 0; i < n_imgs; ++i) {
-                if (imgs[i].start >= lo && imgs[i].start < hi) {
-                    h = mix64(h ^ mix64((uint64_t) (imgs[i].start - lo) ^ (imgs[i].hash * 0x9e3779b97f4a7c15ull)));
+                const int64_t start = imgs[i].start;
+                const int64_t len = imgs[i].len;
+                const bool starts_in = start >= lo && start < hi;
+                const bool continues_in = len > 0 && start < lo && (len > lo - start);
+                if (starts_in) {
+                    const uint64_t span_mix = mix64((uint64_t) (start - lo) ^
+                                                    (imgs[i].hash * 0x9e3779b97f4a7c15ull) ^
+                                                    mix64((uint64_t) len));
+                    h = mix64(h ^ span_mix);
+                } else if (continues_in) {
+                    const uint64_t cont_mix = mix64(0xbf58476d1ce4e5b9ull ^
+                                                    (imgs[i].hash * 0x94d049bb133111ebull) ^
+                                                    mix64((uint64_t) (lo - start)) ^
+                                                    mix64((uint64_t) len));
+                    h = mix64(h ^ cont_mix);
                 }
             }
         }

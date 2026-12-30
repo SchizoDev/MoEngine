@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -77,7 +78,8 @@ std::string url_decode_param(const std::string& in) {
             const int hi = hex(in[i + 1]);
             const int lo = hex(in[i + 2]);
             if (hi >= 0 && lo >= 0) {
-                out.push_back(static_cast<char>((hi << 4) | lo));
+                const char ch = static_cast<char>((hi << 4) | lo);
+                if (ch != '\0') out.push_back(ch);
                 i += 2;
                 continue;
             }
@@ -463,7 +465,11 @@ void HttpServer::append_slot_tail(const std::string& req_id, const std::string& 
     std::lock_guard<std::mutex> lk(stats_mu_);
     std::string& dst = slot_tails_[req_id];
     dst += piece;
-    if (dst.size() > 512) dst.erase(0, dst.size() - 512);
+    if (dst.size() > 512) {
+        size_t cut = dst.size() - 512;
+        while (cut < dst.size() && (static_cast<unsigned char>(dst[cut]) & 0xC0u) == 0x80u) ++cut;
+        dst.erase(0, cut);
+    }
     while (slot_tails_.size() > 32) slot_tails_.erase(slot_tails_.begin());
 }
 
@@ -612,6 +618,14 @@ moengine::Json HttpServer::build_status_json() {
     std::vector<double> h_pre;
     {
         std::lock_guard<std::mutex> lk(stats_mu_);
+        const std::string cur_mid = eng.model_name();
+        if (!cur_mid.empty() && !last_active_model_id_.empty() && cur_mid != last_active_model_id_) {
+            best_decode_ = {};
+            best_prefill_ = {};
+            std::fill(hist_decode_.begin(), hist_decode_.end(), 0.0);
+            std::fill(hist_prefill_.begin(), hist_prefill_.end(), 0.0);
+        }
+        if (!cur_mid.empty()) last_active_model_id_ = cur_mid;
         p = pricing_;
         vr = vram_reserve_mib_;
         tot_p_ms = total_prompt_ms_;
@@ -656,7 +670,7 @@ moengine::Json HttpServer::build_status_json() {
             {"loaded", moengine::Json::make_bool(r.loaded)},
             {"active", moengine::Json::make_bool(r.active)},
             {"parked_mib", r.parked_mib > 0 ? moengine::Json::make_int(r.parked_mib) : moengine::Json::make_null()},
-            {"max_context", moengine::Json::make_int(r.context > 0 ? r.context : einf.context)},
+            {"max_context", moengine::Json::make_int(r.context > 0 ? r.context : (r.active ? einf.context : 0))},
             {"safetensors", sf},
         }));
 
@@ -1061,7 +1075,12 @@ void HttpServer::handle_logs_get(int fd, const HttpRequest& req, const std::stri
     size_t limit = 200;
     std::string client_instance;
     std::string qval;
-    if (query_param(req.target, "after", qval)) after = std::strtoull(qval.c_str(), nullptr, 10);
+    if (query_param(req.target, "after", qval) && !qval.empty() && qval[0] != '-') {
+        char* ep = nullptr;
+        errno = 0;
+        const unsigned long long v = std::strtoull(qval.c_str(), &ep, 10);
+        if (errno == 0 && ep && *ep == '\0') after = v;
+    }
     if (query_param(req.target, "limit", qval)) limit = std::clamp<size_t>(std::strtoull(qval.c_str(), nullptr, 10), 1, 512);
     if (query_param(req.target, "instance", qval)) client_instance = qval;
 
@@ -1099,7 +1118,12 @@ void HttpServer::handle_logs_stream(int fd, const HttpRequest& req, const std::s
     uint64_t cursor = 0;
     std::string client_instance;
     std::string qval;
-    if (query_param(req.target, "after", qval)) cursor = std::strtoull(qval.c_str(), nullptr, 10);
+    if (query_param(req.target, "after", qval) && !qval.empty() && qval[0] != '-') {
+        char* ep = nullptr;
+        errno = 0;
+        const unsigned long long v = std::strtoull(qval.c_str(), &ep, 10);
+        if (errno == 0 && ep && *ep == '\0') cursor = v;
+    }
     if (query_param(req.target, "instance", qval)) client_instance = qval;
 
     bool pending_reset = !client_instance.empty() && client_instance != instance_id_;
@@ -1191,8 +1215,10 @@ void HttpServer::handle_slots_tail(int fd, const HttpRequest& req, const std::st
     if (query_param(req.target, "id", id_param)) {
         // Single-slot tail lookup for WebUI Slot inspect modal (`GET /api/slots/tail?id=0`).
         char* endp = nullptr;
+        errno = 0;
         const long slot_idx = std::strtol(id_param.c_str(), &endp, 10);
-        if (endp && *endp == '\0' && !id_param.empty() && slot_idx >= 0) {
+        if (errno != ERANGE && endp && *endp == '\0' && !id_param.empty() && slot_idx >= 0 &&
+            slot_idx <= std::numeric_limits<int>::max()) {
             for (const auto& s : active_engine_ref().slot_snapshots()) {
                 if (s.id == static_cast<int>(slot_idx)) {
                     const std::string st = s.admitting ? "prefill" : (s.active ? "decoding" : "idle");

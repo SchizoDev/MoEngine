@@ -42,16 +42,24 @@ void put_string(std::vector<uint8_t>& out, const std::string& s) {
     out.insert(out.end(), s.begin(), s.end());
 }
 
-uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
+uint64_t align_up(uint64_t v, uint64_t a) {
+    if (a == 0 || v > std::numeric_limits<uint64_t>::max() - (a - 1)) return 0;
+    return (v + a - 1) / a * a;
+}
 
 uint64_t tensor_bytes(MmprojTensorType type, uint64_t elems, bool& ok) {
     ok = true;
     switch (type) {
-        case MmprojTensorType::F32: return elems * 4;
+        case MmprojTensorType::F32:
+            if (elems > std::numeric_limits<uint64_t>::max() / 4u) { ok = false; return 0; }
+            return elems * 4;
         case MmprojTensorType::F16:
-        case MmprojTensorType::BF16: return elems * 2;
+        case MmprojTensorType::BF16:
+            if (elems > std::numeric_limits<uint64_t>::max() / 2u) { ok = false; return 0; }
+            return elems * 2;
         case MmprojTensorType::Q8_0:
-            if (elems % (uint64_t) kQ8Block != 0) {
+            if (elems % (uint64_t) kQ8Block != 0 ||
+                (elems / (uint64_t) kQ8Block) > std::numeric_limits<uint64_t>::max() / (uint64_t) kQ8Bytes) {
                 ok = false;
                 return 0;
             }
@@ -312,10 +320,14 @@ std::vector<uint8_t> MmprojBuilder::build() const {
         put_u32(out, t.type);
         put_u64(out, offsets[i]);
     }
-    out.resize((size_t) align_up((uint64_t) out.size(), align), 0);
+    const uint64_t hdr_aligned = align_up((uint64_t) out.size(), align);
+    if ((hdr_aligned == 0 && !out.empty()) || hdr_aligned > std::numeric_limits<size_t>::max()) return {};
+    out.resize((size_t) hdr_aligned, 0);
     for (const Tensor& t : tensors_) {
         out.insert(out.end(), t.data.begin(), t.data.end());
-        out.resize((size_t) align_up((uint64_t) out.size(), align), 0);
+        const uint64_t next_aligned = align_up((uint64_t) out.size(), align);
+        if ((next_aligned == 0 && !out.empty()) || next_aligned > std::numeric_limits<size_t>::max()) return {};
+        out.resize((size_t) next_aligned, 0);
     }
     return out;
 }

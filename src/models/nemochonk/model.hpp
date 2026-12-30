@@ -189,6 +189,7 @@ public:
     uint64_t vram_reserve() const { return vram_reserve_; }
     void register_kv_session(NemochonkSession* session);
     void unregister_kv_session(NemochonkSession* session);
+    void clear_shared_owner_for(const NemochonkSession* owner);
     bool any_session_kv_on_host() const;
     void invalidate_all_kv_graphs();
     uint64_t kv_backed_bytes() const;
@@ -248,6 +249,7 @@ private:
     core::ElasticExpertCache expert_cache_;
     ExpertPromoState expert_promo_;
     uint32_t doorbell_win_seq_ = 0;
+    int device_ = -1;
     int pool_workers_ = 0;
     model::BatchShared batch_shared_;
     program::KvBudgetOptions kv_budget_;

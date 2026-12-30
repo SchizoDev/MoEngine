@@ -4,6 +4,7 @@
 #include "moengine/core/on_device.hpp"
 #include "moengine/core/ram_load.hpp"
 #include "moengine/core/region_copy.hpp"
+#include "moengine/log.hpp"
 
 #include <cstring>
 #include <limits>
@@ -141,7 +142,12 @@ CheckpointDeferral::~CheckpointDeferral() { release(); }
 
 void CheckpointDeferral::release() {
     const OnDevice on(device_);
-    if (stream_) (void) cudaStreamSynchronize(stream_);
+    if (stream_) {
+        if (const cudaError_t se = cudaStreamSynchronize(stream_); se != cudaSuccess) {
+            moengine::log::error("moengine", "CheckpointDeferral::release sync failed: %s", cudaGetErrorString(se));
+            (void) cudaGetLastError();
+        }
+    }
     if (landed_) cudaEventDestroy(landed_);
     if (snapshot_) cudaEventDestroy(snapshot_);
     if (stream_) cudaStreamDestroy(stream_);

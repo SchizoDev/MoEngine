@@ -729,22 +729,27 @@ void run(const Product& p, void* stream) {
     }
     static std::atomic<bool> raised[64];
     int dev = 0;
-    cudaGetDevice(&dev);
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        moengine::log::error("moengine", "prefill mxfp8: invalid CUDA device %d", dev);
+        return;
+    }
     if (!raised[dev].load(std::memory_order_acquire)) {
-        auto opt = [](auto fn) {
+        auto opt = [](auto fn) -> bool {
             if (cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes) != cudaSuccess) {
                 moengine::log::error("moengine", "prefill mxfp8: shared-memory opt-in failed");
-                return;
+                return false;
             }
+            return true;
         };
-        opt(gemm_kernel<true, true, false, false>);
-        opt(gemm_kernel<false, true, false, false>);
-        opt(gemm_kernel<true, false, false, false>);
-        opt(gemm_kernel<false, false, false, false>);
-        opt(gemm_kernel<true, true, false, true>);
-        opt(gemm_kernel<false, true, false, true>);
-        opt(gemm_kernel<true, false, false, true>);
-        opt(gemm_kernel<false, false, false, true>);
+        if (!opt(gemm_kernel<true, true, false, false>) ||
+            !opt(gemm_kernel<false, true, false, false>) ||
+            !opt(gemm_kernel<true, false, false, false>) ||
+            !opt(gemm_kernel<false, false, false, false>) ||
+            !opt(gemm_kernel<true, true, false, true>) ||
+            !opt(gemm_kernel<false, true, false, true>) ||
+            !opt(gemm_kernel<true, false, false, true>) ||
+            !opt(gemm_kernel<false, false, false, true>))
+            return;
         if (cudaFuncSetAttribute(gemm_kernel<true, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes4) !=
                 cudaSuccess ||
             cudaFuncSetAttribute(gemm_kernel<false, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes4) !=

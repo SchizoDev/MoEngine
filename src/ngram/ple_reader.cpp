@@ -144,7 +144,7 @@ struct TicketState {
     struct BfRow {
         uint32_t row;
         uint8_t* dst;
-        uint32_t raw_off;
+        size_t raw_off;
     };
     std::vector<BfRow> bf16_rows;
 };
@@ -594,6 +594,7 @@ struct PleReader::Impl {
                 raw.resize((size_t) (rows * src_rb));
                 const uint64_t at = e.file_offset + r0 * src_rb;
                 if (!platform::pread_all(fd, raw.data(), raw.size(), at)) { ok = false; break; }
+                platform::advise_dontneed(fd, at, raw.size());
                 uint8_t* out = dst + (e.row_begin + r0) * (uint64_t) row_bytes;
                 if (!narrow) {
                     std::memcpy(out, raw.data(), (size_t) (rows * row_bytes));
@@ -886,7 +887,7 @@ void PleReader::close() {
             m.queue.clear();                       // unsubmitted work is dropped; in-flight reads still drain
         }
         m.cv_work.notify_all();
-        m.file.wake();
+        m.wake_all();
         m.worker.join();
     }
     // Outstanding reads must finish before their buffers are released (caller-thread mode, or a worker that
@@ -1122,25 +1123,34 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     Impl& m = *impl_;
     if (m.ram_mode) {
         if (!m.ram_loaded.load(std::memory_order_acquire)) m.stage_or_lock_ram(/*lock_pages=*/false);
-        const uint32_t rb = m.row_bytes;
-        const uint64_t nr = m.n_rows;
-        const uint8_t* base = m.mapped_data;
-        const bool ok_data = nr == 0 || base != nullptr;
-        if (ok_data) {
-            const bool need_prefetch = m.mapped.has_value() && !m.locked;
-            constexpr size_t kStep = 256;
-            for (size_t i0 = 0; i0 < n; i0 += kStep) {
-                const size_t k = std::min(kStep, n - i0);
-                if (need_prefetch) prefetch_mapped_rows(base, nr, rb, rows + i0, k);
-                for (size_t j = 0; j < k; ++j) {
-                    const size_t i = i0 + j;
-                    uint8_t* dst = out_raw + i * rb;
-                    if (rows[i] >= nr) std::memset(dst, 0, rb);
-                    else std::memcpy(dst, base + (uint64_t) rows[i] * rb, rb);
+        bool ok_data = false;
+        {
+            std::lock_guard<std::mutex> rlk(m.ram_mu);
+            const uint32_t rb = m.row_bytes;
+            const uint64_t nr = m.n_rows;
+            const uint8_t* base = m.mapped_data;
+            ok_data = (n == 0) || (out_raw != nullptr && (nr == 0 || base != nullptr));
+            if (ok_data && n > 0) {
+                const bool need_prefetch = m.mapped.has_value() && !m.locked;
+                constexpr size_t kStep = 256;
+                for (size_t i0 = 0; i0 < n; i0 += kStep) {
+                    const size_t k = std::min(kStep, n - i0);
+                    if (need_prefetch) prefetch_mapped_rows(base, nr, rb, rows + i0, k);
+                    for (size_t j = 0; j < k; ++j) {
+                        const size_t i = i0 + j;
+                        uint8_t* dst = out_raw + i * rb;
+                        if (rows[i] >= nr) std::memset(dst, 0, rb);
+                        else std::memcpy(dst, base + (uint64_t) rows[i] * rb, rb);
+                    }
                 }
+            } else if (!ok_data && out_raw != nullptr && n > 0) {
+                std::memset(out_raw, 0, n * (size_t) rb);
             }
         }
         std::lock_guard<std::mutex> lk(m.mu);
+        if (!ok_data && m.error.empty()) {
+            m.error = (n > 0 && out_raw == nullptr) ? "PleReader: null output buffer" : "PleReader: RAM table unavailable";
+        }
         const uint32_t id = m.next_ticket++;
         if (m.next_ticket == 0) m.next_ticket = 1;
         m.stats.requests += n;
@@ -1203,7 +1213,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
             if (!x.is_bf16) continue;
             uint8_t* out_dst = x.dst;
             x.dst = ts.bf16_raw.data() + at;
-            ts.bf16_rows.push_back({x.row, out_dst, (uint32_t) at});
+            ts.bf16_rows.push_back({x.row, out_dst, at});
             at += raw_row;
         }
     }
@@ -1321,7 +1331,7 @@ bool PleReader::collect(Ticket t, std::string& err) {
     });
     it = m.tickets.find(t.id);
     if (it == m.tickets.end()) { err = "PleReader: unknown ticket"; return false; }
-    if (!m.error.empty()) { err = m.error; return false; }
+    if (!m.error.empty()) { err = m.error; m.tickets.erase(it); return false; }
     for (const auto& [row, dst] : it->second.split) m.cache.insert(row, dst);
     if (!it->second.bf16_rows.empty()) {
         const uint8_t* lut = bf16_e4m3_lut();

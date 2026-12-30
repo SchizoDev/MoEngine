@@ -70,7 +70,7 @@ __global__ void top_k_kernel(const float* __restrict__ logits, int ld, int n_exp
                 const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
                 if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
             }
-            if (lane == 0) { top_v[k] = bv; top_i[k] = bi; p[bi] = -2.0f; }
+            if (lane == 0) { if (bi < n_expert) { top_v[k] = bv; top_i[k] = bi; p[bi] = -2.0f; } else { top_v[k] = 0.0f; top_i[k] = 0; bv = 0.0f; } }
             sum += bv;
             __syncwarp();
         }
@@ -193,7 +193,7 @@ void router(const float* x, const uint16_t* w, int T, int hidden, int rows, floa
 
 void top_k(const float* logits, int ld, int T, int n_expert, int n_used, int32_t* idx, float* wgt, void* stream) {
     if (T <= 0) return;
-    if (n_expert > kMaxExperts || n_used > kMaxUsed || n_used > n_expert) {
+    if (n_expert <= 0 || n_used <= 0 || n_expert > kMaxExperts || n_used > kMaxUsed || n_used > n_expert) {
         moengine::log::error("moengine", "moe top_k: %d experts, %d used", n_expert, n_used);
         return;
     }
@@ -203,7 +203,7 @@ void top_k(const float* logits, int ld, int T, int n_expert, int n_used, int32_t
 
 void group(const int32_t* idx, int T, int n_used, int n_expert, int32_t* bounds, int32_t* tok, int32_t* dst, int32_t* exp, void* stream) {
     if (T <= 0) return;
-    if (n_expert > kMaxExperts || (size_t) T * n_used > 32768) {
+    if (n_expert <= 0 || n_used <= 0 || n_expert > kMaxExperts || (size_t) T * n_used > 32768) {
         moengine::log::error("moengine", "moe group: %d experts, %d pairs", n_expert, T * n_used);
         return;
     }
