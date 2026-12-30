@@ -419,7 +419,7 @@ private:
         uint64_t seq = 0;
     };
     std::mutex vision_cache_mu_;
-    std::map<std::string, CachedVisionEmb> vision_cache_;
+    std::map<uint64_t, CachedVisionEmb> vision_cache_;
     size_t vision_cache_bytes_ = 0;
     uint64_t vision_cache_clock_ = 0;
     std::atomic<uint64_t> vision_tmp_seq_{1};
