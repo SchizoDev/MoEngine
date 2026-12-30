@@ -1,6 +1,7 @@
 # Optional Python dependencies for offline evaluation/benchmark scripts under tools/.
 # Not required to build or run `moengine` or `moengine serve` (pure C++20/CUDA).
 numpy==2.5.3
+regex>=2024.11.6
 safetensors>=0.4.0
 pyyaml==6.0.3
 tqdm==4.70.1

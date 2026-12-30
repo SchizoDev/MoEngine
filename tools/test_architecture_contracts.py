@@ -38,6 +38,7 @@ class ModelContractTests(unittest.TestCase):
             "muse_glimmer": "muse-glimmer.md",
             "hy4flash": "hy4-flash.md",
             "qwen4exp": "qwen4-35b-a3b.md",
+            "inkling2": "inkling2.md",
         }
         for arch in _builtin_arches():
             mdir = ROOT / "src/models" / arch
@@ -221,6 +222,8 @@ class DocumentationHygieneTests(unittest.TestCase):
         over_limit = []
         for p in sorted(ROOT.rglob("*.md")):
             if ".git" in p.parts or "build" in p.parts:
+                continue
+            if p.is_symlink() and not p.exists():
                 continue
             lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
             if len(lines) > 300:

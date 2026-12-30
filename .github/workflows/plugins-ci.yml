@@ -1,4 +1,4 @@
-name: Plugins CI (Non-Blocking)
+name: Plugins CI
 
 on:
   push:
@@ -14,7 +14,6 @@ concurrency:
 jobs:
   plugins-cpu-lane:
     runs-on: ubuntu-latest
-    continue-on-error: true
     timeout-minutes: 15
 
     steps:
@@ -27,19 +26,32 @@ jobs:
       - name: Build and test gguf, basalt, and exl3 quarantine plugins
         run: |
           set -euo pipefail
-          mkdir -p /tmp/plugin-lane
-          g++ -std=c++20 -O2 -Wall -Wextra -Iinclude plugins/gguf/gguf_plugin.cpp plugins/gguf/gguf_plugin_test.cpp -o /tmp/plugin-lane/plugin_gguf_test
-          /tmp/plugin-lane/plugin_gguf_test
-
-          g++ -std=c++20 -O2 -Wall -Wextra -Iinclude plugins/basalt/basalt_plugin.cpp plugins/basalt/basalt_plugin_test.cpp -o /tmp/plugin-lane/plugin_basalt_test
-          /tmp/plugin-lane/plugin_basalt_test
-
-          g++ -std=c++20 -O2 -Wall -Wextra -Iinclude plugins/exl3/exl3_plugin.cpp plugins/exl3/exl3_plugin_test.cpp -o /tmp/plugin-lane/plugin_exl3_test
-          /tmp/plugin-lane/plugin_exl3_test
+          mkdir -p /tmp/plugin-lane/generated
+          cat > /tmp/plugin-lane/generated/builtin_plugins.inc <<'EOF'
+          MOENGINE_BUILT_PLUGIN(gguf)
+          MOENGINE_BUILT_PLUGIN(basalt)
+          MOENGINE_BUILT_PLUGIN(exl3)
+          EOF
 
           g++ -std=c++20 -O2 -Wall -Wextra -Iinclude \
+            plugins/gguf/gguf_plugin.cpp plugins/gguf/gguf_derive.cpp plugins/gguf/gguf_plugin_test.cpp \
+            -o /tmp/plugin-lane/plugin_gguf_test
+          /tmp/plugin-lane/plugin_gguf_test
+
+          g++ -std=c++20 -O2 -Wall -Wextra -Iinclude \
+            plugins/basalt/basalt_plugin.cpp plugins/basalt/basalt_plugin_test.cpp \
+            -o /tmp/plugin-lane/plugin_basalt_test
+          /tmp/plugin-lane/plugin_basalt_test
+
+          g++ -std=c++20 -O2 -Wall -Wextra -Iinclude \
+            plugins/exl3/exl3_plugin.cpp plugins/exl3/exl3_plugin_test.cpp \
+            -o /tmp/plugin-lane/plugin_exl3_test
+          /tmp/plugin-lane/plugin_exl3_test
+
+          g++ -std=c++20 -O2 -Wall -Wextra -Iinclude -I/tmp/plugin-lane/generated \
             -DMOENGINE_PLUGIN_GGUF=1 -DMOENGINE_PLUGIN_BASALT=1 -DMOENGINE_PLUGIN_EXL3=1 \
             src/plugins/registry.cpp src/plugins/builtin_plugins.cpp \
-            plugins/gguf/gguf_plugin.cpp plugins/basalt/basalt_plugin.cpp plugins/exl3/exl3_plugin.cpp \
+            plugins/gguf/gguf_plugin.cpp plugins/gguf/gguf_derive.cpp \
+            plugins/basalt/basalt_plugin.cpp plugins/exl3/exl3_plugin.cpp \
             tests/plugins/format_plugin_test.cpp -o /tmp/plugin-lane/format_plugin_test
           /tmp/plugin-lane/format_plugin_test

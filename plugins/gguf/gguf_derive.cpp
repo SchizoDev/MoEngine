@@ -430,6 +430,7 @@ std::string resolve_rel_path(const std::string& base_file, const std::string& p)
     return (fs::path(base_file).parent_path() / fp).lexically_normal().string();
 }
 
+#if defined(MOENGINE_GGUF_HAS_CUDA)
 // Bit-exact NeoX -> interleaved row unpermutation for sliding-window Q/K projections on standalone GGUF export.
 void unpermute_rope_rows_raw(std::vector<uint8_t>& buf, int64_t rows, size_t row_bytes, int32_t n_heads) {
     if (n_heads <= 0 || rows <= 0 || (rows % n_heads) != 0) return;
@@ -451,6 +452,7 @@ void unpermute_rope_rows_raw(std::vector<uint8_t>& buf, int64_t rows, size_t row
     }
     buf.swap(tmp);
 }
+#endif
 
 float bf16_to_f32(uint16_t raw) {
     const uint32_t u = static_cast<uint32_t>(raw) << 16;
@@ -482,6 +484,7 @@ float f16_to_f32(uint16_t bits) {
     return f;
 }
 
+#if defined(MOENGINE_GGUF_HAS_CUDA)
 uint16_t f32_to_bf16_round(float f) {
     uint32_t u = 0;
     std::memcpy(&u, &f, 4);
@@ -520,6 +523,7 @@ void permute_rope_rows_interleaved_to_neox(std::vector<uint8_t>& buf, int64_t ro
     }
     buf.swap(tmp);
 }
+#endif
 
 }  // namespace
 
