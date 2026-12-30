@@ -92,8 +92,12 @@ void InklingSession::run_moe_layer(const LayerWeights& lw, const float* x_f32, f
     const unsigned long long* d_layer_blobs =
         reinterpret_cast<const unsigned long long*>(cache.d_expert_table()) + static_cast<size_t>(lw.sub_idx) * E;
 
-    // 2. Fast prefill path on Blackwell Tensor Cores (FP4 / MXFP8) when T > kMaxBatchRows.
-    if (is_prefill && T > kMaxBatchRows) {
+    // 2. Fast prefill path on Blackwell Tensor Cores (FP4 / MXFP8) when T > kMaxBatchRows and shape is supported.
+    const bool fp4_tc_shape =
+        (H == 2304 || H == 2048 || H == 2816 || H == 1536) && (F == 1152 || F == 1536 || F == 512);
+    const bool mxfp8_tc_shape = ((H % 128) == 0) && ((F % 128) == 0);
+    const bool can_tc_prefill = is_prefill && T > kMaxBatchRows && (lw.is_mxfp8 ? mxfp8_tc_shape : fp4_tc_shape);
+    if (can_tc_prefill) {
         const unsigned long long* prefill_blobs = d_layer_blobs;
         if (!all_res) {
             // Stage only spilled experts for this layer into a compact transient device buffer.
@@ -256,6 +260,15 @@ void InklingSession::run_moe_layer(const LayerWeights& lw, const float* x_f32, f
         }
 
         kernels::moe_combine_f32(moe_->d_expert_y, moe_->d_weights, T, K, H, out_f32, stream_);
+        return;
+    }
+
+    if (T > kMaxBatchRows) {
+        for (int off = 0; off < T; off += kMaxBatchRows) {
+            const int tn = std::min(kMaxBatchRows, T - off);
+            run_moe_layer(lw, x_f32 + static_cast<size_t>(off) * H,
+                          out_f32 + static_cast<size_t>(off) * H, tn, /*is_prefill=*/false);
+        }
         return;
     }
 
