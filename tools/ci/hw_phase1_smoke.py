@@ -5,7 +5,7 @@ Runs on 16-32 GB Blackwell GPUs (RTX 5090 Mobile 24 GB reference configuration):
   1. Builds moengine + safetensors_schema_test and runs CPU ctest suite.
   2. Verifies --ple-row-cache strict validation (Issue #54) rejects garbage/oversized values (exit 2).
   3. Verifies --min-h2d-gbps admission gate passes at --min-h2d-gbps and quarantines (exit 3) at 999 GB/s.
-  4. Optionally verifies 16 GB VRAM profile peak memory (< 15800 MiB) via nvidia-smi.
+  4. Optional VRAM peak check is reserved for external nvidia-smi harness (not invoked here).
 """
 
 from __future__ import annotations

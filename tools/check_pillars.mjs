@@ -152,8 +152,9 @@ function matchesBaseline(baseline, ruleId, file) {
 }
 
 function walkProductionFiles(repoRoot) {
-  const exts = new Set([".cu", ".cuh", ".cpp", ".hpp", ".c", ".h", ".inc"]);
+  const exts = new Set([".cu", ".cuh", ".cpp", ".hpp", ".c", ".h", ".inc", ".cmake", ".py", ".md"]);
   const out = [];
+  if (existsSync(path.join(repoRoot, "CMakeLists.txt"))) out.push("CMakeLists.txt");
   function walk(relDir) {
     const abs = path.join(repoRoot, relDir);
     if (!existsSync(abs)) return;
@@ -162,13 +163,16 @@ function walkProductionFiles(repoRoot) {
       if (ent.isDirectory()) {
         if (ent.name === "tests" || ent.name === "test" || ent.name === "ggml") continue;
         walk(rel);
-      } else if (ent.isFile() && exts.has(path.extname(ent.name))) {
+      } else if (ent.isFile() && (ent.name === "CMakeLists.txt" || exts.has(path.extname(ent.name)))) {
         out.push(rel);
       }
     }
   }
   walk("src");
   walk("include");
+  walk("cmake");
+  walk("tools");
+  walk("serve");
   out.sort();
   return out;
 }

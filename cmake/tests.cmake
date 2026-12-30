@@ -1556,7 +1556,7 @@ if(BUILD_TESTING)
   # the Q8_0 token embedding with its hot rows in VRAM, bit for bit against the mapped-only gather and ggml's reference
   moengine_gpu_test(NAME native_expert_parity_q8_embd_hot COMMAND native_expert_parity --q8-embd-hot)
   # NVFP4 and FP8_B128 on CPU+GPU with zero-q8_1 FP32 activations vs double reference
-  moengine_gpu_test(NAME native_expert_parity_nvfp4 COMMAND native_expert_parity --synthetic nvfp4/nvfp4 nvfp4/nvfp4)
+  moengine_gpu_test(NAME native_expert_parity_nvfp4 COMMAND native_expert_parity --synthetic nvfp4/nvfp4)
   set_tests_properties(native_expert_parity_nvfp4 PROPERTIES TIMEOUT 120)
   moengine_gpu_test(NAME native_expert_parity_fp8_b128 COMMAND native_expert_parity --synthetic fp8_b128/fp8_b128)
   set_tests_properties(native_expert_parity_fp8_b128 PROPERTIES TIMEOUT 120)
@@ -1636,6 +1636,9 @@ if(BUILD_TESTING)
   target_link_libraries(mxfp4_mxfp8_avx2_test PRIVATE kernels_cpu)
   moengine_cpu_test(NAME mxfp4_mxfp8_avx2_test COMMAND mxfp4_mxfp8_avx2_test)
   set_tests_properties(mxfp4_mxfp8_avx2_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
+  if(MOENGINE_ARM64)
+    moengine_arm64_disable(mxfp4_mxfp8_avx2_test)
+  endif()
 
   add_executable(kq_cpu_rows_test tests/kernels/cpu/kq_cpu_rows_test.cpp)
   target_link_libraries(kq_cpu_rows_test PRIVATE kernels_cpu)

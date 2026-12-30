@@ -237,7 +237,7 @@ __global__ void __launch_bounds__(128) attention_k(const __half* __restrict__ Q,
         l0 += __shfl_xor_sync(0xffffffffu, l0, o2);
         l1 += __shfl_xor_sync(0xffffffffu, l1, o2);
     }
-    const float i0 = 1.0f / l0, i1 = 1.0f / l1;
+    const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
     const int ra = q0 + warp * 16 + gq, rb = ra + 8;
 #pragma unroll
     for (int dt = 0; dt < NT; ++dt) {
@@ -576,7 +576,7 @@ void launch_layernorm(const float* x, const float* w, const float* b, __nv_bfloa
                       cudaStream_t s) {
     float* xm = const_cast<float*>(x);   // read only: the in-place form is the other instance
     if (cols == 1024) layernorm_k<1024, false><<<blocks(n, 4), 128, 0, s>>>(xm, w, b, y, n, eps);
-    else layernorm_k<E, false><<<blocks(n, 4), 128, 0, s>>>(xm, w, b, y, n, eps);
+    else if (cols == E) layernorm_k<E, false><<<blocks(n, 4), 128, 0, s>>>(xm, w, b, y, n, eps);
 }
 void launch_qkv_epilogue(const float* g, const float* bias, const float* rope, __half* q, __half* k, __half* v, int n,
                          cudaStream_t s) {
@@ -615,6 +615,7 @@ void launch_bias_gelu_erf(const float* g, const float* bias, __nv_bfloat16* y, i
 }
 void launch_bias_copy_lines(const float* g, const float* bias, const float* newline, float* y, int m, int cols, int ow,
                             cudaStream_t s) {
+    if (ow <= 0 || m <= 0 || cols <= 0) return;
     const size_t rows = (size_t) m + (size_t) (m / ow);
     bias_copy_lines_k<<<blocks(rows * cols, 256), 256, 0, s>>>(g, bias, newline, y, rows * cols, cols, ow);
 }

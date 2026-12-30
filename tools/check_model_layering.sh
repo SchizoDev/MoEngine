@@ -45,7 +45,7 @@ fi
 
 # 4. CMake: shared libraries do not link a model library
 model_pat=$(for d in src/models/*/; do basename "${d}"; done | paste -sd'|' -)
-hits=$(grep -nE "target_link_libraries\((core|engine|kernels|kernels_cpu|prefill|spec|model|platform|artifact|moengine_safetensors)[[:space:]].*model_(${model_pat})\b" CMakeLists.txt || true)
+hits=$(grep -rnE "target_link_libraries\((core|engine|kernels|kernels_cpu|prefill|spec|model|platform|artifact|moengine_safetensors)[[:space:]].*model_(${model_pat})\b" CMakeLists.txt cmake/*.cmake 2>/dev/null || true)
 if [[ -n "${hits}" ]]; then
   echo "model layering: a shared library links a model library:" >&2
   echo "${hits}" >&2
@@ -53,7 +53,7 @@ if [[ -n "${hits}" ]]; then
 fi
 
 # 5. a model's host code lives in its own namespace
-hits=$(grep -rnE 'namespace moengine::program' --include='*.[ch]pp' src/models/qwen4exp include/moengine/models/qwen4exp \
+hits=$(grep -rnE 'namespace moengine::program' --include='*.[ch]pp' src/models include/moengine/models \
          | grep -v 'shared_names.hpp' || true)
 if [[ -n "${hits}" ]]; then
   echo "model layering: a model's code opens a shared namespace:" >&2

@@ -153,10 +153,12 @@ struct CudaEncoder::Impl {
 
     struct StreamSyncOnFail {
         cudaStream_t s;
+        cudaStream_t s2 = nullptr;
         bool ok = false;
         ~StreamSyncOnFail() {
-            if (!ok && s) {
-                (void) cudaStreamSynchronize(s);
+            if (!ok) {
+                if (s2) (void) cudaStreamSynchronize(s2);
+                if (s) (void) cudaStreamSynchronize(s);
                 (void) cudaGetLastError();
             }
         }
@@ -165,6 +167,7 @@ struct CudaEncoder::Impl {
     void fail(const std::string& s) { err = s; }
     ~Impl() {
         const moengine::core::OnDevice od(device);
+        if (copy_stream) (void) cudaStreamSynchronize(copy_stream);
         if (stream) (void) cudaStreamSynchronize(stream);
         if (own) {
             cudaFree(own);
@@ -310,6 +313,9 @@ struct CudaEncoder::Impl {
 
     bool stage(const Mmproj& m, bool pinned, std::string& e) {
         const Hparams& h = m.hp();
+        // Reset geometry/mode fields so reusing a CudaEncoder across projector families never inherits stale state.
+        E = 1152; F = 4304; D = 72; DP = 80; patch = 16; PV = 3 * 16 * 16;
+        hy4 = false; edge = 48; norm = {}; theta = 0.f;
         cls = m.find("v.class_embd") != nullptr;
         pool = m.find("mm.input_projection.weight") != nullptr;
         K = pool ? h.merge : 2;
@@ -658,7 +664,8 @@ struct CudaEncoder::Impl {
 
     void detach() {
         const moengine::core::OnDevice od(device);
-        if (stream) cudaStreamSynchronize(stream);
+        if (copy_stream) (void) cudaStreamSynchronize(copy_stream);
+        if (stream) (void) cudaStreamSynchronize(stream);
         arena = nullptr;
         arena_size = 0;
         nmax = 0;
@@ -854,14 +861,24 @@ struct CudaEncoder::Impl {
     // The pooled tower on a picture of whole cells: its bytes go to the device, which cuts them into bf16 patch rows in pool
     // order; after the layers each cell's k * k rows (consecutive) become one.
     bool run_pool(const Image& img, std::vector<float>& out, const TapFn& tap) {
-        const int cell = patch * K, gx = img.w / patch, gy = img.h / patch, n = gx * gy, m = n / (K * K);
-        if (img.w <= 0 || img.h <= 0 || img.w % cell || img.h % cell || img.rgb.size() != (size_t) img.w * img.h * 3 || n > nmax ||
-            gx > tables || gy > tables) {
+        if (patch <= 0 || K <= 0 || img.w <= 0 || img.h <= 0) {
             fail("image outside the sized range");
             return false;
         }
+        const int64_t cell = (int64_t) patch * K;
+        if (img.w % cell != 0 || img.h % cell != 0) {
+            fail("image outside the sized range");
+            return false;
+        }
+        const int gx = img.w / patch, gy = img.h / patch;
+        const int64_t n64 = (int64_t) gx * gy;
+        if (gx > tables || gy > tables || n64 > nmax || img.rgb.size() != (size_t) img.w * img.h * 3) {
+            fail("image outside the sized range");
+            return false;
+        }
+        const int n = (int) n64, m = n / (K * K);
         const moengine::core::OnDevice od(device);
-        StreamSyncOnFail guard{stream};
+        StreamSyncOnFail guard{stream, copy_stream};
         auto host_tap = [&](const std::string& name, const void* dev, size_t count, bool bf) -> bool {
             if (!tap) return true;
             CK(cudaStreamSynchronize(stream));

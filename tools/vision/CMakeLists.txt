@@ -39,11 +39,13 @@ if(MOENGINE_ARM64)
   # the NEON matrix product in place of the AVX2 and AVX-512 BF16 ones
   moengine_drop_sources(vision_core "gemm_cpu(_avx512)?\.cpp$")
   target_sources(vision_core PRIVATE ${VISION_ROOT}/src/vision/gemm_cpu_neon.cpp)
+  set_source_files_properties(${VISION_ROOT}/src/vision/gemm_cpu_neon.cpp PROPERTIES COMPILE_OPTIONS "${MOENGINE_NEON_FLAGS}")
+else()
+  set_source_files_properties(${VISION_ROOT}/src/vision/gemm_cpu.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+  # the AVX-512 BF16 file is only called after a run-time CPU check
+  set_source_files_properties(${VISION_ROOT}/src/vision/gemm_cpu_avx512.cpp
+                              PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512bf16;-mfma")
 endif()
-set_source_files_properties(${VISION_ROOT}/src/vision/gemm_cpu.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
-# the AVX-512 BF16 file is only called after a run-time CPU check
-set_source_files_properties(${VISION_ROOT}/src/vision/gemm_cpu_avx512.cpp
-                            PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512bf16;-mfma")
 target_link_libraries(vision_core PUBLIC model_file platform Threads::Threads)
 
 # device side

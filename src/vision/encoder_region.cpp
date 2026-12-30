@@ -9,13 +9,21 @@ bool EncoderRegion::open(CudaEncoder& enc, int tokens, std::string& err) {
     drop();
     enc_ = &enc;
     const size_t bytes = enc.arena_bytes(tokens);
+    if (bytes == 0) {
+        err = "invalid image encoder arena size (0 bytes)";
+        return false;
+    }
     if (lender_.room) {
-        lent_ = true;
         if (!lender_.room(bytes, err)) return false;
+        lent_ = true;
     }
     if (cudaMalloc(&region_, bytes) != cudaSuccess) {
         cudaGetLastError();
         region_ = nullptr;
+        if (lent_) {
+            lent_ = false;
+            if (lender_.give_back) lender_.give_back();
+        }
         err = "no device memory for the image encoder (" + std::to_string((unsigned long long) (bytes >> 20)) + " MiB)";
         return false;
     }

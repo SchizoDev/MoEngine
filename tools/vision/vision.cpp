@@ -145,12 +145,22 @@ int main(int argc, char** argv) {
         const auto warm_t0 = std::chrono::steady_clock::now();
         const Image gray{2048, 2048, std::vector<uint8_t>((size_t) 2048 * 2048 * 3, 128)};
         const Size sz = fit_size(gray.w, gray.h, geo);
+        if (sz.w <= 0 || sz.h <= 0) {
+            std::printf("ERR vision encoder warm-up failed\n");
+            std::fflush(stdout);
+            return 1;
+        }
         std::vector<float> planar, patches, out;
         normalize_planar(to_canvas(gray, sz), planar);
         patchify(planar, sz, geo, patches);
         const bool ok = encode(patches, sz, out);
         std::fprintf(stderr, "moengine-vision: warmed up at %d image tokens%s in %.1f s\n", sz.w / 32 * (sz.h / 32), ok ? "" : " (failed)",
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - warm_t0).count());
+        if (!ok) {
+            std::printf("ERR vision encoder warm-up failed\n");
+            std::fflush(stdout);
+            return 1;
+        }
     } else {
         std::fprintf(stderr, "moengine-vision: on the CPU, %d threads, no warm-up\n", threads);
     }
@@ -211,6 +221,11 @@ int main(int argc, char** argv) {
             continue;
         }
         const Size sz = fit_size(img.w, img.h, geo);
+        if (sz.w <= 0 || sz.h <= 0) {
+            std::printf("ERR invalid image dimensions for %s\n", img_path.c_str());
+            std::fflush(stdout);
+            continue;
+        }
         std::vector<float> planar, patches, out;
         normalize_planar(to_canvas(img, sz), planar);
         patchify(planar, sz, geo, patches);
