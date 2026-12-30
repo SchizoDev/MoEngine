@@ -87,7 +87,8 @@ private:
     bool dashboard_inspection_allowed(const HttpRequest& req) const;
 
     void send_json(int fd, int status, const std::string& reason, const std::string& json_body,
-                   const std::string& cors_origin = {}, const std::string& extra_headers = {});
+                   const std::string& cors_origin = {}, const std::string& extra_headers = {},
+                   bool head_only = false);
     void send_text(int fd, int status, const std::string& reason, const std::string& content_type,
                    const std::string& body, const std::string& cors_origin = {});
     void send_error(int fd, int status, const std::string& reason, const std::string& type,

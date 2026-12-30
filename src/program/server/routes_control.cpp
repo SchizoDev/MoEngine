@@ -19,7 +19,7 @@
 
 namespace moengine::program::serve_cpp {
 
-void HttpServer::handle_health(int fd, const HttpRequest&, const std::string& cors) {
+void HttpServer::handle_health(int fd, const HttpRequest& req, const std::string& cors) {
     EngineClient& eng = active_engine_ref();
     const bool ok = eng.ready() && eng.alive();
     moengine::Json body = moengine::Json::make_object({
@@ -38,10 +38,11 @@ void HttpServer::handle_health(int fd, const HttpRequest&, const std::string& co
         {"image_hash_dedup", moengine::Json::make_string("v1")},
         {"webui", moengine::Json::make_bool(!cfg_.web_dir.empty())},
     });
+    const bool head_only = (req.method == "HEAD");
     if (ok) {
-        send_json(fd, 200, "OK", dump_json(body), cors);
+        send_json(fd, 200, "OK", dump_json(body), cors, {}, head_only);
     } else {
-        send_json(fd, 503, "Service Unavailable", dump_json(body), cors, "Retry-After: 2\r\n");
+        send_json(fd, 503, "Service Unavailable", dump_json(body), cors, "Retry-After: 2\r\n", head_only);
     }
 }
 

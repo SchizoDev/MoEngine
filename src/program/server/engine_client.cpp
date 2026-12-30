@@ -1457,7 +1457,7 @@ void EngineClient::handle_stdout_line(const std::string& line) {
             req->stats.completion_tokens = produced;
             req->stats.decode_ms += d_ms;
             if (!req->stop_hit) {
-                req->stats.finish_reason = (fin == "length") ? "length" : "stop";
+                req->stats.finish_reason = (fin == "length") ? "length" : ((fin == "error") ? "error" : "stop");
             }
             if (produced > 0 && d_ms > 0.0 && d_ms < 1000.0) {
                 const double dec_rate = 1000.0 * static_cast<double>(produced) / d_ms;
@@ -1667,7 +1667,7 @@ void EngineClient::handle_stdout_line(const std::string& line) {
                         admitting_->stats.cached_tokens = std::max<int64_t>(0, reused);
                     }
                     if (!admitting_->stop_hit) {
-                        admitting_->stats.finish_reason = (fin == "length") ? "length" : "stop";
+                        admitting_->stats.finish_reason = (fin == "length") ? "length" : ((fin == "error") ? "error" : "stop");
                     }
                 }
                 admitting_->admit_done_seen = true;
@@ -1689,7 +1689,7 @@ void EngineClient::handle_stdout_line(const std::string& line) {
                     solo_req->stats.cached_tokens = std::max<int64_t>(0, reused);
                 }
                 if (!solo_req->stop_hit) {
-                    solo_req->stats.finish_reason = (fin == "length") ? "length" : "stop";
+                    solo_req->stats.finish_reason = (fin == "length") ? "length" : ((fin == "error") ? "error" : "stop");
                 }
                 if (gen_n > 0 && d_ms > 0.0 && d_ms < 1000.0) {
                     const double dec_rate = 1000.0 * static_cast<double>(gen_n) / d_ms;

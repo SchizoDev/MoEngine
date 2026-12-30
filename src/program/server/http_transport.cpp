@@ -328,6 +328,10 @@ int HttpServer::parse_http_request(int fd, size_t max_body_bytes, int timeout_ms
     };
 
     if (chunked) {
+        if (to_lower(trim_ws(out.header("expect"))) == "100-continue" && body_rem.empty()) {
+            static constexpr std::string_view kContinue = "HTTP/1.1 100 Continue\r\n\r\n";
+            (void) moengine::platform::tcp_write_all(fd, kContinue.data(), kContinue.size());
+        }
         std::string raw = std::move(body_rem);
         out.body.clear();
         for (;;) {
@@ -448,6 +452,10 @@ int HttpServer::parse_http_request(int fd, size_t max_body_bytes, int timeout_ms
         }
         const size_t cl = static_cast<size_t>(cl_ull);
         out.body = std::move(body_rem);
+        if (to_lower(trim_ws(out.header("expect"))) == "100-continue" && out.body.size() < cl) {
+            static constexpr std::string_view kContinue = "HTTP/1.1 100 Continue\r\n\r\n";
+            (void) moengine::platform::tcp_write_all(fd, kContinue.data(), kContinue.size());
+        }
         while (out.body.size() < cl) {
             if (int rc = read_more(out.body); rc != 0) return rc;
         }
@@ -457,7 +465,7 @@ int HttpServer::parse_http_request(int fd, size_t max_body_bytes, int timeout_ms
 }
 
 void HttpServer::send_json(int fd, int status, const std::string& reason, const std::string& json_body,
-                           const std::string& cors_origin, const std::string& extra_headers) {
+                           const std::string& cors_origin, const std::string& extra_headers, bool head_only) {
     std::string resp = "HTTP/1.1 " + std::to_string(status) + " " + reason + "\r\n";
     resp += "Content-Type: application/json\r\n";
     resp += "Content-Length: " + std::to_string(json_body.size()) + "\r\n";
@@ -471,7 +479,7 @@ void HttpServer::send_json(int fd, int status, const std::string& reason, const 
     }
     if (!extra_headers.empty()) resp += extra_headers;
     resp += "\r\n";
-    resp += json_body;
+    if (!head_only) resp += json_body;
     (void) moengine::platform::tcp_write_all(fd, resp.data(), resp.size());
 }
 
@@ -504,11 +512,12 @@ void HttpServer::send_error(int fd, int status, const std::string& reason, const
 }
 
 bool HttpServer::send_sse_headers(int fd, const std::string& cors_origin) {
-    std::string resp = "HTTP/1.0 200 OK\r\n";
+    std::string resp = "HTTP/1.1 200 OK\r\n";
     resp += "Content-Type: text/event-stream\r\n";
     resp += "Cache-Control: no-store\r\n";
     resp += "X-Content-Type-Options: nosniff\r\n";
     resp += "X-Accel-Buffering: no\r\n";
+    resp += "Connection: close\r\n";
     const std::string safe_cors = safe_header_val(cors_origin);
     if (!safe_cors.empty()) {
         resp += "Access-Control-Allow-Origin: " + safe_cors + "\r\n";
@@ -617,7 +626,7 @@ void HttpServer::handle_connection(moengine::platform::TcpConn conn) {
     }
 
     // Health probe and static WebUI assets are unauthenticated.
-    if ((req.path == "/health" || req.path == "/api/health") && req.method == "GET") {
+    if ((req.path == "/health" || req.path == "/api/health") && (req.method == "GET" || req.method == "HEAD")) {
         handle_health(fd, req, cors);
         return;
     }
@@ -662,9 +671,9 @@ void HttpServer::handle_connection(moengine::platform::TcpConn conn) {
         }
     }
 
-    // GET routes
+    // GET / HEAD routes
     if (req.path == "/v1/models" || req.path == "/models") {
-        if (req.method != "GET") {
+        if (req.method != "GET" && req.method != "HEAD") {
             send_error(fd, 405, "Method Not Allowed", "invalid_request_error", "GET required", cors);
             return;
         }

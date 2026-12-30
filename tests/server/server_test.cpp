@@ -2250,6 +2250,163 @@ void test_slot_affinity_selection() {
     std::printf("serve_cpp slot affinity & config scaling tests: PASS\n");
 }
 
+void test_issue4_http_openai_parity() {
+    const std::string mock_path = "/tmp/moengine_issue4_mock.py";
+    {
+        std::ofstream mf(mock_path);
+        mf << R"PY(
+import sys
+
+sys.stdout.write("INFO context=4096 batch_slots=1 text_prompt=1 grammar=1 dialect=chatml eos_ids=0\n")
+sys.stdout.write("READY 4096\n")
+sys.stdout.flush()
+
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    line = line.rstrip("\r\n")
+    if line == "QUIT":
+        break
+    if line == "STOP":
+        continue
+    if line.startswith("GENT "):
+        parts = line.split()
+        max_new = int(parts[1])
+        has_grammar = any(p.startswith("grammar=") for p in parts[2:-1])
+        nbytes = int(parts[-1])
+        prompt = sys.stdin.read(nbytes)
+        if "GRAMMAR_ERR" in prompt:
+            sys.stdout.write("DONE 0 4 1.0 1.0 error\n")
+            sys.stdout.flush()
+            continue
+        if "LONG_THINK" in prompt:
+            reply = "<think>abcdefghijklmnopqrstuvwxyz0123456789</think>Answer"
+            for ch in reply:
+                sys.stdout.write(f"TOK {ord(ch)}\n")
+                sys.stdout.flush()
+            sys.stdout.write(f"DONE {len(reply)} 4 1.0 1.0 stop\n")
+            sys.stdout.flush()
+            continue
+        if "TOOL_RESP" in prompt:
+            reply = "<think>plan</think><tool_call>{\"name\":\"ping\",\"arguments\":{\"g\":" + ("true" if has_grammar else "false") + "}}</tool_call>"
+            for ch in reply:
+                sys.stdout.write(f"TOK {ord(ch)}\n")
+            sys.stdout.write(f"DONE {len(reply)} 4 1.0 1.0 stop\n")
+            sys.stdout.flush()
+            continue
+        reply = f"max_new={max_new}"
+        for ch in reply:
+            sys.stdout.write(f"TOK {ord(ch)}\n")
+        sys.stdout.write(f"DONE {len(reply)} 4 1.0 1.0 stop\n")
+        sys.stdout.flush()
+)PY";
+    }
+
+    EngineStartOptions eopts;
+    eopts.served_model_name = "mock-issue4";
+    eopts.override_argv = {"/usr/bin/python3", "-u", mock_path};
+    EngineClient engine;
+    std::string err;
+    if (!engine.start(eopts, err, 15000)) {
+        CHECK(false, "issue4 mock start failed: %s", err.c_str());
+        return;
+    }
+    HttpServerConfig hcfg;
+    hcfg.host = "127.0.0.1";
+    hcfg.port = 0;
+    CHECK(build_security_policy("127.0.0.1", "", {}, {}, hcfg.security, err), "issue4 policy");
+    HttpServer server(engine, hcfg);
+    if (!server.start(err)) {
+        CHECK(false, "issue4 server start failed: %s", err.c_str());
+        return;
+    }
+    const uint16_t port = server.bound_port();
+    auto post_json = [&](const std::string& path, const std::string& body) {
+        return http_exchange(port, "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: " +
+                                       std::to_string(body.size()) + "\r\n\r\n" + body);
+    };
+
+    // 1. HEAD /health and HEAD /v1/models return 200 with empty body and non-zero Content-Length
+    {
+        auto hh = http_exchange(port, "HEAD /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        CHECK(hh.status == 200 && hh.body.empty() && hh.headers.find("Content-Length:") != std::string::npos,
+              "HEAD /health: status=%d body_len=%zu", hh.status, hh.body.size());
+        auto hm = http_exchange(port, "HEAD /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        CHECK(hm.status == 200 && hm.body.empty() && hm.headers.find("Content-Length:") != std::string::npos,
+              "HEAD /v1/models: status=%d body_len=%zu", hm.status, hm.body.size());
+    }
+
+    // 2. Expect: 100-continue sends HTTP/1.1 100 Continue before reading body
+    {
+        moengine::platform::TcpConn conn;
+        CHECK(moengine::platform::tcp_connect("127.0.0.1", port, conn, err), "100-continue connect");
+        const std::string body = R"({"messages":[{"role":"user","content":"hi"}]})";
+        const std::string hdr =
+            "POST /apply-template HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+            "Expect: 100-continue\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n";
+        (void) moengine::platform::tcp_write_all(conn.fd, hdr.data(), hdr.size());
+        char buf[256] = {};
+        const int64_t n = moengine::platform::tcp_read(conn.fd, buf, sizeof(buf) - 1, 2000);
+        CHECK(n > 0 && std::string(buf, static_cast<size_t>(n)).find("100 Continue") != std::string::npos,
+              "Expect 100-continue interim response received");
+        (void) moengine::platform::tcp_write_all(conn.fd, body.data(), body.size());
+        std::string rest;
+        for (;;) {
+            const int64_t r = moengine::platform::tcp_read(conn.fd, buf, sizeof(buf), 5000);
+            if (r <= 0) break;
+            rest.append(buf, static_cast<size_t>(r));
+        }
+        moengine::platform::tcp_close(conn.fd);
+        CHECK(rest.find("200 OK") != std::string::npos && rest.find("\"prompt\"") != std::string::npos,
+              "Expect 100-continue final 200 OK");
+    }
+
+    // 3. max_completion_tokens takes precedence over deprecated max_tokens
+    {
+        auto r = post_json("/v1/chat/completions",
+                           R"({"messages":[{"role":"user","content":"hi"}],"max_completion_tokens":16,"max_tokens":200})");
+        CHECK(r.status == 200 && r.body.find("max_new=16") != std::string::npos,
+              "max_completion_tokens precedence: %s", r.body.c_str());
+    }
+
+    // 4. reasoning_budget_tokens closes SSE cleanly with HTTP/1.1, finish_reason=length, usage, and [DONE]
+    {
+        auto r = post_json("/v1/chat/completions",
+                           R"({"messages":[{"role":"user","content":"LONG_THINK"}],"reasoning_budget_tokens":2,"stream":true})");
+        CHECK(r.status == 200 && r.headers.find("HTTP/1.1 200 OK") != std::string::npos &&
+                  r.headers.find("Connection: close") != std::string::npos,
+              "SSE uses HTTP/1.1 + Connection: close");
+        CHECK(r.body.find("\"finish_reason\":\"length\"") != std::string::npos &&
+                  r.body.find("data: [DONE]") != std::string::npos,
+              "reasoning_budget_tokens SSE closes cleanly with finish_reason=length and [DONE]: %s", r.body.c_str());
+    }
+
+    // 5. finish_reason="error" is preserved rather than rewritten to "stop"
+    {
+        auto r = post_json("/v1/chat/completions",
+                           R"({"messages":[{"role":"user","content":"GRAMMAR_ERR"}]})");
+        CHECK(r.status == 200 && r.body.find("\"finish_reason\":\"error\"") != std::string::npos,
+              "finish_reason=error preserved: %s", r.body.c_str());
+    }
+
+    // 6. /v1/responses forwards tools grammar wire and emits streaming function_call item events
+    {
+        auto r = post_json("/v1/responses",
+                           R"({"input":"TOOL_RESP","stream":true,"tools":[{"type":"function","name":"ping","parameters":{"type":"object"}}]})");
+        CHECK(r.status == 200 &&
+                  r.body.find("event: response.output_item.added") != std::string::npos &&
+                  r.body.find("event: response.function_call_arguments.delta") != std::string::npos &&
+                  r.body.find("event: response.output_item.done") != std::string::npos &&
+                  r.body.find("\\\"g\\\":true") != std::string::npos,
+              "/v1/responses streaming tool events + grammar wire: %s", r.body.c_str());
+    }
+
+    server.stop();
+    engine.stop();
+    std::printf("serve_cpp Issue #4 HTTP/OpenAI parity tests: PASS\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2266,6 +2423,7 @@ int main() {
     test_webui_full_telemetry_safetensors_and_modals();
     test_1hz_oscilloscope_graphs_and_live_prefill();
     test_slot_affinity_selection();
+    test_issue4_http_openai_parity();
     if (g_fail == 0) {
         std::printf("serve_cpp_test: ALL PASSED\n");
         return 0;

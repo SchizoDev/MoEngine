@@ -194,6 +194,14 @@ void HttpServer::handle_responses(int fd, const HttpRequest& req, const std::str
     }
     const bool allow_tools = popts.tools && popts.tools->is_array() && !popts.tools->items.empty();
 
+    {
+        std::string gerr;
+        if (!build_grammar_wire(body, target_eng->grammar_supported(), samp.grammar_wire, gerr)) {
+            send_error(fd, 400, "Bad Request", "invalid_request_error", gerr, cors);
+            return;
+        }
+    }
+
     std::string prompt;
     std::vector<std::string> dialect_stops;
     std::string perr;
@@ -317,6 +325,44 @@ void HttpServer::handle_responses(int fd, const HttpRequest& req, const std::str
             {"response", make_response_obj("in_progress", nullptr)},
         })));
 
+        auto emit_resp_tool_events = [&](const ParsedToolCall& tc) -> bool {
+            const std::string item_id = "fc_" + tc.id;
+            moengine::Json item_added = moengine::Json::make_object({
+                {"id", moengine::Json::make_string(item_id)},
+                {"type", moengine::Json::make_string("function_call")},
+                {"status", moengine::Json::make_string("in_progress")},
+                {"call_id", moengine::Json::make_string(tc.id)},
+                {"name", moengine::Json::make_string(tc.name)},
+                {"arguments", moengine::Json::make_string("")},
+            });
+            if (!send_sse_event(fd, "response.output_item.added", dump_json(moengine::Json::make_object({
+                    {"type", moengine::Json::make_string("response.output_item.added")},
+                    {"item", std::move(item_added)},
+                })))) return false;
+            if (!send_sse_event(fd, "response.function_call_arguments.delta", dump_json(moengine::Json::make_object({
+                    {"type", moengine::Json::make_string("response.function_call_arguments.delta")},
+                    {"item_id", moengine::Json::make_string(item_id)},
+                    {"delta", moengine::Json::make_string(tc.arguments_json)},
+                })))) return false;
+            if (!send_sse_event(fd, "response.function_call_arguments.done", dump_json(moengine::Json::make_object({
+                    {"type", moengine::Json::make_string("response.function_call_arguments.done")},
+                    {"item_id", moengine::Json::make_string(item_id)},
+                    {"arguments", moengine::Json::make_string(tc.arguments_json)},
+                })))) return false;
+            moengine::Json item_done = moengine::Json::make_object({
+                {"id", moengine::Json::make_string(item_id)},
+                {"type", moengine::Json::make_string("function_call")},
+                {"status", moengine::Json::make_string("completed")},
+                {"call_id", moengine::Json::make_string(tc.id)},
+                {"name", moengine::Json::make_string(tc.name)},
+                {"arguments", moengine::Json::make_string(tc.arguments_json)},
+            });
+            return send_sse_event(fd, "response.output_item.done", dump_json(moengine::Json::make_object({
+                {"type", moengine::Json::make_string("response.output_item.done")},
+                {"item", std::move(item_done)},
+            })));
+        };
+
         GenerateStats stats;
         const auto st = target_eng->generate(
             prompt, samp, *cancel,
@@ -348,6 +394,11 @@ void HttpServer::handle_responses(int fd, const HttpRequest& req, const std::str
                         }
                     } else if (ev.kind == StreamEvent::Kind::ToolCall) {
                         out_tools.push_back(std::move(ev.tool_call));
+                        if (!emit_resp_tool_events(out_tools.back())) {
+                            cancel->store(true);
+                            target_eng->cancel_request(eng_req_id);
+                            return false;
+                        }
                     }
                 }
                 return true;
@@ -374,8 +425,13 @@ void HttpServer::handle_responses(int fd, const HttpRequest& req, const std::str
                 })));
             } else if (ev.kind == StreamEvent::Kind::Reasoning) {
                 out_reasoning += ev.text;
+                (void) send_sse_event(fd, "response.reasoning_text.delta", dump_json(moengine::Json::make_object({
+                    {"type", moengine::Json::make_string("response.reasoning_text.delta")},
+                    {"delta", moengine::Json::make_string(ev.text)},
+                })));
             } else if (ev.kind == StreamEvent::Kind::ToolCall) {
                 out_tools.push_back(std::move(ev.tool_call));
+                (void) emit_resp_tool_events(out_tools.back());
             }
         }
         mon_detail.reasoning = out_reasoning.size() > 65536 ? out_reasoning.substr(0, 65536) : out_reasoning;
@@ -436,7 +492,7 @@ void HttpServer::handle_responses(int fd, const HttpRequest& req, const std::str
 }
 
 
-void HttpServer::handle_models(int fd, const HttpRequest&, const std::string& cors) {
+void HttpServer::handle_models(int fd, const HttpRequest& req, const std::string& cors) {
     moengine::Json data = moengine::Json::make_array();
     auto push_entry = [&](const std::string& id, const ModelStatusRow& r) {
         data.items.push_back(moengine::Json::make_object({
@@ -459,7 +515,7 @@ void HttpServer::handle_models(int fd, const HttpRequest&, const std::string& co
         {"object", moengine::Json::make_string("list")},
         {"data", std::move(data)},
     });
-    send_json(fd, 200, "OK", dump_json(root), cors);
+    send_json(fd, 200, "OK", dump_json(root), cors, {}, req.method == "HEAD");
 }
 
 void HttpServer::handle_completions(int fd, const HttpRequest& req, const std::string& cors, bool is_chat) {
@@ -585,7 +641,7 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req, const std::s
         }
         return true;
     };
-    if (!parse_max("max_completion_tokens") || !parse_max("max_tokens")) return;
+    if (!parse_max("max_tokens") || !parse_max("max_completion_tokens")) return;
     samp.clip = target_eng->fit_max_tokens() || !has_explicit_max;
 
     if (const moengine::Json* tv = body.get("temperature"); tv && !tv->is_null()) {
@@ -728,6 +784,14 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req, const std::s
         reasoning_budget_chars = rbv->i64() * 4;
     }
 
+    {
+        std::string gerr;
+        if (!build_grammar_wire(body, target_eng->grammar_supported(), samp.grammar_wire, gerr)) {
+            send_error(fd, 400, "Bad Request", "invalid_request_error", gerr, cors);
+            return;
+        }
+    }
+
     std::string prompt;
     bool allow_tools = false;
     bool allow_thinking = true;
@@ -830,6 +894,7 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req, const std::s
                         is_chat ? std::optional<bool>(prompt_ends_in_thinking(target_eng->dialect(), prompt))
                                 : std::optional<bool>(false));
     int64_t reasoning_chars_seen = 0;
+    bool budget_stopped = false;
 
     if (stream) {
         if (!send_sse_headers(fd, cors)) return;
@@ -911,7 +976,7 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req, const std::s
                     if (parser.in_reasoning() &&
                         ((reasoning_budget_chars >= 0 && reasoning_chars_seen >= reasoning_budget_chars) ||
                          answer_now_epoch_.load() != start_answer_epoch)) {
-                        cancel->store(true);
+                        budget_stopped = true;
                         target_eng->cancel_request(eng_req_id);
                         return false;
                     }
@@ -977,9 +1042,14 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req, const std::s
                 parser.finish(tail_evs);
                 (void) emit_sse_events(tail_evs);
             }
-            const std::string fin_reason =
-                (is_chat && parser.saw_tool_calls() && stats.finish_reason != "length") ? "tool_calls"
-                                                                                        : stats.finish_reason;
+            std::string fin_reason =
+                (is_chat && parser.saw_tool_calls() && stats.finish_reason != "length" && stats.finish_reason != "error")
+                    ? "tool_calls"
+                    : stats.finish_reason;
+            if (budget_stopped && fin_reason == "stop" &&
+                reasoning_budget_chars >= 0 && reasoning_chars_seen >= reasoning_budget_chars) {
+                fin_reason = "length";
+            }
             record_monitor(cid, is_chat ? "/v1/chat/completions" : "/v1/completions",
                            stats.prompt_tokens, stats.completion_tokens, fin_reason,
                            stats.cached_tokens, stats.prompt_ms, stats.decode_ms, &mon_detail);
@@ -1069,7 +1139,7 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req, const std::s
                 if (parser.in_reasoning() &&
                     ((reasoning_budget_chars >= 0 && reasoning_chars_seen >= reasoning_budget_chars) ||
                      answer_now_epoch_.load() != start_answer_epoch)) {
-                    cancel->store(true);
+                    budget_stopped = true;
                     target_eng->cancel_request(eng_req_id);
                     return false;
                 }
@@ -1105,8 +1175,14 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req, const std::s
         }
     }
 
-    const std::string fin_reason =
-        (is_chat && !collected_tools.empty() && stats.finish_reason != "length") ? "tool_calls" : stats.finish_reason;
+    std::string fin_reason =
+        (is_chat && !collected_tools.empty() && stats.finish_reason != "length" && stats.finish_reason != "error")
+            ? "tool_calls"
+            : stats.finish_reason;
+    if (budget_stopped && fin_reason == "stop" &&
+        reasoning_budget_chars >= 0 && reasoning_chars_seen >= reasoning_budget_chars) {
+        fin_reason = "length";
+    }
     mon_detail.reasoning = collected_reasoning.size() > 65536 ? collected_reasoning.substr(0, 65536) : collected_reasoning;
     mon_detail.output = collected.size() > 65536 ? collected.substr(0, 65536) : collected;
     for (const auto& tc : collected_tools) {
