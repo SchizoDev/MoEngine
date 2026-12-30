@@ -149,7 +149,7 @@ bool test_add_rmsnorm_and_embed(std::mt19937& rng) {
         std::vector<float> sum(H);
         double ss = 0.0;
         for (int c = 0; c < H; ++c) {
-            float v = bf16_u16_to_f32(res[r * H + c]) + x[r * H + c];
+            float v = bf16_u16_to_f32(res[r * H + c]) + rbf16(x[r * H + c]);
             uint16_t rb = f32_to_bf16_u16(v);
             if (rb != got_r[r * H + c]) ++res_mismatches;
             sum[c] = v;
@@ -318,13 +318,16 @@ bool test_markov_and_argmax(std::mt19937& rng) {
         raw[r] = acc;
     }
     float max_lat_err = 0.0f;
+    int st_mismatches = 0;
     std::vector<float> ref_lat(R);
     for (int j = 0; j < R; ++j) {
-        float g_f = 1.0f / (1.0f + std::exp(-rbf16(raw[j])));
-        float cand = std::tanh(rbf16(raw[R + j]));
-        float g_o = 1.0f / (1.0f + std::exp(-rbf16(raw[2 * R + j])));
-        float next_st = rbf16(rbf16(g_f) * bf16_u16_to_f32(st_in[j]) + rbf16(1.0f - rbf16(g_f)) * rbf16(cand));
-        float lat = rbf16(rbf16(g_o) * next_st);
+        float g_f = rbf16(1.0f / (1.0f + std::exp(-rbf16(raw[j]))));
+        float cand = rbf16(std::tanh(rbf16(raw[R + j])));
+        float keep = rbf16(g_f * bf16_u16_to_f32(st_in[j]));
+        float upd = rbf16(rbf16(1.0f - g_f) * cand);
+        uint16_t next_st_b = f32_to_bf16_u16(keep + upd);
+        if (next_st_b != got_st[j]) ++st_mismatches;
+        float lat = rbf16(std::tanh(rbf16(raw[2 * R + j])));
         ref_lat[j] = lat;
         max_lat_err = std::max(max_lat_err, std::fabs(lat - got_lat[j]));
     }
@@ -340,8 +343,9 @@ bool test_markov_and_argmax(std::mt19937& rng) {
             best_v = v;
         }
     }
-    std::printf("[markov+argmax] max_lat_err=%.6e ref_tok=%d got_tok=%d\n", max_lat_err, best_v, got_tok[0]);
-    return max_lat_err <= 2e-2f && got_tok[0] == best_v;
+    std::printf("[markov+argmax] st_mismatches=%d max_lat_err=%.6e ref_tok=%d got_tok=%d\n",
+                st_mismatches, max_lat_err, best_v, got_tok[0]);
+    return st_mismatches == 0 && max_lat_err <= 2e-2f && got_tok[0] == best_v;
 }
 
 }  // namespace
