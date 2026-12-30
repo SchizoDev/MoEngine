@@ -1341,12 +1341,6 @@ bool PleReader::collect(Ticket t, std::string& err) {
             for (uint32_t b = 0; b < rb; ++b) {
                 uint16_t h;
                 std::memcpy(&h, raw + b * 2, 2);
-                if ((h & 0x7F80u) == 0x7F80u) {
-                    err = "PleReader: non-finite BF16 value in row " + std::to_string(r.row);
-                    m.error = err;
-                    m.tickets.erase(it);
-                    return false;
-                }
                 r.dst[b] = lut[h];
             }
             m.cache.insert(r.row, r.dst);

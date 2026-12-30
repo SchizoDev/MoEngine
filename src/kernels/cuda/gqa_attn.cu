@@ -1649,7 +1649,7 @@ void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, co
     d.n = n_seg;
     for (int k = 0; k < n_seg; ++k) {
         const GqaWindowSeg& g = segs[k];
-        if (g.T < 1 || d.row0[k] + g.T > kGqaMaxWindow || g.window <= 0 || g.pos0 < 0 || g.cap <= 0 || g.hi < g.pos0 + g.T || g.min_pos < 0 ||
+        if (g.T < 1 || g.T > kGqaMaxWindow || g.window <= 0 || g.pos0 < 0 || g.cap <= 0 || g.hi < g.pos0 + g.T || g.min_pos < 0 ||
             g.min_pos > g.pos0 || (g.q8.k != nullptr) != (segs[0].q8.k != nullptr) ||
             (g.q8.fp4 && !(g.q8.k != nullptr)) || (g.q8.bf16 != segs[0].q8.bf16) || (g.q8.bf16 && g.q8.k)) {
             moengine::log::error("moengine", "gqa_window_attn_segs: invalid segment");

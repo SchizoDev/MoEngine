@@ -281,6 +281,7 @@ bool Guard::feed(int32_t token) {
         GrammarState cs = st_.clone();
         if (cs.accept(pv_.vocab->bytes(pv_.block_header), pv_.block_header) && cs.accept(b, token)) {
             st_ = std::move(cs);
+            blocks_ = false;
             header_starts_call_ = false;
             phase_ = Phase::answer;
             return accept_ok();

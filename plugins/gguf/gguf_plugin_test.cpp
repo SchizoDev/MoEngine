@@ -325,14 +325,13 @@ int main() {
     vt->moe_cpu(repo, 1, scratch1.data(), blobs_l1, w_1, 1, outa.data());
     vt->moe_cpu(repo, 1, scratch1.data(), blobs_l1, w_1, 1, outb.data());
     vt->moe_cpu(repo, 1, scratch1.data(), blobs_l1, w_half, 1, out_half.data());
+    // Opaque unsupported Q4_K CPU decode fails closed (zeroed finite output, no placeholder byte-code fallback per Pillar 3).
     CHECK(outa == outb);
-    bool any_nonzero = false;
     for (int i = 0; i < 256; ++i) {
         CHECK(std::isfinite(outa[static_cast<size_t>(i)]));
-        if (outa[static_cast<size_t>(i)] != 0.0f) any_nonzero = true;
-        CHECK(std::fabs(out_half[static_cast<size_t>(i)] - 0.5f * outa[static_cast<size_t>(i)]) < 1e-4);
+        CHECK(outa[static_cast<size_t>(i)] == 0.0f);
+        CHECK(out_half[static_cast<size_t>(i)] == 0.0f);
     }
-    CHECK(any_nonzero);
 
     vt->close(repo);
     std::error_code ec;

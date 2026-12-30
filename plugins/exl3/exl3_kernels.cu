@@ -1176,7 +1176,7 @@ int reconstruct_f16(const BoundExl3Mat& mat,
                     void* out_f16, cudaStream_t stream) {
     if (mat.dev_base == nullptr || out_f16 == nullptr || n_tiles <= 0 || (n_tiles & 7) != 0) return -1;
     const Exl3BlobHeader& h = mat.hdr;
-    if (h.magic != 0x43335845u || h.k_pad <= 0 || h.n_pad <= 0 ||
+    if (h.magic != kExl3BlobMagic || h.k_pad <= 0 || h.n_pad <= 0 ||
         n_tile_off < 0 || n_tile_off + n_tiles > h.n_pad / 16 ||
         !valid_bitrate(h.k_bits, h.half_k)) return -1;
     const auto* base = static_cast<const uint8_t*>(mat.dev_base);
@@ -1201,7 +1201,7 @@ int linear_f32(GpuContext* ctx,
                cudaStream_t stream) {
     if (ctx == nullptr || mat.dev_base == nullptr || x_dev == nullptr || y_dev == nullptr || n_tokens <= 0) return -1;
     const Exl3BlobHeader& h = mat.hdr;
-    if (h.magic != 0x43335845u || h.k_pad <= 0 || h.n_pad <= 0 ||
+    if (h.magic != kExl3BlobMagic || h.k_pad <= 0 || h.n_pad <= 0 ||
         h.k_in <= 0 || h.n_out <= 0 || h.k_in > h.k_pad || h.n_out > h.n_pad ||
         ld_x < h.k_in || ld_y < h.n_out ||
         !valid_bitrate(h.k_bits, h.half_k) || (h.k_pad & 127) != 0 || (h.n_pad & 127) != 0) return -1;

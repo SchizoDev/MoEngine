@@ -1341,11 +1341,12 @@ void test_stage6_multimodal_webui_and_hub() {
     // 2. Multimodal base64 (PNG + WebP parity + inline text document) & image-dir confinement
     {
         DecodedAttachment att1, att2, doc;
-        // "RIFF....WEBP" base64 = "UklGRgAAAABXRUJQ"
-        CHECK(parse_data_uri("data:image/webp;base64,UklGRgAAAABXRUJQ", att1, err) &&
+        // Minimal valid 1x1 lossless WebP (38 bytes, valid for both VP8L parser and libwebp).
+        static const char* kTinyWebpB64 = "UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=";
+        CHECK(parse_data_uri(std::string("data:image/webp;base64,") + kTinyWebpB64, att1, err) &&
                   att1.is_image && att1.mime == "image/webp" && att1.content_hash != 0,
               "WebP data URI parity: %s", err.c_str());
-        CHECK(parse_data_uri("data:image/webp;base64,UklGRgAAAABXRUJQ", att2, err) &&
+        CHECK(parse_data_uri(std::string("data:image/webp;base64,") + kTinyWebpB64, att2, err) &&
                   att1.content_hash == att2.content_hash,
               "image hash dedup deterministic");
         // "hello doc" base64 = "aGVsbG8gZG9j"
@@ -1357,7 +1358,10 @@ void test_stage6_multimodal_webui_and_hub() {
         std::error_code ec;
         std::filesystem::remove_all(img_dir, ec);
         std::filesystem::create_directories(img_dir, ec);
-        std::ofstream(img_dir + "/pic.webp", std::ios::binary) << "RIFF\0\0\0\0WEBP";
+        {
+            std::ofstream ofs(img_dir + "/pic.webp", std::ios::binary);
+            ofs.write(att1.bytes.data(), static_cast<std::streamsize>(att1.bytes.size()));
+        }
         DecodedAttachment local_img;
         CHECK(load_confined_image_file("pic.webp", img_dir, local_img, err) && local_img.is_image,
               "confined local webp load: %s", err.c_str());
@@ -1437,7 +1441,7 @@ for line in sys.stdin:
         const std::string body =
             R"({"messages":[{"role":"user","content":[)"
             R"({"type":"text","text":"inspect "},)"
-            R"({"type":"image_url","image_url":{"url":"data:image/webp;base64,UklGRgAAAABXRUJQ"}},)"
+            R"({"type":"image_url","image_url":{"url":"data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA="}},)"
             R"({"type":"input_file","file_data":"data:text/plain;base64,aGVsbG8gZG9j"})"
             R"(]}]})";
         auto r = http_exchange(
