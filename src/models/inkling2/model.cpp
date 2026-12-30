@@ -175,7 +175,7 @@ struct ArenaBuilder {
             const st::TensorEntry* te = o.te;
             const uint64_t read_bytes = u.slice_rows
                                             ? static_cast<uint64_t>(u.slice_n_rows) * static_cast<uint64_t>(u.slice_cols) *
-                                                  st::dtype_size(te->dtype)
+                                                  st::dtype_element_bytes(te->dtype)
                                             : te->nbytes();
             if (read_bytes > te->nbytes()) {
                 cudaFree(out_dev);
@@ -284,8 +284,8 @@ InklingModel::~InklingModel() {
     wait_dma_host();
     nvfp4_cache_.free_device_table();
     mxfp8_cache_.free_device_table();
-    nvfp4_vram_.release();
-    mxfp8_vram_.release();
+    nvfp4_vram_.trim(0);
+    mxfp8_vram_.trim(0);
     if (dma_stream_) {
         cudaStreamDestroy(static_cast<cudaStream_t>(dma_stream_));
         dma_stream_ = nullptr;
@@ -355,7 +355,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     meta_ = source_->checkpoint->meta();
     const st::ShardIndex& index = source_->checkpoint->index();
 
-    device_id_ = req.device;
+    device_id_ = req.gpus.cards.empty() ? 0 : req.gpus.cards[0].device;
     if (cudaSetDevice(device_id_) != cudaSuccess) {
         return {model::Status::Error, "inkling2: cudaSetDevice failed"};
     }
@@ -375,16 +375,18 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     pool_workers_ = req.pool_workers;
     pool_affinity_ = req.pool_affinity;
     diag_tier_vram_ = req.diag_tier_vram;
-    if (req.expert_cache_min_gib >= 0.0) {
-        expert_cache_min_bytes_ = static_cast<uint64_t>(req.expert_cache_min_gib * static_cast<double>(1ull << 30));
+    if (req.kv_budget.expert_cache_min_gib >= 0.0) {
+        expert_cache_min_bytes_ =
+            static_cast<uint64_t>(req.kv_budget.expert_cache_min_gib * static_cast<double>(1ull << 30));
     }
 
     // Honor --gpu-memory-utilization / --vram-reserve-mib (never hardcode 1024 MiB reserve).
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
         uint64_t util_reserve = 256ull << 20;
-        if (req.gpu_memory_utilization > 0.0 && req.gpu_memory_utilization < 1.0) {
-            util_reserve = static_cast<uint64_t>(static_cast<double>(total_b) * (1.0 - req.gpu_memory_utilization));
+        if (req.kv_budget.gpu_memory_utilization > 0.0 && req.kv_budget.gpu_memory_utilization < 1.0) {
+            util_reserve =
+                static_cast<uint64_t>(static_cast<double>(total_b) * (1.0 - req.kv_budget.gpu_memory_utilization));
         }
         const uint64_t explicit_res = (req.vram_reserve_mib > 0) ? (static_cast<uint64_t>(req.vram_reserve_mib) << 20) : 0ull;
         vram_reserve_ = std::max<uint64_t>(256ull << 20, std::max(util_reserve, explicit_res));
@@ -684,8 +686,8 @@ model::Result InklingModel::attach(const model::LoadRequest& req,
 
     if (max_fp4_slots > 0) {
         const uint64_t va_bytes = align_up(full_fp4_bytes, core::kElasticExpertExtentStep);
-        if (!nvfp4_vram_.reserve(va_bytes, err)) {
-            return {model::Status::Error, "inkling2: NVFP4 VMM reserve failed: " + err};
+        if (!nvfp4_vram_.open(va_bytes, err)) {
+            return {model::Status::Error, "inkling2: NVFP4 VMM open failed: " + err};
         }
         if (want_fp4 > 0) {
             core::ensure_chunked_vram(nvfp4_vram_, want_fp4, vram_reserve_, err);
@@ -712,8 +714,8 @@ model::Result InklingModel::attach(const model::LoadRequest& req,
 
     if (max_mx8_slots > 0) {
         const uint64_t va_bytes = align_up(full_mx8_bytes, core::kElasticExpertExtentStep);
-        if (!mxfp8_vram_.reserve(va_bytes, err)) {
-            return {model::Status::Error, "inkling2: MXFP8 VMM reserve failed: " + err};
+        if (!mxfp8_vram_.open(va_bytes, err)) {
+            return {model::Status::Error, "inkling2: MXFP8 VMM open failed: " + err};
         }
         if (want_mx8 > 0) {
             core::ensure_chunked_vram(mxfp8_vram_, want_mx8, vram_reserve_, err);

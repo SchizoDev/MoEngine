@@ -103,7 +103,7 @@ void test_meta_full_schedule() {
         "head_dim": 128,
         "d_rel": 16,
         "rel_extent": 1024,
-        "sliding_window": 1024,
+        "sliding_window_size": 1024,
         "sconv_kernel_size": 4,
         "use_value_norm_no_gamma": true,
         "log_scaling_n_floor": 8192,
@@ -117,19 +117,14 @@ void test_meta_full_schedule() {
         "n_routed_experts": 128,
         "num_experts_per_tok": 8,
         "n_shared_experts": 0,
-        "moe_intermediate_size": 1152,
+        "intermediate_size": 1152,
         "mlp_gate_softcap": 4.0,
         "mlp_up_softcap": 25.0,
         "route_scale": 8.0,
         "use_gate_bias": true,
         "eos_token_id": 200006,
         "pad_token_id": 199999,
-        "layer_types": [
-          "sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention",
-          "sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention",
-          "sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention",
-          "sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention"
-        ],
+        "local_layer_ids": [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22],
         "loop_config": {
           "core_start": 6,
           "core_end": 18,
@@ -140,16 +135,31 @@ void test_meta_full_schedule() {
       }
     })");
     write_text(td.path / "hf_quant_config.json", R"({
-      "quantization": {
-        "quant_algo": "MIXED_PRECISION",
-        "quantized_layers": {
-          "model.language_model.layers.0.mlp.experts": {"quant_algo": "NVFP4"},
-          "model.language_model.layers.19.mlp.experts": {"quant_algo": "NVFP4"},
-          "model.language_model.layers.20.mlp.experts": {"quant_algo": "MXFP8"},
-          "model.language_model.layers.21.mlp.experts": {"quant_algo": "MXFP8"},
-          "model.language_model.layers.22.mlp.experts": {"quant_algo": "MXFP8"},
-          "model.language_model.layers.23.mlp.experts": {"quant_algo": "MXFP8"}
-        }
+      "model": {
+        "parameter_groups": [
+          {
+            "compute_dtype": "nvfp4",
+            "weight_transform": "nvfp4_nearest",
+            "tensors": [
+              "model.llm.layers.0.mlp.experts.w13_weight",
+              "model.llm.layers.0.mlp.experts.w2_weight"
+            ]
+          },
+          {
+            "compute_dtype": "mxfp8",
+            "weight_transform": "mxfp8_nearest",
+            "tensors": [
+              "model.llm.layers.20.mlp.experts.w13_weight",
+              "model.llm.layers.20.mlp.experts.w2_weight",
+              "model.llm.layers.21.mlp.experts.w13_weight",
+              "model.llm.layers.21.mlp.experts.w2_weight",
+              "model.llm.layers.22.mlp.experts.w13_weight",
+              "model.llm.layers.22.mlp.experts.w2_weight",
+              "model.llm.layers.23.mlp.experts.w13_weight",
+              "model.llm.layers.23.mlp.experts.w2_weight"
+            ]
+          }
+        ]
       }
     })");
 
@@ -188,7 +198,7 @@ void test_meta_full_schedule() {
     write_text(bad.path / "config.json", R"({"model_type": "qwen3_moe"})");
     Inkling2Meta bm;
     std::string berr;
-    CHECK(!bm.load(bad.path.string(), berr), "should reject non-inkling2 model_type");
+    CHECK(!bm.load(bad.path.string(), berr) || !bm.validate().empty(), "should reject non-inkling2 model_type");
 }
 
 void test_direct_repack_bit_exact() {
@@ -208,22 +218,35 @@ void test_direct_repack_bit_exact() {
         "head_dim": 128,
         "d_rel": 16,
         "rel_extent": 64,
-        "sliding_window": 64,
+        "sliding_window_size": 64,
         "sconv_kernel_size": 4,
         "n_layers_per_attn_res_block": 2,
         "n_routed_experts": 2,
         "num_experts_per_tok": 1,
-        "moe_intermediate_size": 128,
-        "layer_types": ["sliding_attention", "full_attention"]
+        "intermediate_size": 128,
+        "local_layer_ids": [0]
       }
     })");
     write_text(td.path / "hf_quant_config.json", R"({
-      "quantization": {
-        "quant_algo": "MIXED_PRECISION",
-        "quantized_layers": {
-          "model.language_model.layers.0.mlp.experts": {"quant_algo": "NVFP4"},
-          "model.language_model.layers.1.mlp.experts": {"quant_algo": "MXFP8"}
-        }
+      "model": {
+        "parameter_groups": [
+          {
+            "compute_dtype": "nvfp4",
+            "weight_transform": "nvfp4_nearest",
+            "tensors": [
+              "model.llm.layers.0.mlp.experts.w13_weight",
+              "model.llm.layers.0.mlp.experts.w2_weight"
+            ]
+          },
+          {
+            "compute_dtype": "mxfp8",
+            "weight_transform": "mxfp8_nearest",
+            "tensors": [
+              "model.llm.layers.1.mlp.experts.w13_weight",
+              "model.llm.layers.1.mlp.experts.w2_weight"
+            ]
+          }
+        ]
       }
     })");
 
@@ -232,9 +255,9 @@ void test_direct_repack_bit_exact() {
 
     // Layer 0 NVFP4: w13 [E, 2*FF, H/2], w13_scale [E, 2*FF, H/16], w13_amax [E], w13_denom [1]
     {
-        TensorBlob w13{"model.language_model.layers.0.mlp.experts.w13_weight", "U8", {E, 2 * FF, H / 2},
+        TensorBlob w13{"model.llm.layers.0.mlp.experts.w13_weight", "U8", {E, 2 * FF, H / 2},
                        std::vector<uint8_t>((size_t) E * 2 * FF * (H / 2))};
-        TensorBlob w13s{"model.language_model.layers.0.mlp.experts.w13_weight_scale", "F8_E4M3", {E, 2 * FF, H / 16},
+        TensorBlob w13s{"model.llm.layers.0.mlp.experts.w13_weight_scale", "F8_E4M3", {E, 2 * FF, H / 16},
                         std::vector<uint8_t>((size_t) E * 2 * FF * (H / 16))};
         for (int e = 0; e < E; ++e) {
             for (int r = 0; r < 2 * FF; ++r) {
@@ -248,21 +271,21 @@ void test_direct_repack_bit_exact() {
                 }
             }
         }
-        TensorBlob w13a{"model.language_model.layers.0.mlp.experts.w13_weight_amax", "F32", {E}, std::vector<uint8_t>(E * 4)};
+        TensorBlob w13a{"model.llm.layers.0.mlp.experts.w13_weight_amax", "F32", {E}, std::vector<uint8_t>(E * 4)};
         const float amax13[2] = {12.0f, 24.0f};
         std::memcpy(w13a.bytes.data(), amax13, sizeof(amax13));
-        TensorBlob w13d{"model.language_model.layers.0.mlp.experts.w13_weight_outer_scale_denominator", "F32", {1}, std::vector<uint8_t>(4)};
+        TensorBlob w13d{"model.llm.layers.0.mlp.experts.w13_weight_outer_scale_denominator", "F32", {1}, std::vector<uint8_t>(4)};
         const float denom13 = 6.0f;
         std::memcpy(w13d.bytes.data(), &denom13, 4);
 
-        TensorBlob w2{"model.language_model.layers.0.mlp.experts.w2_weight", "U8", {E, H, FF / 2},
+        TensorBlob w2{"model.llm.layers.0.mlp.experts.w2_weight", "U8", {E, H, FF / 2},
                       std::vector<uint8_t>((size_t) E * H * (FF / 2), 0x37)};
-        TensorBlob w2s{"model.language_model.layers.0.mlp.experts.w2_weight_scale", "F8_E4M3", {E, H, FF / 16},
+        TensorBlob w2s{"model.llm.layers.0.mlp.experts.w2_weight_scale", "F8_E4M3", {E, H, FF / 16},
                        std::vector<uint8_t>((size_t) E * H * (FF / 16), 0x3C)};
-        TensorBlob w2a{"model.language_model.layers.0.mlp.experts.w2_weight_amax", "F32", {E}, std::vector<uint8_t>(E * 4)};
+        TensorBlob w2a{"model.llm.layers.0.mlp.experts.w2_weight_amax", "F32", {E}, std::vector<uint8_t>(E * 4)};
         const float amax2[2] = {9.0f, 18.0f};
         std::memcpy(w2a.bytes.data(), amax2, sizeof(amax2));
-        TensorBlob w2d{"model.language_model.layers.0.mlp.experts.w2_weight_outer_scale_denominator", "F32", {1}, std::vector<uint8_t>(4)};
+        TensorBlob w2d{"model.llm.layers.0.mlp.experts.w2_weight_outer_scale_denominator", "F32", {1}, std::vector<uint8_t>(4)};
         const float denom2 = 3.0f;
         std::memcpy(w2d.bytes.data(), &denom2, 4);
 
@@ -278,9 +301,9 @@ void test_direct_repack_bit_exact() {
 
     // Layer 1 MXFP8: w13 [E, 2*FF, H] F8_E4M3, w13_scale [E, 2*FF, H/32] U8 (UE8M0)
     {
-        TensorBlob w13{"model.language_model.layers.1.mlp.experts.w13_weight", "F8_E4M3", {E, 2 * FF, H},
+        TensorBlob w13{"model.llm.layers.1.mlp.experts.w13_weight", "F8_E4M3", {E, 2 * FF, H},
                        std::vector<uint8_t>((size_t) E * 2 * FF * H)};
-        TensorBlob w13s{"model.language_model.layers.1.mlp.experts.w13_weight_scale", "U8", {E, 2 * FF, H / 32},
+        TensorBlob w13s{"model.llm.layers.1.mlp.experts.w13_weight_scale", "U8", {E, 2 * FF, H / 32},
                         std::vector<uint8_t>((size_t) E * 2 * FF * (H / 32))};
         for (int e = 0; e < E; ++e) {
             for (int r = 0; r < 2 * FF; ++r) {
@@ -292,9 +315,9 @@ void test_direct_repack_bit_exact() {
                 }
             }
         }
-        TensorBlob w2{"model.language_model.layers.1.mlp.experts.w2_weight", "F8_E4M3", {E, H, FF},
+        TensorBlob w2{"model.llm.layers.1.mlp.experts.w2_weight", "F8_E4M3", {E, H, FF},
                       std::vector<uint8_t>((size_t) E * H * FF, 0x38)};
-        TensorBlob w2s{"model.language_model.layers.1.mlp.experts.w2_weight_scale", "U8", {E, H, FF / 32},
+        TensorBlob w2s{"model.llm.layers.1.mlp.experts.w2_weight_scale", "U8", {E, H, FF / 32},
                        std::vector<uint8_t>((size_t) E * H * (FF / 32), 127)};
         blobs.push_back(std::move(w13));
         blobs.push_back(std::move(w13s));

@@ -50,9 +50,7 @@ uint16_t f32_to_bf16_u16(float x) {
 }
 
 float bf16_u16_to_f32(uint16_t u) {
-    __nv_bfloat16 b;
-    std::memcpy(&b, &u, 2);
-    return __bfloat162float(b);
+    return __bfloat162float(__ushort_as_bfloat16(u));
 }
 
 float round_bf16(float x) { return bf16_u16_to_f32(f32_to_bf16_u16(x)); }

@@ -459,7 +459,7 @@ bool DirectCheckpoint::open(const std::string& dir, const DirectOptions& opts, s
     kv["inkling2.expert_used_count"] = st::meta_i32(meta_.num_experts_per_tok);
     kv["inkling2.expert_feed_forward_length"] = st::meta_i32(meta_.intermediate_size);
     if (meta_.has_default_temp) {
-        kv["general.sampling.temp"] = st::meta_f32(meta_.default_temp);
+        kv["general.sampling.temp"] = st::meta_f64(meta_.default_temp);
     }
     if (have_tok) {
         tok_.metadata(kv);

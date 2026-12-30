@@ -120,8 +120,8 @@ model::Result InklingSession::run_forward(const std::vector<SegSpec>& segs, bool
                 sp.k_cache[si] = ss->swa_k_[static_cast<size_t>(vis.swa_slot)];
                 sp.v_cache[si] = ss->swa_v_[static_cast<size_t>(vis.swa_slot)];
             } else {
-                sp.k_cache[si] = ss->full_k_[static_cast<size_t>(vis.full_slot)].data();
-                sp.v_cache[si] = ss->full_v_[static_cast<size_t>(vis.full_slot)].data();
+                sp.k_cache[si] = ss->full_k_[static_cast<size_t>(vis.full_slot)]->data();
+                sp.v_cache[si] = ss->full_v_[static_cast<size_t>(vis.full_slot)]->data();
             }
             sp.k_ring[si] = ss->k_rings_[static_cast<size_t>(vis.slot)];
             sp.v_ring[si] = ss->v_rings_[static_cast<size_t>(vis.slot)];
@@ -359,35 +359,32 @@ model::Result InklingSession::decode_window(const model::DecodeRequest& r) {
         const int n_draw = r.row_tokens ? r.n_tokens : 1;
         const int32_t* hist_dev = nullptr;
         int hist_len = 0;
-        if (r.sampling.history != nullptr && r.sampling.history_len > 0) {
-            hist_len = r.sampling.history_len;
-            if (static_cast<size_t>(hist_len) > history_cap_) {
+        if (r.history != nullptr && r.history_len > 0) {
+            hist_len = r.history_len;
+            const size_t total_hist = static_cast<size_t>(n_draw) * static_cast<size_t>(hist_len);
+            if (total_hist > history_cap_) {
                 if (d_history_) cudaFree(d_history_);
-                history_cap_ = static_cast<size_t>(hist_len);
+                history_cap_ = total_hist;
                 if (cudaMalloc(&d_history_, history_cap_ * sizeof(int32_t)) != cudaSuccess) {
                     return {model::Status::Error, "inkling2: sampler history alloc failed"};
                 }
             }
-            if (cudaMemcpyAsync(d_history_, r.sampling.history, static_cast<size_t>(hist_len) * sizeof(int32_t),
+            if (cudaMemcpyAsync(d_history_, r.history, total_hist * sizeof(int32_t),
                                 cudaMemcpyHostToDevice, cu) != cudaSuccess) {
                 return {model::Status::Error, "inkling2: sampler history H2D failed"};
             }
             hist_dev = d_history_;
         }
 
-        moengine::kernels::SamplingParams sp = r.sampling;
-        sp.history = hist_dev;
-        sp.history_len = hist_len;
+        moengine::kernels::SamplerParams sp = r.sampling ? *r.sampling : moengine::kernels::SamplerParams{.greedy = true};
         sp.logit_bias = has_logit_bias_ ? d_logit_bias_ : nullptr;
-        const size_t need_wide = moengine::kernels::sampler_wide_bytes(V, n_draw);
-        if (need_wide > sampler_wide_bytes_) {
-            if (d_sampler_wide_) cudaFree(d_sampler_wide_);
-            sampler_wide_bytes_ = need_wide;
-            if (cudaMalloc(&d_sampler_wide_, sampler_wide_bytes_) != cudaSuccess) {
-                return {model::Status::Error, "inkling2: sampler workspace alloc failed"};
+        if (!sp.greedy && sp.temperature > 0.0f &&
+            moengine::kernels::sampler_list_len(sp.top_k, V) > moengine::kernels::kSamplerNarrowMax) {
+            if (!moengine::kernels::sampler_wide_reserve(V, stream_)) {
+                return {model::Status::Error, "inkling2: sampler wide reserve failed"};
             }
         }
-        moengine::kernels::sample_rows(d_logits_, V, n_draw, sp, d_sampler_wide_, d_sample_out_, stream_);
+        moengine::kernels::sample_tokens(d_logits_, n_draw, V, hist_dev, hist_len, sp, d_sample_out_, stream_);
         if (cudaMemcpyAsync(h_sample_out_, d_sample_out_, static_cast<size_t>(n_draw) * sizeof(int32_t),
                             cudaMemcpyDeviceToHost, cu) != cudaSuccess) {
             return {model::Status::Error, "inkling2: sample readback D2H failed"};
@@ -450,7 +447,37 @@ model::Result InklingSession::row_logprobs(int row0, int n, const int32_t* picks
     if (base < 0 || base + n > last_logits_rows_) {
         return {model::Status::Error, "inkling2: row_logprobs row out of range"};
     }
-    moengine::kernels::row_logprobs(d_logits_ + static_cast<size_t>(base) * V, V, n, picks, top, out, stream_);
+    const size_t need_scratch = moengine::kernels::row_logprobs_scratch_floats(n, V);
+    if (need_scratch > lp_scratch_floats_) {
+        if (d_lp_scratch_) cudaFree(d_lp_scratch_);
+        lp_scratch_floats_ = need_scratch;
+        if (cudaMalloc(&d_lp_scratch_, lp_scratch_floats_ * sizeof(float)) != cudaSuccess) {
+            return {model::Status::Error, "inkling2: row_logprobs scratch alloc failed"};
+        }
+    }
+    if (n > lp_cap_rows_) {
+        if (d_lp_picks_) cudaFree(d_lp_picks_);
+        if (d_lp_out_) cudaFree(d_lp_out_);
+        lp_cap_rows_ = n;
+        if (cudaMalloc(&d_lp_picks_, static_cast<size_t>(lp_cap_rows_) * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc(&d_lp_out_, static_cast<size_t>(lp_cap_rows_) * moengine::kernels::kLogprobStride * sizeof(float)) !=
+                cudaSuccess) {
+            return {model::Status::Error, "inkling2: row_logprobs buffer alloc failed"};
+        }
+    }
+    cudaStream_t cu = static_cast<cudaStream_t>(stream_);
+    if (cudaMemcpyAsync(d_lp_picks_, picks, static_cast<size_t>(n) * sizeof(int32_t), cudaMemcpyHostToDevice, cu) !=
+        cudaSuccess) {
+        return {model::Status::Error, "inkling2: row_logprobs picks H2D failed"};
+    }
+    moengine::kernels::row_logprobs(d_logits_ + static_cast<size_t>(base) * V, n, V, d_lp_picks_, top, d_lp_out_,
+                                    d_lp_scratch_, stream_);
+    if (cudaMemcpyAsync(out, d_lp_out_,
+                        static_cast<size_t>(n) * moengine::kernels::kLogprobStride * sizeof(float),
+                        cudaMemcpyDeviceToHost, cu) != cudaSuccess ||
+        cudaStreamSynchronize(cu) != cudaSuccess) {  // sync-ok: explicit host readback API
+        return {model::Status::Error, "inkling2: row_logprobs D2H failed"};
+    }
     return {};
 }
 
@@ -535,37 +562,35 @@ bool InklingSession::batch_forward(const model::BatchView& v, std::string& err) 
         const int n_draw = v.reqs[i].row_tokens ? rows : 1;
         const int draw_row0 = v.reqs[i].row_tokens ? row0 : (row0 + rows - 1);
 
-        moengine::kernels::SamplingParams sp = v.reqs[i].sampling;
+        moengine::kernels::SamplerParams sp =
+            v.reqs[i].sampling ? *v.reqs[i].sampling : moengine::kernels::SamplerParams{.greedy = true};
         const int32_t* hist_dev = nullptr;
         int hist_len = 0;
-        if (sp.history != nullptr && sp.history_len > 0) {
-            hist_len = sp.history_len;
-            if (static_cast<size_t>(hist_len) > ss->history_cap_) {
+        if (v.reqs[i].history != nullptr && v.reqs[i].history_len > 0) {
+            hist_len = v.reqs[i].history_len;
+            const size_t total_hist = static_cast<size_t>(n_draw) * static_cast<size_t>(hist_len);
+            if (total_hist > ss->history_cap_) {
                 if (ss->d_history_) cudaFree(ss->d_history_);
-                ss->history_cap_ = static_cast<size_t>(hist_len);
+                ss->history_cap_ = total_hist;
                 if (cudaMalloc(&ss->d_history_, ss->history_cap_ * sizeof(int32_t)) != cudaSuccess) {
                     err = "batch history alloc failed";
                     return false;
                 }
             }
-            cudaMemcpyAsync(ss->d_history_, sp.history, static_cast<size_t>(hist_len) * sizeof(int32_t),
+            cudaMemcpyAsync(ss->d_history_, v.reqs[i].history, total_hist * sizeof(int32_t),
                             cudaMemcpyHostToDevice, v.stream);
             hist_dev = ss->d_history_;
         }
-        sp.history = hist_dev;
-        sp.history_len = hist_len;
         sp.logit_bias = ss->has_logit_bias_ ? ss->d_logit_bias_ : nullptr;
-        const size_t need_wide = moengine::kernels::sampler_wide_bytes(V, n_draw);
-        if (need_wide > sampler_wide_bytes_) {
-            if (d_sampler_wide_) cudaFree(d_sampler_wide_);
-            sampler_wide_bytes_ = need_wide;
-            if (cudaMalloc(&d_sampler_wide_, sampler_wide_bytes_) != cudaSuccess) {
-                err = "batch sampler workspace alloc failed";
+        if (!sp.greedy && sp.temperature > 0.0f &&
+            moengine::kernels::sampler_list_len(sp.top_k, V) > moengine::kernels::kSamplerNarrowMax) {
+            if (!moengine::kernels::sampler_wide_reserve(V, v.stream)) {
+                err = "batch sampler wide reserve failed";
                 return false;
             }
         }
-        moengine::kernels::sample_rows(d_logits_ + static_cast<size_t>(draw_row0) * V, V, n_draw, sp,
-                                       d_sampler_wide_, d_sample_out_ + draw_row0, v.stream);
+        moengine::kernels::sample_tokens(d_logits_ + static_cast<size_t>(draw_row0) * V, n_draw, V, hist_dev, hist_len,
+                                         sp, d_sample_out_ + draw_row0, v.stream);
     }
     cudaMemcpyAsync(h_sample_out_, d_sample_out_, static_cast<size_t>(total_rows) * sizeof(int32_t),
                     cudaMemcpyDeviceToHost, v.stream);

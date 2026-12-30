@@ -19,13 +19,15 @@ InklingSession::~InklingSession() {
     }
     if (d_logit_bias_) cudaFree(d_logit_bias_);
     if (d_history_) cudaFree(d_history_);
-    if (d_sampler_wide_) cudaFree(d_sampler_wide_);
+    if (d_lp_scratch_) cudaFree(d_lp_scratch_);
+    if (d_lp_picks_) cudaFree(d_lp_picks_);
+    if (d_lp_out_) cudaFree(d_lp_out_);
     if (d_sample_out_) cudaFree(d_sample_out_);
     if (h_sample_out_) cudaFreeHost(h_sample_out_);
     if (swa_kv_arena_) cudaFree(swa_kv_arena_);
     if (conv_ring_arena_) cudaFree(conv_ring_arena_);
-    for (auto& a : full_k_) a.release();
-    for (auto& a : full_v_) a.release();
+    full_k_.clear();
+    full_v_.clear();
     if (d2h_ev_) cudaEventDestroy(static_cast<cudaEvent_t>(d2h_ev_));
     if (cublas_) cublasDestroy(static_cast<cublasHandle_t>(cublas_));
     if (stream_) cudaStreamDestroy(static_cast<cudaStream_t>(stream_));
@@ -279,9 +281,11 @@ model::Result InklingSession::init(InklingSession* shared_owner) {
     const uint64_t full_va = align_up(static_cast<uint64_t>(max_ctx_) * kv_dim * elem_b, 2ull << 20);
     std::string err;
     for (int i = 0; i < m.n_full_visits; ++i) {
-        if (!full_k_[static_cast<size_t>(i)].reserve(full_va, err) ||
-            !full_v_[static_cast<size_t>(i)].reserve(full_va, err)) {
-            return {model::Status::Error, "inkling2: full KV VMM reserve failed: " + err};
+        full_k_[static_cast<size_t>(i)] = std::make_unique<core::ElasticArray>();
+        full_v_[static_cast<size_t>(i)] = std::make_unique<core::ElasticArray>();
+        if (!full_k_[static_cast<size_t>(i)]->open(full_va, err) ||
+            !full_v_[static_cast<size_t>(i)]->open(full_va, err)) {
+            return {model::Status::Error, "inkling2: full KV VMM open failed: " + err};
         }
     }
 
@@ -314,7 +318,9 @@ model::Result InklingSession::init(InklingSession* shared_owner) {
         if (!alloc_shared_scratch(kBaseScratch)) {
             return {model::Status::Error, "inkling2: shared scratch alloc failed"};
         }
-        cpu_pool_ = std::make_shared<kernels::cpu::ThreadPool>(model_.pool_workers(), model_.pool_affinity());
+        const int n_workers = moengine::kernels::cpu::start_pool_workers(
+            model_.pool_workers(), /*affinity_given=*/false, model_.pool_affinity());
+        cpu_pool_ = std::make_shared<moengine::kernels::cpu::ExpertPool>(n_workers, model_.pool_affinity());
     } else {
         propagate_shared_from(shared_owner_);
     }

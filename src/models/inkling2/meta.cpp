@@ -36,13 +36,13 @@ bool read_json_file(const fs::path& path, core::Json& out, std::string& err) {
 int get_int(const core::Json& obj, const char* key, int def) {
     const core::Json* v = obj.get(key);
     if (!v || !v->is_number()) return def;
-    return static_cast<int>(std::llround(v->n));
+    return static_cast<int>(std::llround(v->as_double()));
 }
 
 float get_float(const core::Json& obj, const char* key, float def) {
     const core::Json* v = obj.get(key);
     if (!v || !v->is_number()) return def;
-    return static_cast<float>(v->n);
+    return static_cast<float>(v->as_double());
 }
 
 bool get_bool(const core::Json& obj, const char* key, bool def) {
@@ -193,7 +193,7 @@ bool Inkling2Meta::load(const std::string& checkpoint_dir, std::string& err) {
     if (const core::Json* locals = cfg.get("local_layer_ids"); locals && locals->is_array()) {
         for (const core::Json& it : locals->items) {
             if (it.is_number()) {
-                const int id = static_cast<int>(std::llround(it.n));
+                const int id = static_cast<int>(std::llround(it.as_double()));
                 if (id >= 0 && id < num_hidden_layers) is_local[static_cast<size_t>(id)] = 1;
             }
         }
@@ -272,13 +272,13 @@ bool Inkling2Meta::load(const std::string& checkpoint_dir, std::string& err) {
         if (read_json_file(dir / "generation_config.json", gen, gerr)) {
             if (const core::Json* t = gen.get("temperature"); t && t->is_number()) {
                 has_default_temp = true;
-                default_temp = static_cast<float>(t->n);
+                default_temp = static_cast<float>(t->as_double());
             }
             if (const core::Json* p = gen.get("pad_token_id"); p && p->is_number()) {
-                pad_token_id = static_cast<int>(std::llround(p->n));
+                pad_token_id = static_cast<int>(std::llround(p->as_double()));
             }
             if (const core::Json* e = gen.get("eos_token_id"); e && e->is_number()) {
-                eos_token_id = static_cast<int>(std::llround(e->n));
+                eos_token_id = static_cast<int>(std::llround(e->as_double()));
             }
         }
     }
@@ -303,14 +303,14 @@ bool Inkling2Meta::load(const std::string& checkpoint_dir, std::string& err) {
         if (const core::Json* locals = mc->get("local_layer_ids"); locals && locals->is_array()) {
             for (const core::Json& it : locals->items) {
                 if (it.is_number()) {
-                    const int id = static_cast<int>(std::llround(it.n));
+                    const int id = static_cast<int>(std::llround(it.as_double()));
                     if (id >= 0 && id < mtp.num_hidden_layers) mtp.is_local[static_cast<size_t>(id)] = 1;
                 }
             }
         }
         if (const core::Json* tids = mc->get("target_layer_ids"); tids && tids->is_array()) {
             for (const core::Json& it : tids->items) {
-                if (it.is_number()) mtp.target_layer_ids.push_back(static_cast<int>(std::llround(it.n)));
+                if (it.is_number()) mtp.target_layer_ids.push_back(static_cast<int>(std::llround(it.as_double())));
             }
         }
     }
@@ -336,10 +336,10 @@ bool Inkling2Meta::load(const std::string& checkpoint_dir, std::string& err) {
             if (read_json_file(dir / "processor_config.json", pr, perr)) {
                 if (const core::Json* ip = pr.get("image_processor"); ip && ip->is_object()) {
                     if (const core::Json* m = ip->get("image_mean"); m && m->is_array() && m->items.size() == 3) {
-                        for (int c = 0; c < 3; ++c) vision.image_mean[c] = static_cast<float>(m->items[c].n);
+                        for (int c = 0; c < 3; ++c) vision.image_mean[c] = static_cast<float>(m->items[c].as_double());
                     }
                     if (const core::Json* s = ip->get("image_std"); s && s->is_array() && s->items.size() == 3) {
-                        for (int c = 0; c < 3; ++c) vision.image_std[c] = static_cast<float>(s->items[c].n);
+                        for (int c = 0; c < 3; ++c) vision.image_std[c] = static_cast<float>(s->items[c].as_double());
                     }
                 }
             }

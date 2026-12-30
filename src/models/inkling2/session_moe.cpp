@@ -1,6 +1,7 @@
 // src/models/inkling2/session_moe.cpp - InklingSession verbatim BF16 projections and hybrid GPU/CPU NVFP4+MXFP8 MoE.
 // Authored by Gemini (Antigravity); faithful to official vLLM Inkling2MoE (SiTU softcaps 4.0 / 25.0).
 #include "models/inkling2/session_internal.hpp"
+#include "moengine/safetensors/quant_pack.hpp"
 
 namespace moengine::models::inkling2 {
 namespace {
@@ -294,7 +295,29 @@ void InklingSession::run_moe_layer(const LayerWeights& lw, const float* x_f32, f
             };
 
             if (cpu_pool_ && n_miss > 1) {
-                cpu_pool_->run(n_miss, [&](int, int idx) { run_one(idx); });
+                // Group miss pairs by expert id for SIMD multi-token parallel execution across physical cores.
+                std::vector<moengine::kernels::cpu::ExpertJobMulti> jobs;
+                jobs.reserve(static_cast<size_t>(n_miss));
+                std::vector<int> exp_to_job(static_cast<size_t>(E), -1);
+                for (int mi = 0; mi < n_miss; ++mi) {
+                    const int p = miss_pairs[static_cast<size_t>(mi)];
+                    const int t = p / K;
+                    const int e = moe_->h_ids[p];
+                    int jidx = exp_to_job[static_cast<size_t>(e)];
+                    if (jidx < 0 || jobs[static_cast<size_t>(jidx)].nt >= moengine::kernels::cpu::MAXT) {
+                        jidx = static_cast<int>(jobs.size());
+                        exp_to_job[static_cast<size_t>(e)] = jidx;
+                        moengine::kernels::cpu::ExpertJobMulti j{};
+                        j.blob = host_arena + static_cast<uint64_t>(lw.sub_idx) * layer_bytes +
+                                 static_cast<uint64_t>(e) * blob_bytes;
+                        jobs.push_back(j);
+                    }
+                    auto& j = jobs[static_cast<size_t>(jidx)];
+                    j.nact[j.nt] = moe_->cpu_act_buf.data() + static_cast<size_t>(t) * act_stride;
+                    j.out[j.nt] = moe_->h_cpu_y + static_cast<size_t>(p) * H;
+                    j.nt += 1;
+                }
+                cpu_pool_->run_split_multi_native(fmt, jobs.data(), static_cast<int>(jobs.size()));
             } else {
                 for (int mi = 0; mi < n_miss; ++mi) run_one(mi);
             }

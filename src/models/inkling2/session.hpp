@@ -118,8 +118,8 @@ private:
     std::string cuda_err_;
 
     // Per-session full-attention KV caches ([n_full_visits], demand-paged ElasticArray)
-    std::vector<core::ElasticArray> full_k_;
-    std::vector<core::ElasticArray> full_v_;
+    std::vector<std::unique_ptr<core::ElasticArray>> full_k_;
+    std::vector<std::unique_ptr<core::ElasticArray>> full_v_;
 
     // Per-session fixed SWA KV rings ([n_swa_visits], size = swa_ring_size_ * H_kv * D * elem_bytes)
     void* swa_kv_arena_ = nullptr;
@@ -142,8 +142,11 @@ private:
     bool has_logit_bias_ = false;
     int32_t* d_history_ = nullptr;
     size_t history_cap_ = 0;
-    void* d_sampler_wide_ = nullptr;
-    size_t sampler_wide_bytes_ = 0;
+    float* d_lp_scratch_ = nullptr;
+    size_t lp_scratch_floats_ = 0;
+    int32_t* d_lp_picks_ = nullptr;
+    float* d_lp_out_ = nullptr;
+    int lp_cap_rows_ = 0;
     int32_t* d_sample_out_ = nullptr;
     int32_t* h_sample_out_ = nullptr;
     std::vector<int32_t> batch_drawn_;
@@ -187,7 +190,7 @@ private:
     float* d_logits_ = nullptr;            ///< [kMaxBatchRows, unpadded_vocab_size]
 
     std::shared_ptr<InklingMoeScratch> moe_;
-    std::shared_ptr<kernels::cpu::ThreadPool> cpu_pool_;
+    std::shared_ptr<moengine::kernels::cpu::ExpertPool> cpu_pool_;
 };
 
 }  // namespace moengine::models::inkling2

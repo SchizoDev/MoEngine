@@ -49,13 +49,6 @@ __device__ __forceinline__ float sigmoid_d(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
 
-__device__ __forceinline__ float warp_sum(float v) {
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        v += __shfl_down_sync(0xffffffffu, v, offset);
-    }
-    return v;
-}
-
 __device__ __forceinline__ float warp_all_sum(float v) {
     for (int offset = 16; offset > 0; offset >>= 1) {
         v += __shfl_xor_sync(0xffffffffu, v, offset);

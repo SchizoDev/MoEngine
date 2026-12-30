@@ -100,48 +100,47 @@ void test_minja_jinja_templates() {
     // 2b. MessageBlock Jinja2 template (matching official Inkling-2-Mini chat_template.jinja) vs built-in fallback
     {
         TemplateContext mbctx;
-        mbctx.chat_template =
-            "{%- set effort_map = {\"none\": 0.0, \"minimal\": 0.1, \"low\": 0.2, \"medium\": 0.7, \"high\": 0.9, \"xhigh\": 0.99, \"max\": 0.99} -%}"
-            "{%- set role_token = {\"user\": \"<|message_user|>\", \"assistant\": \"<|message_model|>\", \"system\": \"<|message_system|>\", \"tool\": \"<|message_tool|>\"} -%}"
-            "{%- macro emit_thinking_effort() -%}"
-            "{%- set eff = reasoning_effort if reasoning_effort is defined and reasoning_effort is not none else 0.9 -%}"
-            "{%- if eff is string -%}{%- set num = effort_map[eff | trim] -%}{%- else -%}{%- set num = eff | float -%}{%- endif -%}"
-            "{{- \"<|message_system|><|content_text|>Thinking effort level: \" -}}"
-            "{%- if num == 0.0 -%}0{%- else -%}{{ num }}{%- endif -%}"
-            "{{- \"<|end_message|>\" -}}"
-            "{%- endmacro -%}"
-            "{%- if tools -%}"
-            "{%- set tool_state = namespace(specs=[]) -%}"
-            "{%- for tool in tools -%}"
-            "{%- set fn = tool.function if tool.function is defined else tool -%}"
-            "{%- set spec = {\"description\": (fn.description if fn.description is defined and fn.description else \"\"), \"name\": fn.name, \"parameters\": (fn.parameters if fn.parameters is defined and fn.parameters else {}), \"type\": (tool.type if tool.type is defined and tool.type else \"function\")} -%}"
-            "{%- set tool_state.specs = tool_state.specs + [spec] -%}"
-            "{%- endfor -%}"
-            "{{- \"<|message_system|>tool_declare<|content_xml|>\" ~ (tool_state.specs | tojson(sort_keys=true, separators=(\",\", \":\"))) ~ \"<|end_message|>\" -}}"
-            "{%- endif -%}"
-            "{%- set state = namespace(effort_emitted=false) -%}"
-            "{%- for message in messages -%}"
-            "{%- if not state.effort_emitted and message.role != \"system\" -%}{{- emit_thinking_effort() -}}{%- set state.effort_emitted = true -%}{%- endif -%}"
-            "{%- set rtok = role_token[message.role] ~ (message.name if message.role == \"tool\" and message.name is defined and message.name else \"\") -%}"
-            "{%- if message.role == \"assistant\" and message.reasoning_content is defined and message.reasoning_content -%}"
-            "{{- rtok ~ \"<|content_thinking|>\" ~ message.reasoning_content ~ \"<|end_message|>\" -}}"
-            "{%- endif -%}"
-            "{%- if message.content is string and (message.content or not (message.role == \"assistant\" and (message.tool_calls or message.reasoning_content))) -%}"
-            "{{- rtok ~ \"<|content_text|>\" ~ message.content ~ \"<|end_message|>\" -}}"
-            "{%- endif -%}"
-            "{%- if message.role == \"assistant\" and message.tool_calls -%}"
-            "{%- for tc in message.tool_calls -%}"
-            "{%- set fn = tc.function -%}"
-            "{{- \"<|message_model|>\" ~ fn.name ~ \"<|content_invoke_tool_json|>{\"name\":" ~ (fn.name | tojson(sort_keys=true, separators=(\",\", \":\"))) ~ ",\"args\":{" -}}"
-            "{%- for key, value in fn.arguments | dictsort(case_sensitive=true) -%}"
-            "{{- (key | tojson) ~ \":\" ~ (value | tojson(separators=(\",\", \":\"))) -}}{%- if not loop.last -%},{%- endif -%}"
-            "{%- endfor -%}"
-            "{{- \"}}<|end_message|>\" -}}"
-            "{%- endfor -%}"
-            "{%- endif -%}"
-            "{%- if message.role == \"assistant\" -%}{{- \"<|content_model_end_sampling|>\" -}}{%- endif -%}"
-            "{%- endfor -%}"
-            "{%- if not state.effort_emitted -%}{{- emit_thinking_effort() -}}{%- endif -%}";
+        mbctx.chat_template = R"jinja({%- set effort_map = {"none": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9, "xhigh": 0.99, "max": 0.99} -%}
+{%- set role_token = {"user": "<|message_user|>", "assistant": "<|message_model|>", "system": "<|message_system|>", "tool": "<|message_tool|>"} -%}
+{%- macro emit_thinking_effort() -%}
+{%- set eff = reasoning_effort if reasoning_effort is defined and reasoning_effort is not none else 0.9 -%}
+{%- if eff is string -%}{%- set num = effort_map[eff | trim] -%}{%- else -%}{%- set num = eff | float -%}{%- endif -%}
+{{- "<|message_system|><|content_text|>Thinking effort level: " -}}
+{%- if num == 0.0 -%}0{%- else -%}{{ num }}{%- endif -%}
+{{- "<|end_message|>" -}}
+{%- endmacro -%}
+{%- if tools -%}
+{%- set tool_state = namespace(specs=[]) -%}
+{%- for tool in tools -%}
+{%- set fn = tool.function if tool.function is defined else tool -%}
+{%- set spec = {"description": (fn.description if fn.description is defined and fn.description else ""), "name": fn.name, "parameters": (fn.parameters if fn.parameters is defined and fn.parameters else {}), "type": (tool.type if tool.type is defined and tool.type else "function")} -%}
+{%- set tool_state.specs = tool_state.specs + [spec] -%}
+{%- endfor -%}
+{{- "<|message_system|>tool_declare<|content_xml|>" ~ (tool_state.specs | tojson(sort_keys=true, separators=(",", ":"))) ~ "<|end_message|>" -}}
+{%- endif -%}
+{%- set state = namespace(effort_emitted=false) -%}
+{%- for message in messages -%}
+{%- if not state.effort_emitted and message.role != "system" -%}{{- emit_thinking_effort() -}}{%- set state.effort_emitted = true -%}{%- endif -%}
+{%- set rtok = role_token[message.role] ~ (message.name if message.role == "tool" and message.name is defined and message.name else "") -%}
+{%- if message.role == "assistant" and message.reasoning_content is defined and message.reasoning_content -%}
+{{- rtok ~ "<|content_thinking|>" ~ message.reasoning_content ~ "<|end_message|>" -}}
+{%- endif -%}
+{%- if message.content is string and (message.content or not (message.role == "assistant" and (message.tool_calls or message.reasoning_content))) -%}
+{{- rtok ~ "<|content_text|>" ~ message.content ~ "<|end_message|>" -}}
+{%- endif -%}
+{%- if message.role == "assistant" and message.tool_calls -%}
+{%- for tc in message.tool_calls -%}
+{%- set fn = tc.function -%}
+{{- "<|message_model|>" ~ fn.name ~ "<|content_invoke_tool_json|>{\"name\":" ~ (fn.name | tojson(sort_keys=true, separators=(",", ":"))) ~ ",\"args\":{" -}}
+{%- for key, value in fn.arguments | dictsort(case_sensitive=true) -%}
+{{- (key | tojson) ~ ":" ~ (value | tojson(separators=(",", ":"))) -}}{%- if not loop.last -%},{%- endif -%}
+{%- endfor -%}
+{{- "}}<|end_message|>" -}}
+{%- endfor -%}
+{%- endif -%}
+{%- if message.role == "assistant" -%}{{- "<|content_model_end_sampling|>" -}}{%- endif -%}
+{%- endfor -%}
+{%- if not state.effort_emitted -%}{{- emit_thinking_effort() -}}{%- endif -%})jinja";
 
         moengine::Json mbmsgs, mbtools;
         check(moengine::parse_json(
