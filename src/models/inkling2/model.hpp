@@ -198,6 +198,7 @@ private:
     void* dma_stream_ = nullptr;
     model::BatchShared batch_shared_;
     std::mutex cache_mu_;
+    std::mutex sessions_mu_;
     std::vector<InklingSession*> sessions_;
 };
 

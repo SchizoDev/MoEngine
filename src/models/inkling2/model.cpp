@@ -309,13 +309,13 @@ uint64_t InklingModel::host_arena_bytes() const {
 }
 
 void InklingModel::register_session(InklingSession* s) {
-    std::lock_guard<std::mutex> lk(cache_mu_);
+    std::lock_guard<std::mutex> lk(sessions_mu_);
     if (std::find(sessions_.begin(), sessions_.end(), s) == sessions_.end()) sessions_.push_back(s);
 }
 
 void InklingModel::unregister_session(InklingSession* s) {
     {
-        std::lock_guard<std::mutex> lk(cache_mu_);
+        std::lock_guard<std::mutex> lk(sessions_mu_);
         sessions_.erase(std::remove(sessions_.begin(), sessions_.end(), s), sessions_.end());
     }
     batch_shared_.graphs.clear();
@@ -325,7 +325,7 @@ void InklingModel::unregister_session(InklingSession* s) {
 void InklingModel::drain_all_sessions() {
     std::vector<InklingSession*> snap;
     {
-        std::lock_guard<std::mutex> lk(cache_mu_);
+        std::lock_guard<std::mutex> lk(sessions_mu_);
         snap = sessions_;
     }
     for (InklingSession* s : snap) {
@@ -336,7 +336,7 @@ void InklingModel::drain_all_sessions() {
 void InklingModel::invalidate_graphs() {
     std::vector<InklingSession*> snap;
     {
-        std::lock_guard<std::mutex> lk(cache_mu_);
+        std::lock_guard<std::mutex> lk(sessions_mu_);
         snap = sessions_;
     }
     for (InklingSession* s : snap) {
