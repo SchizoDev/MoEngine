@@ -5,6 +5,7 @@
 #include "moengine_git.h"
 #include "moengine/platform/cpu.hpp"
 #include "moengine/platform/memory.hpp"
+#include "moengine/program/grammar/schema.hpp"
 #include "moengine/program/info_encoding.hpp"
 
 namespace moengine::program::serve {
@@ -461,6 +462,20 @@ int Runtime::announce() {
     std::printf("INFO steer_supported=%d\n", slot_session(0).steer_supported() ? 1 : 0);
     std::printf("INFO lora_supported=%d\n", slot_session(0).lora_supported() ? 1 : 0);
     if (text_tokenizer_note.empty()) std::printf("INFO text_prompt=1\n");
+    {
+        const auto& tf = moengine::program::grammar::tool_form();
+        const auto& rf = moengine::program::grammar::reply_form();
+        const char* dialect = "chatml";
+        if (tf.call_open.find("<atem:") != std::string::npos || rf.think_open.find("<|message|>") != std::string::npos) {
+            dialect = "addressed_atem";
+        } else if (tf.call_open.find(":opensource") != std::string::npos ||
+                   rf.think_open.find(":opensource") != std::string::npos) {
+            dialect = "opensource_xml";
+        } else if (tf.call_open == "[TOOL_CALLS]" || rf.think_open == "[THINK]") {
+            dialect = "inst_bracket";
+        }
+        std::printf("INFO dialect=%s\n", dialect);
+    }
     {   // the build's commit, and the processors that share each L3 cache (the console's load per CCD)
         std::string l3;
         for (const std::vector<int>& g : moengine::platform::cpu_l3_groups()) {

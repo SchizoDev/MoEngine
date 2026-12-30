@@ -921,6 +921,70 @@ for line in sys.stdin:
         CHECK(ra.status == 200 && ra.body.find("<|im_start|>user") != std::string::npos, "POST /apply-template: %s", ra.body.c_str());
     }
 
+    // 2b. Issue #3 regression: real BPE Tokenizer directory loaded by EngineClient must NOT segfault on POST /tokenize,
+    //     and single-file model paths with --vision-dir must resolve tokenizer + chat_template from vision_dir.
+    {
+        const std::string tdir = "/tmp/moengine_issue3_tok_dir";
+        std::error_code ec;
+        std::filesystem::remove_all(tdir, ec);
+        std::filesystem::create_directories(tdir, ec);
+        {
+            // Minimal valid HF BPE tokenizer.json with full 256 byte-level alphabet + one merge + special tokens
+            std::ofstream tf(tdir + "/tokenizer.json");
+            tf << R"({"version":"1.0","added_tokens":[{"id":256,"content":"<|start|>","special":true},{"id":257,"content":"<|message|>","special":true}],"model":{"type":"BPE","vocab":{)";
+            auto byte_char = [](int b) -> std::string {
+                auto put_u = [](uint32_t cp) -> std::string {
+                    std::string out;
+                    if (cp < 0x80) out.push_back(static_cast<char>(cp));
+                    else {
+                        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+                        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                    }
+                    return out;
+                };
+                static const auto tbl = [] {
+                    std::vector<uint32_t> m(256);
+                    uint32_t next = 256;
+                    for (int i = 0; i < 256; ++i) {
+                        const bool plain = (i >= 33 && i <= 126) || (i >= 161 && i <= 172) || (i >= 174 && i <= 255);
+                        m[static_cast<size_t>(i)] = plain ? static_cast<uint32_t>(i) : next++;
+                    }
+                    return m;
+                }();
+                std::string s = put_u(tbl[static_cast<size_t>(b)]);
+                std::string esc;
+                for (char ch : s) {
+                    if (ch == '"' || ch == '\\') esc.push_back('\\');
+                    esc.push_back(ch);
+                }
+                return esc;
+            };
+            for (int b = 0; b < 256; ++b) {
+                if (b > 0) tf << ",";
+                tf << "\"" << byte_char(b) << "\":" << b;
+            }
+            tf << R"(,"<|start|>":256,"<|message|>":257},"merges":[]}})";
+        }
+        {
+            std::ofstream jf(tdir + "/chat_template.jinja");
+            jf << "<|start|>user<|message|>{{ messages[0].content }}<|start|>assistant";
+        }
+        EngineStartOptions topts;
+        topts.served_model_name = "mock-real-bpe";
+        topts.model_path = "/tmp/nonexistent-single-file-model.gguf";
+        topts.extra_engine_args = {"--vision-dir", tdir};
+        topts.override_argv = {"/usr/bin/python3", "-u", mock_path};
+        EngineClient tok_eng;
+        std::string terr;
+        CHECK(tok_eng.start(topts, terr, 10000), "real-bpe EngineClient::start: %s", terr.c_str());
+        CHECK(tok_eng.dialect() == DialectKind::AddressedAtem, "single-file --vision-dir dialect detected as addressed_atem");
+        std::vector<int32_t> ids;
+        CHECK(tok_eng.encode_text("hello world", true, ids, terr) && !ids.empty(),
+              "real-bpe encode_text succeeds without SIGSEGV: %s", terr.c_str());
+        tok_eng.stop();
+        std::filesystem::remove_all(tdir, ec);
+    }
+
     // 3. POST /v1/responses (non-streaming + SSE + stateless errors)
     {
         auto bad = post_json("/v1/responses", R"({"input":"hi","previous_response_id":"resp_0"})");

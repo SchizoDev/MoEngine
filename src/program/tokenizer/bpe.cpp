@@ -383,7 +383,12 @@ void Tokenizer::memo_grow() {
 }
 
 bool Tokenizer::encode_plain(std::string_view text, std::vector<int32_t>& out, std::string& err) {
-    pretokenize_(text.data(), text.size(), ends_);
+    if (pretokenize_ == nullptr) {
+        ends_.clear();
+        if (!text.empty()) ends_.push_back(text.size());
+    } else {
+        pretokenize_(text.data(), text.size(), ends_);
+    }
     size_t begin = 0;
     for (const size_t end : ends_) {
         const char* p = text.data() + begin;

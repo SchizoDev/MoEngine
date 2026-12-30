@@ -5,6 +5,8 @@
 #include "moengine/log.hpp"
 #include "moengine/platform/file.hpp"
 #include "moengine/program/admission_policy.hpp"
+#include "moengine/program/pretok_cased.hpp"
+#include "moengine/program/qwen_forms.hpp"
 #include "moengine/safetensors/virtual_pack.hpp"
 
 #include <algorithm>
@@ -165,6 +167,22 @@ std::string take_valid_utf8(std::string& buf, bool flush_all) {
     return out;
 }
 
+void pretok_addressed_atem(const char* text, size_t size, std::vector<size_t>& ends) {
+    moengine::program::tokenizer::pretok_cased(text, size, ends, {true, false});
+}
+
+void pretok_inst_bracket(const char* text, size_t size, std::vector<size_t>& ends) {
+    moengine::program::tokenizer::pretok_cased(text, size, ends, {false, true});
+}
+
+std::string find_vision_dir_arg(const std::vector<std::string>& args) {
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == "--vision-dir" && i + 1 < args.size()) return args[i + 1];
+        if (args[i].rfind("--vision-dir=", 0) == 0) return args[i].substr(13);
+    }
+    return {};
+}
+
 }  // namespace
 
 EngineClient::~EngineClient() {
@@ -219,8 +237,13 @@ void EngineClient::load_tokenizer_if_dir(const std::string& model_path) {
             return;
         }
     }
+    const bool has_tekken = std::filesystem::is_regular_file(model_path + "/tekken.json", ec);
+    const bool want_ignore_merges = has_tekken || dialect_ == DialectKind::AddressedAtem ||
+                                    dialect_ == DialectKind::InstBracket || template_ctx_.chat_protocol == "qwen4";
+
     moengine::program::Tokenizer tok;
     tok.set_sentencepiece(spec.byte_fallback);
+    tok.set_ignore_merges(want_ignore_merges);
     if (!tok.load(ts.vocab_json, ts.merges_txt, ts.token_type_json, terr)) {
         moengine::log::warn("moengine serve", "tokenizer table parse failed for %s (%s); using byte decode fallback",
                             model_path.c_str(), terr.c_str());
@@ -256,6 +279,13 @@ void EngineClient::load_tokenizer_if_dir(const std::string& model_path) {
         else if (has_inst && has_think_br && !has_im_start) dialect_ = DialectKind::InstBracket;
         else dialect_ = DialectKind::ChatML;
     }
+    if (dialect_ == DialectKind::AddressedAtem) {
+        tok.set_pretokenize(pretok_addressed_atem);
+    } else if (dialect_ == DialectKind::InstBracket) {
+        tok.set_pretokenize(pretok_inst_bracket);
+    } else {
+        tok.set_pretokenize(moengine::program::tokenizer::pretok_qwen35);
+    }
     inst_template_ = (dialect_ == DialectKind::InstBracket);
     tokenizer_ = std::move(tok);
 }
@@ -287,7 +317,17 @@ bool EngineClient::start(const EngineStartOptions& opts, std::string& err, int s
         max_queued_ = std::max(1, opts.max_queued);
     }
     model_name_ = !opts.served_model_name.empty() ? opts.served_model_name : base_model_label(opts.model_path);
-    load_tokenizer_if_dir(opts.model_path);
+    std::string tok_dir = opts.model_path;
+    {
+        std::error_code ec;
+        if (tok_dir.empty() || !std::filesystem::is_directory(tok_dir, ec)) {
+            const std::string vdir = find_vision_dir_arg(opts.extra_engine_args);
+            if (!vdir.empty() && std::filesystem::is_directory(vdir, ec)) {
+                tok_dir = vdir;
+            }
+        }
+    }
+    load_tokenizer_if_dir(tok_dir);
 
     std::vector<std::string> argv;
     if (!opts.override_argv.empty()) {
@@ -2007,6 +2047,22 @@ EngineClient::SubmitStatus EngineClient::generate(
     req->cv.wait(rlk, [&] { return req->finished; });
     out_stats = req->stats;
     return SubmitStatus::Ok;
+}
+
+void pretok_addressed_atem(const char* text, size_t size, std::vector<size_t>& ends) {
+    moengine::program::tokenizer::pretok_cased(text, size, ends, {true, false});
+}
+
+void pretok_inst_bracket(const char* text, size_t size, std::vector<size_t>& ends) {
+    moengine::program::tokenizer::pretok_cased(text, size, ends, {false, true});
+}
+
+std::string find_vision_dir_arg(const std::vector<std::string>& args) {
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == "--vision-dir" && i + 1 < args.size()) return args[i + 1];
+        if (args[i].rfind("--vision-dir=", 0) == 0) return args[i].substr(13);
+    }
+    return {};
 }
 
 }  // namespace moengine::program::serve_cpp
