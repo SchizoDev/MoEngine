@@ -131,7 +131,7 @@ void test_minja_jinja_templates() {
 {%- if message.role == "assistant" and message.tool_calls -%}
 {%- for tc in message.tool_calls -%}
 {%- set fn = tc.function -%}
-{{- "<|message_model|>" ~ fn.name ~ "<|content_invoke_tool_json|>{\"name\":" ~ (fn.name | tojson(sort_keys=true, separators=(",", ":"))) ~ ",\"args\":{" -}}
+{{- "<|message_model|>" ~ fn.name ~ '<|content_invoke_tool_json|>{"name":' ~ (fn.name | tojson(sort_keys=true, separators=(",", ":"))) ~ ',"args":{' -}}
 {%- for key, value in fn.arguments | dictsort(case_sensitive=true) -%}
 {{- (key | tojson) ~ ":" ~ (value | tojson(separators=(",", ":"))) -}}{%- if not loop.last -%},{%- endif -%}
 {%- endfor -%}

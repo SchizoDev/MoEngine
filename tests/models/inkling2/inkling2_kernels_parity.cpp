@@ -146,14 +146,12 @@ void test_embed_and_attn_res(std::mt19937& rng) {
     d_last.upload(h_last);
     d_add.upload(h_add);
     std::vector<const uint16_t*> h_ptrs = {d_s0.ptr, d_s1.ptr, d_s2.ptr};
-    DevBuf<const uint16_t*> d_ptrs(n_stack);
-    d_ptrs.upload(h_ptrs);
     DevBuf<float> d_q(n_q * D), d_an(n_q * D), d_ar_f32(n_q * T * D);
     DevBuf<uint16_t> d_ar_bf16(n_q * T * D);
     d_q.upload(h_q);
     d_an.upload(h_an);
 
-    attn_res_mix(d_ptrs.ptr, n_stack, d_last.ptr, d_add.ptr, d_q.ptr, n_q, d_an.ptr, T, D, 1e-6f, 1e-6f,
+    attn_res_mix(h_ptrs.data(), n_stack, d_last.ptr, d_add.ptr, d_q.ptr, n_q, d_an.ptr, T, D, 1e-6f, 1e-6f,
                  d_ar_bf16.ptr, d_ar_f32.ptr, nullptr);
     CUDA_OK(cudaDeviceSynchronize());
 
