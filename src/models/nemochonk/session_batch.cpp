@@ -141,6 +141,8 @@ bool NemochonkSession::batch_stage(const model::BatchView& v, model::GraphLru<co
     cudaMemcpyAsync(d_seg_pos_, h_seg_pos_, static_cast<size_t>(n) * sizeof(int32_t), cudaMemcpyHostToDevice, cu);
     if (cudaMemcpyAsync(batch_ptr_tables_dev_, batch_ptr_tables_host_, batch_ptr_tables_bytes_,
                         cudaMemcpyHostToDevice, cu) != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (cudaStreamSynchronize(cu) != cudaSuccess) (void) cudaGetLastError();
         err = "nemochonk: batch pointer table upload failed";
         return false;
     }
@@ -448,7 +450,10 @@ bool NemochonkSession::batch_forward(const model::BatchView& v, std::string& err
     }
 
     if (g != nullptr) {
-        if (!g->launch(cu, err)) return false;
+        if (!g->launch(cu, err)) {
+            if (cudaStreamSynchronize(cu) != cudaSuccess) (void) cudaGetLastError();
+            return false;
+        }
     } else {
         record_decode_batch_body(v);
     }
@@ -466,6 +471,7 @@ bool NemochonkSession::batch_forward(const model::BatchView& v, std::string& err
             auto* lay = &h_doorbell_->layers[l];
             uint32_t seq_val = 0;
             if (!doorbell_host_wait_seq(h_doorbell_, lay, win_seq, cu, "batch", l, seq_val, err)) {
+                if (cudaStreamSynchronize(cu) != cudaSuccess) (void) cudaGetLastError();
                 return false;
             }
             record_doorbell_hits(l, lay);

@@ -29,6 +29,9 @@ public:
     ~NemochonkSession() override;
 
     model::Result init(NemochonkSession* shared_owner = nullptr);
+    void clear_shared_owner_if(const NemochonkSession* owner) {
+        if (shared_owner_ == owner) shared_owner_ = nullptr;
+    }
 
     int batch_rows() const override { return kMaxBatchRows; }
     int prefill_window_rows() const override { return std::min(prefill_cap_, 4096); }
@@ -184,9 +187,9 @@ private:
         packed_cols_ = w.cols;
         packed_T_ = T;
     }
-    void ensure_packed_act(const float* x, const DenseMatrix& w, int T, bool always);
+    bool ensure_packed_act(const float* x, const DenseMatrix& w, int T, bool always);
     void bf16_dense_linear(const float* x, const DenseMatrix& w, float* y, int ld_y, int T);
-    void dense_linear_emit_packed(const DenseMatrix& w, float* y, int ld_y, int T);
+    bool dense_linear_emit_packed(const DenseMatrix& w, float* y, int ld_y, int T);
     void dense_linear_to(const float* x, const DenseMatrix& w, float* y, int ld_y, int T);
     void dense_linear(const float* x, const DenseMatrix& w, float* y, int T);
     void dense_linear_packed(const float* x, const DenseMatrix& w, float* y, int T);

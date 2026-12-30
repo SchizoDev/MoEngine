@@ -15,6 +15,9 @@ void NemochonkSession::kv_trim(int64_t positions) {
         }
         positions = 1;
     }
+    if (stream_ && cudaStreamSynchronize(static_cast<cudaStream_t>(stream_)) != cudaSuccess) {
+        (void) cudaGetLastError();
+    }
     const auto& m = model_.meta();
     const int64_t target = elastic_kv_target_tokens(std::min<int64_t>(positions, max_ctx_), max_ctx_);
     const uint64_t kv_bytes = elastic_kv_layer_bytes(target, m.head_dim, model_.main_kv_bf16());
@@ -241,11 +244,15 @@ model::Result NemochonkSession::ensure_kv_capacity_res(int64_t need_tokens) {
                     err.empty() ? "nemochonk: hybrid host KV grow failed" : "nemochonk: hybrid host KV grow failed: " + err};
         }
         if (spill_to_host) {
+            if (stream_ && cudaStreamSynchronize(static_cast<cudaStream_t>(stream_)) != cudaSuccess) {
+                (void) cudaGetLastError();
+            }
             for (auto& a : dsa_kv_arrays_) a.trim(0);
             if (model_.mtp_enabled()) mtp_kv_array_.trim(0);
             kv_on_host_ = true;
-            invalidate_kv_graphs();
+            model_.invalidate_all_kv_graphs();
             model_.reclaim_vram_from_kv();
+            model_.expert_cache().sync_device_table(stream_);
             const auto& ec = model_.expert_cache();
             moengine::log::info("moengine nemochonk",
                               "hybrid host KV: slot %d spilled DSA KV to pinned UVA RAM (%lld tokens, %.0f MiB host; expert cache %d / %d slots)",

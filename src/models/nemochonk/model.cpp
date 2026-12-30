@@ -46,6 +46,13 @@ void NemochonkModel::unregister_kv_session(NemochonkSession* session) {
     kv_sessions_.erase(std::remove(kv_sessions_.begin(), kv_sessions_.end(), session), kv_sessions_.end());
 }
 
+void NemochonkModel::clear_shared_owner_for(const NemochonkSession* owner) {
+    if (!owner) return;
+    for (NemochonkSession* session : kv_sessions_) {
+        if (session) session->clear_shared_owner_if(owner);
+    }
+}
+
 bool NemochonkModel::any_session_kv_on_host() const {
     for (const NemochonkSession* session : kv_sessions_) {
         if (session && session->kv_on_host()) return true;
@@ -64,6 +71,7 @@ void NemochonkModel::invalidate_all_kv_graphs() {
 uint64_t NemochonkModel::kv_backed_bytes() const {
     uint64_t total = 0;
     for (const NemochonkSession* session : kv_sessions_) {
+        if (!session) continue;
         const int64_t bytes = session->kv_bytes();
         if (bytes > 0) total = moengine::program::saturating_add_bytes(total, (uint64_t) bytes);
     }
@@ -73,6 +81,7 @@ uint64_t NemochonkModel::kv_backed_bytes() const {
 uint64_t NemochonkModel::host_kv_backed_bytes() const {
     uint64_t total = 0;
     for (const NemochonkSession* session : kv_sessions_) {
+        if (!session) continue;
         total = moengine::program::saturating_add_bytes(total, session->host_kv_bytes());
     }
     return total;
@@ -197,6 +206,7 @@ bool NemochonkModel::host_expert_arena_pinned() const {
 bool NemochonkModel::set_vram_reserve_mib(int64_t mib, int64_t& expert_slots, std::string& err) {
     const cudaError_t se = cudaDeviceSynchronize();  // sync-ok: VRAM reserve adjustment
     if (se != cudaSuccess) {
+        (void) cudaGetLastError();
         err = std::string("nemochonk vram reserve sync: ") + cudaGetErrorString(se);
         return false;
     }
@@ -232,6 +242,7 @@ bool NemochonkModel::set_vram_reserve_mib(int64_t mib, int64_t& expert_slots, st
 bool NemochonkModel::sleep_expert_cache(bool low, int64_t& expert_slots, std::string& err) {
     const cudaError_t se = cudaDeviceSynchronize();  // sync-ok: SLEEP/WAKE lifecycle transition
     if (se != cudaSuccess) {
+        (void) cudaGetLastError();
         err = std::string("nemochonk sleep sync: ") + cudaGetErrorString(se);
         return false;
     }
@@ -241,6 +252,7 @@ bool NemochonkModel::sleep_expert_cache(bool low, int64_t& expert_slots, std::st
         const uint64_t backed_before = expert_cache_vram_.backed();
         if (expert_cache_vram_.data() && before > 0) {
             expert_cache_.drain_all(expert_cache_vram_);
+            expert_cache_.sync_device_table(nullptr);
         }
         const uint64_t backed_after = expert_cache_vram_.backed();
         moengine::log::info("moengine nemochonk",
@@ -365,6 +377,15 @@ NemochonkModel::~NemochonkModel() {
         moengine::log::info("moengine nemochonk", "expert cache stats: %llu hits / %llu misses (%.1f%% hit rate)",
                           static_cast<unsigned long long>(expert_cache_.hits),
                           static_cast<unsigned long long>(expert_cache_.misses), rate);
+    }
+    if (device_ >= 0) {
+        if (cudaSetDevice(device_) == cudaSuccess) {
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                (void) cudaGetLastError();
+            }
+        } else {
+            (void) cudaGetLastError();
+        }
     }
     for (auto& kv : steering_tables_) {
         if (kv.second && kv.second->d_basis) cudaFree(kv.second->d_basis);
@@ -507,8 +528,10 @@ model::Result NemochonkModel::plan(const model::LoadRequest& req, core::LoadPlan
 
     int dev = req.gpus.cards.empty() ? 0 : req.gpus.cards[0].device;
     if (cudaSetDevice(dev) != cudaSuccess) {
+        (void) cudaGetLastError();
         return {model::Status::Error, "nemochonk: cudaSetDevice failed"};
     }
+    device_ = dev;
 
     std::vector<PendingTensor> pending;
     uint64_t total_dev = 0;
@@ -777,7 +800,7 @@ model::Result NemochonkModel::plan(const model::LoadRequest& req, core::LoadPlan
         // A checkpoint carrying a DFlash 2 section uses the block drafter instead of MTP.
         mtp_enabled_ = false;
     }
-    if (meta_.has_mtp && req.spec >= 2 && !has_dflash2) {
+    if (meta_.has_mtp && req.spec >= 2 && !has_dflash2 && include_mtp_) {
         const int want_win = std::min(req.spec, 8);
         const std::string mp = "mtp_layers.0.";
         bool ok_mtp =
@@ -819,6 +842,7 @@ model::Result NemochonkModel::plan(const model::LoadRequest& req, core::LoadPlan
 
     total_dev = align_up(total_dev, 256);
     if (cudaMalloc(&weight_dev_, total_dev) != cudaSuccess) {
+        (void) cudaGetLastError();
         return {model::Status::Error,
                 "nemochonk: cudaMalloc failed for MXFP8/BF16/F32 weights (" + std::to_string(total_dev) + " B)"};
     }
@@ -887,6 +911,7 @@ model::Result NemochonkModel::plan(const model::LoadRequest& req, core::LoadPlan
         if (moengine::kernels::mx_screen_supported(meta_.dim)) {
             const size_t screen_bytes = moengine::kernels::mx_screen_bytes(meta_.dim, meta_.vocab_size);
             if (cudaMalloc(reinterpret_cast<void**>(&head_screen_), screen_bytes) != cudaSuccess) {
+                (void) cudaGetLastError();
                 return {model::Status::Error, "nemochonk: cudaMalloc failed for the draft head screen (" +
                                                    std::to_string(screen_bytes) + " B)"};
             }
@@ -906,7 +931,12 @@ model::Result NemochonkModel::plan(const model::LoadRequest& req, core::LoadPlan
 model::Result NemochonkModel::attach(const model::LoadRequest& req,
                                      std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     int dev = req.gpus.cards.empty() ? 0 : req.gpus.cards[0].device;
-    cudaSetDevice(dev);
+    if (cudaSetDevice(dev) == cudaSuccess) {
+        device_ = dev;
+    } else {
+        (void) cudaGetLastError();
+        return {model::Status::Error, "nemochonk: cudaSetDevice failed"};
+    }
     // One reserve, resolved once (a --vram-reserve-mib value replaces the 512 MiB default rather than adding to it).
     const uint64_t reserve_mib = req.vram_reserve_given ? static_cast<uint64_t>(std::max(0, req.vram_reserve_mib)) : 512ull;
     vram_reserve_ = reserve_mib << 20;
@@ -978,6 +1008,7 @@ model::Result NemochonkModel::attach(const model::LoadRequest& req,
             moengine::kernels::mx_screen_pack(output_weight_.planes, meta_.dim, meta_.vocab_size, head_screen_, nullptr);
         }
         if (cudaDeviceSynchronize() != cudaSuccess) {
+            (void) cudaGetLastError();
             return {model::Status::Error, "nemochonk: the draft head's 2-bit screen failed"};
         }
         moengine::log::info("moengine nemochonk", "draft head screen: %s %d rows, %.1f MiB",

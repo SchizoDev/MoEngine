@@ -11,16 +11,19 @@ void NemochonkSession::plan_dense_rows(int rows) {
     dense_plan_rows_ = rows;
 }
 
-void NemochonkSession::ensure_packed_act(const float* x, const DenseMatrix& w, int T, bool always) {
+bool NemochonkSession::ensure_packed_act(const float* x, const DenseMatrix& w, int T, bool always) {
     const bool prefill = T > kMaxBatchRows;
     const PackFmt want = prefill ? PackFmt::Prefill : PackFmt::Decode;
-    if (!always && packed_fmt_ == want && packed_cols_ == w.cols && packed_T_ == T) return;
+    if (!always && packed_fmt_ == want && packed_cols_ == w.cols && packed_T_ == T) return true;
     if (prefill) {
         if (d_prefill_act_ == nullptr) {
             std::string err;
             if (!ensure_prefill_staging(err)) {
                 moengine::log::error("moengine nemochonk", "MXFP8 prefill staging unavailable: %s", err.c_str());
-                return;
+                packed_fmt_ = PackFmt::None;
+                packed_cols_ = 0;
+                packed_T_ = 0;
+                return false;
             }
         }
         p8::quantize_tokens(x, T, w.cols, w.cols, d_prefill_act_, stream_);
@@ -30,11 +33,15 @@ void NemochonkSession::ensure_packed_act(const float* x, const DenseMatrix& w, i
     packed_fmt_ = want;
     packed_cols_ = w.cols;
     packed_T_ = T;
+    return true;
 }
 
-void NemochonkSession::dense_linear_emit_packed(const DenseMatrix& w, float* y, int ld_y, int T) {
+bool NemochonkSession::dense_linear_emit_packed(const DenseMatrix& w, float* y, int ld_y, int T) {
     if (T > kMaxBatchRows) {
-        if (d_prefill_act_ == nullptr || d_dense_bounds_ == nullptr || d_dense_blk_ == nullptr) return;
+        if (d_prefill_act_ == nullptr || d_dense_bounds_ == nullptr || d_dense_blk_ == nullptr) {
+            moengine::log::error("moengine nemochonk", "MXFP8 prefill buffers unavailable for dense linear");
+            return false;
+        }
         plan_dense_rows(T);
         p8::Product p;
         p.base = w.planes;
@@ -49,11 +56,12 @@ void NemochonkSession::dense_linear_emit_packed(const DenseMatrix& w, float* y, 
         p.dst = y;
         p.ld_dst = ld_y;
         p8::run(p, stream_);
-        return;
+        return true;
     }
     // A decode/MTP call's output is contiguous columns with stride w.rows; callers with a strided layout combine
     // their matrices first (dense_linear3's GDP QKV path).
     moengine::kernels::native_mxfp8_a8_mmvq(w.planes, d_wgemm_act_, y, w.cols, w.rows, T, stream_);
+    return true;
 }
 
 void NemochonkSession::bf16_dense_linear(const float* x, const DenseMatrix& w, float* y, int ld_y, int T) {
@@ -70,13 +78,16 @@ void NemochonkSession::bf16_dense_linear(const float* x, const DenseMatrix& w, f
     if (T > kMaxBatchRows && ch != nullptr && act != nullptr && T <= kSubChunk) {
         moengine::kernels::f32_to_bf16_bulk(x, act, static_cast<int64_t>(T) * w.cols, stream_);
         cublasHandle_t h = static_cast<cublasHandle_t>(ch);
-        cublasSetStream(h, static_cast<cudaStream_t>(stream_));
-        if (ws) cublasSetWorkspace(h, ws, 8ull << 20);
-        const float one = 1.0f, zero = 0.0f;
-        if (cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, w.rows, T, w.cols, &one, w.bf16_weights(), CUDA_R_16BF, w.cols,
-                         act, CUDA_R_16BF, w.cols, &zero, y, CUDA_R_32F, ld_y, CUBLAS_COMPUTE_32F,
-                         CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS) {
-            return;
+        const cublasStatus_t ss = cublasSetStream(h, static_cast<cudaStream_t>(stream_));
+        const cublasStatus_t ws_st = ws ? cublasSetWorkspace(h, ws, 8ull << 20) : CUBLAS_STATUS_SUCCESS;
+        if (ss == CUBLAS_STATUS_SUCCESS && ws_st == CUBLAS_STATUS_SUCCESS) {
+            const float one = 1.0f, zero = 0.0f;
+            if (cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, w.rows, T, w.cols, &one, w.bf16_weights(), CUDA_R_16BF,
+                             w.cols, act, CUDA_R_16BF, w.cols, &zero, y, CUDA_R_32F, ld_y, CUBLAS_COMPUTE_32F,
+                             CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS) {
+                return;
+            }
+            (void) cudaGetLastError();
         }
     }
     // Upstream BF16 dense layers use BF16 activations (f32 -> bf16 round before BF16xBF16->FP32 dot).
@@ -93,8 +104,12 @@ void NemochonkSession::dense_linear_to(const float* x, const DenseMatrix& w, flo
         bf16_dense_linear(x, w, y, ld_y, T);
         return;
     }
-    ensure_packed_act(x, w, T, true);
-    dense_linear_emit_packed(w, y, ld_y, T);
+    if (!ensure_packed_act(x, w, T, true) || !dense_linear_emit_packed(w, y, ld_y, T)) {
+        if (ld_y == w.rows) {
+            cudaMemsetAsync(y, 0, static_cast<size_t>(T) * static_cast<size_t>(w.rows) * sizeof(float),
+                            static_cast<cudaStream_t>(stream_));
+        }
+    }
 }
 
 void NemochonkSession::dense_linear(const float* x, const DenseMatrix& w, float* y, int T) {
@@ -106,8 +121,10 @@ void NemochonkSession::dense_linear_packed(const float* x, const DenseMatrix& w,
         bf16_dense_linear(x, w, y, w.rows, T);
         return;
     }
-    ensure_packed_act(x, w, T, false);
-    dense_linear_emit_packed(w, y, w.rows, T);
+    if (!ensure_packed_act(x, w, T, false) || !dense_linear_emit_packed(w, y, w.rows, T)) {
+        cudaMemsetAsync(y, 0, static_cast<size_t>(T) * static_cast<size_t>(w.rows) * sizeof(float),
+                        static_cast<cudaStream_t>(stream_));
+    }
 }
 
 void NemochonkSession::dense_linear2(const float* x, const DenseMatrix& w0, float* y0, int ld0, const DenseMatrix& w1,
@@ -117,9 +134,25 @@ void NemochonkSession::dense_linear2(const float* x, const DenseMatrix& w0, floa
         dense_linear_to(x, w1, y1, ld1, T);
         return;
     }
-    ensure_packed_act(x, w0, T, true);
-    dense_linear_emit_packed(w0, y0, ld0, T);
-    dense_linear_emit_packed(w1, y1, ld1, T);
+    if (!ensure_packed_act(x, w0, T, true)) {
+        if (ld0 == w0.rows) {
+            cudaMemsetAsync(y0, 0, static_cast<size_t>(T) * static_cast<size_t>(w0.rows) * sizeof(float),
+                            static_cast<cudaStream_t>(stream_));
+        }
+        if (ld1 == w1.rows) {
+            cudaMemsetAsync(y1, 0, static_cast<size_t>(T) * static_cast<size_t>(w1.rows) * sizeof(float),
+                            static_cast<cudaStream_t>(stream_));
+        }
+        return;
+    }
+    if (!dense_linear_emit_packed(w0, y0, ld0, T) && ld0 == w0.rows) {
+        cudaMemsetAsync(y0, 0, static_cast<size_t>(T) * static_cast<size_t>(w0.rows) * sizeof(float),
+                        static_cast<cudaStream_t>(stream_));
+    }
+    if (!dense_linear_emit_packed(w1, y1, ld1, T) && ld1 == w1.rows) {
+        cudaMemsetAsync(y1, 0, static_cast<size_t>(T) * static_cast<size_t>(w1.rows) * sizeof(float),
+                        static_cast<cudaStream_t>(stream_));
+    }
 }
 
 void NemochonkSession::dense_linear3(const float* x, const DenseMatrix& w0, float* y0, int ld0, const DenseMatrix& w1,
@@ -130,11 +163,34 @@ void NemochonkSession::dense_linear3(const float* x, const DenseMatrix& w0, floa
         dense_linear_to(x, w2, y2, ld2, T);
         return;
     }
-    ensure_packed_act(x, w0, T, true);
+    if (!ensure_packed_act(x, w0, T, true)) {
+        if (ld0 == w0.rows) {
+            cudaMemsetAsync(y0, 0, static_cast<size_t>(T) * static_cast<size_t>(w0.rows) * sizeof(float),
+                            static_cast<cudaStream_t>(stream_));
+        }
+        if (ld1 == w1.rows) {
+            cudaMemsetAsync(y1, 0, static_cast<size_t>(T) * static_cast<size_t>(w1.rows) * sizeof(float),
+                            static_cast<cudaStream_t>(stream_));
+        }
+        if (ld2 == w2.rows) {
+            cudaMemsetAsync(y2, 0, static_cast<size_t>(T) * static_cast<size_t>(w2.rows) * sizeof(float),
+                            static_cast<cudaStream_t>(stream_));
+        }
+        return;
+    }
     if (T > kMaxBatchRows) {
-        dense_linear_emit_packed(w0, y0, ld0, T);
-        dense_linear_emit_packed(w1, y1, ld1, T);
-        dense_linear_emit_packed(w2, y2, ld2, T);
+        if (!dense_linear_emit_packed(w0, y0, ld0, T) && ld0 == w0.rows) {
+            cudaMemsetAsync(y0, 0, static_cast<size_t>(T) * static_cast<size_t>(w0.rows) * sizeof(float),
+                            static_cast<cudaStream_t>(stream_));
+        }
+        if (!dense_linear_emit_packed(w1, y1, ld1, T) && ld1 == w1.rows) {
+            cudaMemsetAsync(y1, 0, static_cast<size_t>(T) * static_cast<size_t>(w1.rows) * sizeof(float),
+                            static_cast<cudaStream_t>(stream_));
+        }
+        if (!dense_linear_emit_packed(w2, y2, ld2, T) && ld2 == w2.rows) {
+            cudaMemsetAsync(y2, 0, static_cast<size_t>(T) * static_cast<size_t>(w2.rows) * sizeof(float),
+                            static_cast<cudaStream_t>(stream_));
+        }
         return;
     }
     if (ld0 == w0.rows && ld1 == w1.rows && ld2 == w2.rows) {

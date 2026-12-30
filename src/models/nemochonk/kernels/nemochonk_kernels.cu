@@ -510,7 +510,7 @@ latent_combine_slots_norm_kernel(const float* __restrict__ experts, const float*
             const int miss_ng = static_cast<int>(doorbell_seq_load(lay) & 0xffu);
             s_miss_ng = miss_ng;
             if (miss_ng > 0) {
-                while (doorbell_done_load(lay) != win_id && d_doorbell->abort_flag == 0) {
+                while (doorbell_done_load(lay) != win_id && ld_global_cv_u32(&d_doorbell->abort_flag) == 0u) {
                 }
             }
         }
@@ -1166,7 +1166,7 @@ __global__ void doorbell_wait_and_add_kernel(NemochonkDoorbell* d_doorbell, int 
         int miss_ng = static_cast<int>(seq_val & 0xffu);
         s_miss_ng = miss_ng;
         if (miss_ng > 0) {
-            while (doorbell_done_load(lay) != win_id && d_doorbell->abort_flag == 0) {
+            while (doorbell_done_load(lay) != win_id && ld_global_cv_u32(&d_doorbell->abort_flag) == 0u) {
             }
         }
     }

@@ -32,6 +32,11 @@ void NemochonkSession::invalidate_kv_graphs() {
 
 void NemochonkSession::release_prefill_staging() {
     if (d_prefill_act_) {
+        if (stream_) {
+            if (cudaStreamSynchronize(static_cast<cudaStream_t>(stream_)) != cudaSuccess) {
+                (void) cudaGetLastError();
+            }
+        }
         cudaFree(d_prefill_act_);
         d_prefill_act_ = nullptr;
         d_prefill_act_bytes_ = 0;
@@ -111,6 +116,9 @@ void NemochonkSession::release_host_kv_staging() {
         return;
     }
     if (host_kv_stage_.kv == nullptr) return;
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        (void) cudaGetLastError();
+    }
     model_.invalidate_all_kv_graphs();
     dev_free(host_kv_stage_.kv);
     dev_free(host_kv_stage_.stamp);
@@ -126,7 +134,22 @@ void NemochonkSession::release_host_kv_staging() {
 
 NemochonkSession::~NemochonkSession() {
     model_.unregister_kv_session(this);
-    if (owns_shared_ && h_doorbell_) h_doorbell_->abort_flag = 1;
+    if (owns_shared_) {
+        if (h_doorbell_) __atomic_store_n(&h_doorbell_->abort_flag, 1u, __ATOMIC_RELEASE);
+        model_.clear_shared_owner_for(this);
+    }
+    auto sync_stream_quiet = [](void* s) {
+        if (s && cudaStreamSynchronize(static_cast<cudaStream_t>(s)) != cudaSuccess) {
+            (void) cudaGetLastError();
+        }
+    };
+    sync_stream_quiet(stream_);
+    sync_stream_quiet(copy_stream_);
+    sync_stream_quiet(moe_stream_);
+    sync_stream_quiet(side_stream_);
+    if (owns_shared_ && cudaDeviceSynchronize() != cudaSuccess) {
+        (void) cudaGetLastError();
+    }
     invalidate_kv_graphs();
     for (int mode = 0; mode < 2; ++mode) {
         for (int k = 1; k <= kMaxSpecWindow; ++k) {
@@ -854,16 +877,24 @@ model::Result NemochonkSession::init(NemochonkSession* shared_owner) {
             cublasHandle_t h = nullptr;
             if (cublasCreate(&h) == CUBLAS_STATUS_SUCCESS) {
                 cublas_ = h;
-                if (cudaMalloc(&d_cublas_ws_, 8ull << 20) != cudaSuccess) d_cublas_ws_ = nullptr;
+                if (cudaMalloc(&d_cublas_ws_, 8ull << 20) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    d_cublas_ws_ = nullptr;
+                }
                 const size_t max_bf16_in = static_cast<size_t>(std::max(m.dim, m.hidden_dim));
                 if (!dev_alloc(d_bf16_act_, static_cast<size_t>(kSubChunk) * max_bf16_in)) {
+                    (void) cudaGetLastError();
                     d_bf16_act_ = nullptr;
                 }
                 cublasHandle_t hs = nullptr;
                 if (cublasCreate(&hs) == CUBLAS_STATUS_SUCCESS) {
                     cublas_side_ = hs;
-                    if (cudaMalloc(&d_cublas_ws_side_, 8ull << 20) != cudaSuccess) d_cublas_ws_side_ = nullptr;
+                    if (cudaMalloc(&d_cublas_ws_side_, 8ull << 20) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        d_cublas_ws_side_ = nullptr;
+                    }
                     if (!dev_alloc(d_bf16_act_side_, static_cast<size_t>(kSubChunk) * max_bf16_in)) {
+                        (void) cudaGetLastError();
                         d_bf16_act_side_ = nullptr;
                     }
                 }
@@ -898,11 +929,27 @@ model::Result NemochonkSession::init(NemochonkSession* shared_owner) {
         ok = ok && dev_alloc(d_pos_, 1);
         ok = ok && host_alloc(h_win_id_, 1);
         ok = ok && host_alloc(h_pos_, 1);
-        if (ok && cudaHostAlloc(reinterpret_cast<void**>(&h_doorbell_), sizeof(kernels::NemochonkDoorbell),
-                                cudaHostAllocMapped) == cudaSuccess) {
-            std::memset(h_doorbell_, 0, sizeof(kernels::NemochonkDoorbell));
-            if (cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_doorbell_), h_doorbell_, 0) != cudaSuccess) {
-                cudaFreeHost(h_doorbell_);
+        if (ok) {
+            const cudaError_t hae = cudaHostAlloc(reinterpret_cast<void**>(&h_doorbell_),
+                                                  sizeof(kernels::NemochonkDoorbell), cudaHostAllocMapped);
+            if (hae == cudaSuccess) {
+                std::memset(h_doorbell_, 0, sizeof(kernels::NemochonkDoorbell));
+                const cudaError_t gpe = cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_doorbell_),
+                                                                 h_doorbell_, 0);
+                if (gpe != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    moengine::log::warn("moengine nemochonk",
+                                        "doorbell cudaHostGetDevicePointer failed: %s; using eager fallback",
+                                        cudaGetErrorString(gpe));
+                    cudaFreeHost(h_doorbell_);
+                    h_doorbell_ = nullptr;
+                    d_doorbell_ = nullptr;
+                }
+            } else {
+                (void) cudaGetLastError();
+                moengine::log::warn("moengine nemochonk",
+                                    "doorbell cudaHostAlloc failed: %s; using eager fallback",
+                                    cudaGetErrorString(hae));
                 h_doorbell_ = nullptr;
                 d_doorbell_ = nullptr;
             }
