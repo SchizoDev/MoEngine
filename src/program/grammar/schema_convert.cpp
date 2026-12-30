@@ -967,7 +967,7 @@ struct SchemaConverter::Impl {
                                          : prim("value");
 
             auto key_rule = prop_names.empty() ? prim("string") : add_rule(sub_name + "-k", not_strings(prop_names));
-            std::string kv_rule = add_rule(sub_name + "-kv", key_rule + " space \":\" space " + value_rule);
+            std::string kv_rule = add_rule(sub_name + "-kv", key_rule + " \":\" space " + value_rule);
             optional_props.push_back({"*", kv_rule, true});
         }
 
