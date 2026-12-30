@@ -22,7 +22,7 @@ add_library(model_inkling2 STATIC
   src/models/inkling2/vision.cpp
   src/models/inkling2/pretok_inkling2.cpp)
 target_include_directories(model_inkling2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
-target_link_libraries(model_inkling2 PUBLIC artifact model tokenizer engine_session vision inkling2_kernels kernels kernels_cpu prefill_fp4 prefill_mxfp8 core moengine_safetensors ${_gpu_runtime_target} ${_gpu_blas_target})
+target_link_libraries(model_inkling2 PUBLIC artifact model tokenizer engine_session vision_core inkling2_kernels kernels kernels_cpu prefill_fp4 prefill_mxfp8 core moengine_safetensors ${_gpu_runtime_target} ${_gpu_blas_target})
 
 if(BUILD_TESTING)
   add_executable(inkling2_direct_test tests/models/inkling2/inkling2_direct_test.cpp
