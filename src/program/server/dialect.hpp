@@ -5,7 +5,9 @@
 #include "moengine/json.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace moengine::program::serve_cpp {
@@ -49,12 +51,18 @@ struct StreamEvent {
     ParsedToolCall tool_call; // for ToolCall
 };
 
+/// Returns true if the rendered prompt's trailing assistant turn ends inside an unclosed thinking block
+/// (e.g. `<think>`, `<think:opensource>`, `[THINK]`, or `to=self<|message|>`), so `StreamParser` starts
+/// in reasoning state synchronized with the actual rendered prompt.
+bool prompt_ends_in_thinking(DialectKind dialect, std::string_view prompt);
+
 /// Stateful incremental output parser extracting reasoning, content, and parallel tool calls across all 4 built-in
 /// formats (`ChatML`, `InstBracket`, `AddressedAtem`, `OpensourceXml`) with marker-prefix lookahead buffering so
 /// control tags never leak into SSE deltas even when split across token boundaries.
 class StreamParser {
 public:
-    explicit StreamParser(DialectKind dialect, bool allow_thinking = true, bool allow_tools = true);
+    explicit StreamParser(DialectKind dialect, bool allow_thinking = true, bool allow_tools = true,
+                          std::optional<bool> start_in_reasoning = std::nullopt);
 
     /// Feeds the next decoded UTF-8 piece and appends any ready events to `out`.
     void feed(const std::string& piece, std::vector<StreamEvent>& out);

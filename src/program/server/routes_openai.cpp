@@ -240,7 +240,8 @@ void HttpServer::handle_responses(int fd, const HttpRequest& req, const std::str
         ~WatchGuard() { srv->unwatch_disconnect(fd); }
     } wguard{this, fd};
 
-    StreamParser parser(target_eng->dialect(), true, allow_tools);
+    StreamParser parser(target_eng->dialect(), true, allow_tools,
+                        prompt_ends_in_thinking(target_eng->dialect(), prompt));
     std::string out_text;
     std::string out_reasoning;
     std::vector<ParsedToolCall> out_tools;
@@ -816,7 +817,9 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req, const std::s
         ~WatchGuard() { srv->unwatch_disconnect(fd); }
     } wguard{this, fd};
 
-    StreamParser parser(target_eng->dialect(), allow_thinking, allow_tools);
+    StreamParser parser(target_eng->dialect(), allow_thinking, allow_tools,
+                        is_chat ? std::optional<bool>(prompt_ends_in_thinking(target_eng->dialect(), prompt))
+                                : std::optional<bool>(false));
     int64_t reasoning_chars_seen = 0;
 
     if (stream) {

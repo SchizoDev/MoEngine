@@ -137,10 +137,33 @@ bool parse_chatml_tool_call(const std::string& inner, ParsedToolCall& out, std::
 
 }  // namespace
 
-StreamParser::StreamParser(DialectKind dialect, bool allow_thinking, bool allow_tools)
+bool prompt_ends_in_thinking(DialectKind dialect, std::string_view prompt) {
+    size_t end = prompt.size();
+    while (end > 0 && std::isspace(static_cast<unsigned char>(prompt[end - 1]))) --end;
+    const std::string_view tail = prompt.substr(0, end);
+    auto ends_with = [&](std::string_view suf) {
+        return tail.size() >= suf.size() && tail.compare(tail.size() - suf.size(), suf.size(), suf) == 0;
+    };
+    switch (dialect) {
+        case DialectKind::OpensourceXml:
+            return ends_with("<think:opensource>") || ends_with("<think>");
+        case DialectKind::InstBracket:
+            return ends_with("[THINK]");
+        case DialectKind::AddressedAtem:
+            return ends_with("to=self<|message|>");
+        case DialectKind::ChatML:
+        default:
+            return ends_with("<think>");
+    }
+}
+
+StreamParser::StreamParser(DialectKind dialect, bool allow_thinking, bool allow_tools,
+                           std::optional<bool> start_in_reasoning)
     : dialect_(dialect), allow_thinking_(allow_thinking), allow_tools_(allow_tools) {
-    if (dialect_ == DialectKind::OpensourceXml && allow_thinking_) {
-        // OpensourceXml generation prompt opens `<think:opensource>` before decoding begins.
+    if (start_in_reasoning.has_value()) {
+        if (*start_in_reasoning) state_ = 1;
+    } else if (dialect_ == DialectKind::OpensourceXml && allow_thinking_) {
+        // Legacy default when caller did not inspect rendered prompt: OpensourceXml opens `<think:opensource>`.
         state_ = 1;
     }
 }
@@ -207,7 +230,7 @@ void StreamParser::step_chatml(bool eof, std::vector<StreamEvent>& out) {
                 if (buf_[0] == '\n') buf_.erase(0, 1);
                 strip_leading_nl_ = false;
             }
-            const size_t p_think = allow_thinking_ ? buf_.find(kThinkOpen) : std::string::npos;
+            const size_t p_think = buf_.find(kThinkOpen);
             const size_t p_call = allow_tools_ ? buf_.find(kCallOpen) : std::string::npos;
             const size_t p_eos = buf_.find(kEos);
             const size_t pos = std::min({p_think, p_call, p_eos});
@@ -221,6 +244,7 @@ void StreamParser::step_chatml(bool eof, std::vector<StreamEvent>& out) {
                 if (pos == p_think) {
                     buf_.erase(0, pos + kThinkOpen.size());
                     state_ = 1;
+                    reasoning_started_ = true;
                 } else {
                     buf_.erase(0, pos + kCallOpen.size());
                     state_ = 2;
@@ -233,8 +257,7 @@ void StreamParser::step_chatml(bool eof, std::vector<StreamEvent>& out) {
                 buf_.clear();
                 return;
             }
-            std::vector<std::string_view> hold{kEos};
-            if (allow_thinking_) hold.push_back(kThinkOpen);
+            std::vector<std::string_view> hold{kEos, kThinkOpen};
             if (allow_tools_) hold.push_back(kCallOpen);
             const size_t keep = partial_marker_tail(buf_, hold);
             if (buf_.size() > keep) {
@@ -244,21 +267,41 @@ void StreamParser::step_chatml(bool eof, std::vector<StreamEvent>& out) {
             return;
         }
         if (state_ == 1) {
-            const size_t pos = buf_.find(kThinkClose);
+            if (!reasoning_started_) {
+                if (buf_.rfind(kThinkOpen, 0) == 0) {
+                    buf_.erase(0, kThinkOpen.size());
+                    reasoning_started_ = true;
+                    continue;
+                }
+                if (!eof && !buf_.empty() && kThinkOpen.rfind(buf_, 0) == 0) {
+                    return;
+                }
+                if (!buf_.empty()) reasoning_started_ = true;
+            }
+            const size_t p_close = buf_.find(kThinkClose);
+            const size_t p_eos1 = buf_.find(kEos);
+            const size_t pos = std::min(p_close, p_eos1);
             if (pos != std::string::npos) {
                 emit(StreamEvent::Kind::Reasoning, buf_.substr(0, pos));
+                if (pos == p_eos1) {
+                    buf_.clear();
+                    ended_ = true;
+                    state_ = 0;
+                    return;
+                }
                 buf_.erase(0, pos + kThinkClose.size());
                 strip_leading_nl_ = true;
                 state_ = 0;
                 continue;
             }
             if (eof) {
+                strip_eos_tail(buf_);
                 emit(StreamEvent::Kind::Reasoning, buf_);
                 buf_.clear();
                 state_ = 0;
                 return;
             }
-            const size_t keep = partial_marker_tail(buf_, {kThinkClose});
+            const size_t keep = partial_marker_tail(buf_, {kThinkClose, kEos});
             if (buf_.size() > keep) {
                 emit(StreamEvent::Kind::Reasoning, buf_.substr(0, buf_.size() - keep));
                 buf_.erase(0, buf_.size() - keep);
@@ -364,7 +407,7 @@ void StreamParser::step_inst_bracket(bool eof, std::vector<StreamEvent>& out) {
                 if (buf_[0] == '\n') buf_.erase(0, 1);
                 strip_leading_nl_ = false;
             }
-            const size_t p_think = allow_thinking_ ? buf_.find(kThinkOpen) : std::string::npos;
+            const size_t p_think = buf_.find(kThinkOpen);
             const size_t p_call = allow_tools_ ? buf_.find(kCallOpen) : std::string::npos;
             const size_t p_eos = buf_.find(kEos);
             const size_t pos = std::min({p_think, p_call, p_eos});
@@ -378,6 +421,7 @@ void StreamParser::step_inst_bracket(bool eof, std::vector<StreamEvent>& out) {
                 if (pos == p_think) {
                     buf_.erase(0, pos + kThinkOpen.size());
                     state_ = 1;
+                    reasoning_started_ = true;
                 } else {
                     buf_.erase(0, pos + kCallOpen.size());
                     state_ = 2;
@@ -390,8 +434,7 @@ void StreamParser::step_inst_bracket(bool eof, std::vector<StreamEvent>& out) {
                 buf_.clear();
                 return;
             }
-            std::vector<std::string_view> hold{kEos};
-            if (allow_thinking_) hold.push_back(kThinkOpen);
+            std::vector<std::string_view> hold{kEos, kThinkOpen};
             if (allow_tools_) hold.push_back(kCallOpen);
             const size_t keep = partial_marker_tail(buf_, hold);
             if (buf_.size() > keep) {
@@ -401,20 +444,41 @@ void StreamParser::step_inst_bracket(bool eof, std::vector<StreamEvent>& out) {
             return;
         }
         if (state_ == 1) {
-            const size_t pos = buf_.find(kThinkClose);
+            if (!reasoning_started_) {
+                if (buf_.rfind(kThinkOpen, 0) == 0) {
+                    buf_.erase(0, kThinkOpen.size());
+                    reasoning_started_ = true;
+                    continue;
+                }
+                if (!eof && !buf_.empty() && kThinkOpen.rfind(buf_, 0) == 0) {
+                    return;
+                }
+                if (!buf_.empty()) reasoning_started_ = true;
+            }
+            const size_t p_close = buf_.find(kThinkClose);
+            const size_t p_eos1 = buf_.find(kEos);
+            const size_t pos = std::min(p_close, p_eos1);
             if (pos != std::string::npos) {
                 emit(StreamEvent::Kind::Reasoning, buf_.substr(0, pos));
+                if (pos == p_eos1) {
+                    buf_.clear();
+                    ended_ = true;
+                    state_ = 0;
+                    return;
+                }
                 buf_.erase(0, pos + kThinkClose.size());
+                strip_leading_nl_ = true;
                 state_ = 0;
                 continue;
             }
             if (eof) {
+                strip_eos_tail(buf_);
                 emit(StreamEvent::Kind::Reasoning, buf_);
                 buf_.clear();
                 state_ = 0;
                 return;
             }
-            const size_t keep = partial_marker_tail(buf_, {kThinkClose});
+            const size_t keep = partial_marker_tail(buf_, {kThinkClose, kEos});
             if (buf_.size() > keep) {
                 emit(StreamEvent::Kind::Reasoning, buf_.substr(0, buf_.size() - keep));
                 buf_.erase(0, buf_.size() - keep);
@@ -481,13 +545,22 @@ void StreamParser::step_addressed_atem(bool eof, std::vector<StreamEvent>& out) 
             }
             if (msg != std::string::npos) {
                 std::string head = trim_copy(std::string_view(buf_).substr(0, msg));
-                while (head.rfind(kStartAsst, 0) == 0) {
-                    head = trim_copy(std::string_view(head).substr(kStartAsst.size()));
+                for (;;) {
+                    if (head.rfind(kStartAsst, 0) == 0) {
+                        head = trim_copy(std::string_view(head).substr(kStartAsst.size()));
+                    } else if (head.rfind(kStart, 0) == 0) {
+                        head = trim_copy(std::string_view(head).substr(kStart.size()));
+                    } else if (head.rfind("assistant", 0) == 0 &&
+                               (head.size() == 9 || std::isspace(static_cast<unsigned char>(head[9])))) {
+                        head = trim_copy(std::string_view(head).substr(9));
+                    } else {
+                        break;
+                    }
                 }
                 buf_.erase(0, msg + kMsg.size());
                 if (head.rfind("to=", 0) == 0) {
                     const std::string recip = trim_copy(std::string_view(head).substr(3));
-                    if (recip == "self" && allow_thinking_) state_ = 1;
+                    if (recip == "self") state_ = 1;
                     else if (recip == "user" || recip == "commentary" || !allow_tools_) state_ = 2;
                     else state_ = 3;
                 } else {
@@ -503,10 +576,18 @@ void StreamParser::step_addressed_atem(bool eof, std::vector<StreamEvent>& out) 
                 buf_.clear();
                 return;
             }
-            // If buffer does not look like a header prefix (`to=` or `<|start|>`), treat as plain content fallback.
+            // If buffer does not look like a header prefix (`to=`, `assistant to=`, or `<|start|>`), treat as plain content fallback.
             const std::string tr = trim_copy(buf_);
+            static constexpr std::string_view kAsst = "assistant";
+            bool looks_like_asst_hdr = (kAsst.rfind(tr, 0) == 0);
+            if (!looks_like_asst_hdr && tr.rfind(kAsst, 0) == 0 &&
+                (tr.size() == kAsst.size() || std::isspace(static_cast<unsigned char>(tr[kAsst.size()])))) {
+                const std::string after = trim_copy(std::string_view(tr).substr(kAsst.size()));
+                looks_like_asst_hdr =
+                    after.empty() || after.rfind("to=", 0) == 0 || std::string_view("to=").rfind(after, 0) == 0;
+            }
             if (!tr.empty() && tr[0] != '<' && tr.rfind("to=", 0) != 0 &&
-                std::string_view("to=").rfind(tr, 0) != 0 && kStart.rfind(tr, 0) != 0) {
+                std::string_view("to=").rfind(tr, 0) != 0 && kStart.rfind(tr, 0) != 0 && !looks_like_asst_hdr) {
                 state_ = 2;
                 continue;
             }
@@ -590,8 +671,8 @@ void StreamParser::step_opensource_xml(bool eof, std::vector<StreamEvent>& out) 
                 if (buf_[0] == '\n') buf_.erase(0, 1);
                 strip_leading_nl_ = false;
             }
-            const size_t p_to = allow_thinking_ ? buf_.find(kThinkOpen) : std::string::npos;
-            const size_t p_tp = allow_thinking_ ? buf_.find(kThinkPlainOpen) : std::string::npos;
+            const size_t p_to = buf_.find(kThinkOpen);
+            const size_t p_tp = buf_.find(kThinkPlainOpen);
             const size_t p_cs = allow_tools_ ? buf_.find(kCallsOpen) : std::string::npos;
             const size_t p_c1 = allow_tools_ ? buf_.find(kCallOpen) : std::string::npos;
             const size_t p_he = buf_.find(kHyEnd);
@@ -625,11 +706,7 @@ void StreamParser::step_opensource_xml(bool eof, std::vector<StreamEvent>& out) 
                 buf_.clear();
                 return;
             }
-            std::vector<std::string_view> hold{kHyEnd};
-            if (allow_thinking_) {
-                hold.push_back(kThinkOpen);
-                hold.push_back(kThinkPlainOpen);
-            }
+            std::vector<std::string_view> hold{kHyEnd, kThinkOpen, kThinkPlainOpen};
             if (allow_tools_) {
                 hold.push_back(kCallsOpen);
                 hold.push_back(kCallOpen);

@@ -1489,6 +1489,94 @@ void test_real_hardware_config_and_dialect_parity() {
         CHECK(c == "Final 42", "opensource_xml content mismatch: '%s'", c.c_str());
     }
 
+    // 4. Issue #1 regressions: thinking must never leak into content across all 4 dialects.
+    {
+        auto parse_1byte = [](StreamParser& sp, const std::string& raw, std::string& r, std::string& c,
+                              std::vector<ParsedToolCall>& t) {
+            r.clear();
+            c.clear();
+            t.clear();
+            std::vector<StreamEvent> evs;
+            for (size_t i = 0; i < raw.size(); ++i) {
+                evs.clear();
+                sp.feed(raw.substr(i, 1), evs);
+                for (auto& ev : evs) {
+                    if (ev.kind == StreamEvent::Kind::Reasoning) r += ev.text;
+                    else if (ev.kind == StreamEvent::Kind::Content) c += ev.text;
+                    else if (ev.kind == StreamEvent::Kind::ToolCall) t.push_back(std::move(ev.tool_call));
+                }
+            }
+            evs.clear();
+            sp.finish(evs);
+            for (auto& ev : evs) {
+                if (ev.kind == StreamEvent::Kind::Reasoning) r += ev.text;
+                else if (ev.kind == StreamEvent::Kind::Content) c += ev.text;
+                else if (ev.kind == StreamEvent::Kind::ToolCall) t.push_back(std::move(ev.tool_call));
+            }
+        };
+
+        // 4a. AddressedAtem (Muse Glimmer) with allow_thinking=false (with and without tools) must keep to=self in Reasoning.
+        for (bool tools_on : {false, true}) {
+            StreamParser sp(DialectKind::AddressedAtem, /*allow_thinking=*/false, tools_on, false);
+            std::string r, c;
+            std::vector<ParsedToolCall> t;
+            parse_1byte(sp,
+                        " to=self<|message|>private thought<|eom|><|start|>assistant to=user<|message|>391<|eot|>",
+                        r, c, t);
+            CHECK(r == "private thought", "addressed_atem allow_thinking=false tools=%d reasoning: '%s'", (int) tools_on, r.c_str());
+            CHECK(c == "391", "addressed_atem allow_thinking=false tools=%d content: '%s'", (int) tools_on, c.c_str());
+            CHECK(t.empty(), "addressed_atem allow_thinking=false tools=%d unexpected tools=%zu", (int) tools_on, t.size());
+        }
+
+        // 4b. AddressedAtem header without `<|start|>` (`assistant to=self<|message|>`) must not leak into content.
+        {
+            StreamParser sp(DialectKind::AddressedAtem, true, false, false);
+            std::string r, c;
+            std::vector<ParsedToolCall> t;
+            parse_1byte(sp, "assistant to=self<|message|>step 1<|eom|>assistant to=user<|message|>ok<|eot|>", r, c, t);
+            CHECK(r == "step 1" && c == "ok", "addressed_atem bare assistant header: r='%s' c='%s'", r.c_str(), c.c_str());
+        }
+
+        // 4c. InstBracket (NemoChonk) with allow_thinking=false still separates [THINK]...[/THINK] and strips leading newline.
+        {
+            StreamParser sp(DialectKind::InstBracket, /*allow_thinking=*/false, false, false);
+            std::string r, c;
+            std::vector<ParsedToolCall> t;
+            parse_1byte(sp, "[THINK]calc 17*23[/THINK]\n391</s>", r, c, t);
+            CHECK(r == "calc 17*23", "inst_bracket allow_thinking=false reasoning: '%s'", r.c_str());
+            CHECK(c == "391", "inst_bracket allow_thinking=false content: '%s'", c.c_str());
+        }
+
+        // 4d. ChatML / Qwen4 prompt ending in `<think>` starts in Reasoning and strips `</think>` cleanly.
+        {
+            const std::string q4_prompt = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>";
+            CHECK(prompt_ends_in_thinking(DialectKind::ChatML, q4_prompt), "prompt_ends_in_thinking detects ChatML <think>");
+            CHECK(!prompt_ends_in_thinking(DialectKind::ChatML, q4_prompt + "</think>\n"),
+                  "prompt_ends_in_thinking false for closed <think></think>");
+            StreamParser sp(DialectKind::ChatML, true, false, prompt_ends_in_thinking(DialectKind::ChatML, q4_prompt));
+            std::string r, c;
+            std::vector<ParsedToolCall> t;
+            parse_1byte(sp, "qwen4 thought</think>\n42<|im_end|>", r, c, t);
+            CHECK(r == "qwen4 thought", "chatml prompt-opened reasoning: '%s'", r.c_str());
+            CHECK(c == "42", "chatml prompt-opened content: '%s'", c.c_str());
+        }
+
+        // 4e. OpensourceXml (Hy4.1-flash) with closed `<think:opensource></think:opensource>` in prompt (no_think)
+        // must start in Content so the answer is not swallowed into reasoning_content.
+        {
+            const std::string hy_off = "<｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource></think:opensource>";
+            const std::string hy_on = "<｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource>";
+            CHECK(!prompt_ends_in_thinking(DialectKind::OpensourceXml, hy_off), "prompt_ends_in_thinking false for closed hy4 think");
+            CHECK(prompt_ends_in_thinking(DialectKind::OpensourceXml, hy_on), "prompt_ends_in_thinking true for open hy4 think");
+            StreamParser sp(DialectKind::OpensourceXml, true, false,
+                            prompt_ends_in_thinking(DialectKind::OpensourceXml, hy_off));
+            std::string r, c;
+            std::vector<ParsedToolCall> t;
+            parse_1byte(sp, "391<｜hy_end:opensource｜>", r, c, t);
+            CHECK(r.empty() && c == "391", "hy4 closed think prompt must emit content='391': r='%s' c='%s'", r.c_str(), c.c_str());
+        }
+    }
+
     std::printf("serve_cpp real-hardware config & dialect parity tests: PASS\n");
 }
 
