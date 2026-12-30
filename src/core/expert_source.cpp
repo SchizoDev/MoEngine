@@ -590,7 +590,10 @@ bool FileExpertSource::plan_cache_complement(
     }
 
     uint64_t lend_cap = std::numeric_limits<uint64_t>::max();   // the RAM the lend region and the spares may fill up to
-    const uint64_t lend_room = what_fits ? 0 : detail::budget_lend_room(budget_bytes, bytes + spare_bytes);
+    const uint64_t total_need = spare_bytes > std::numeric_limits<uint64_t>::max() - bytes
+                                    ? std::numeric_limits<uint64_t>::max()
+                                    : bytes + spare_bytes;
+    const uint64_t lend_room = what_fits ? 0 : detail::budget_lend_room(budget_bytes, total_need);
     if (lend_room > 0) {
         // the budget holds every expert of the complement and the free places for the adaptive swaps: none is left to
         // the files, and the prompt path's lend region is kept in what the budget has left (a budget that holds the
@@ -678,7 +681,7 @@ bool FileExpertSource::plan_cache_complement(
     }
 
     const uint64_t spare_at = bytes;
-    if (bytes == 0 || bytes + spare_bytes > budget) {   // no room: an evicted expert has nowhere to go
+    if (bytes == 0 || spare_bytes > budget || bytes > budget - spare_bytes) {   // no room: an evicted expert has nowhere to go
         if (spares_want_ > 0 && bytes > 0)
             moengine::log::warn("moengine", "FileExpertSource: the adaptive swaps have no free place: the %.2f GiB of experts "
                                         "leave no room in the RAM budget for the %.2f GiB of places",
@@ -1208,6 +1211,10 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err) {
         xstage_ = nullptr;
         xstage_cap_ = 0;
     }
+    if (n <= 0 || blob == 0 || (size_t) n > std::numeric_limits<size_t>::max() / (size_t) blob) {
+        err = "the exchange buffers size overflows size_t";
+        return false;
+    }
     const size_t total = (size_t) n * (size_t) blob;
     if (total > platform::ram_budget(nullptr, false)) {
         err = "the exchange buffers need " + std::to_string(total >> 20) + " MiB of RAM, which is not available";
@@ -1423,8 +1430,10 @@ bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
     if (complement_offsets_[index] >= complement_bytes_) return top_pinned_;
     if (!complement_pinned_ || complement_host_ == nullptr) return false;
     // a partial pin (CS-T): only the registered prefix
+    const uint64_t off = complement_offsets_[index];
+    const uint64_t lb = layer_blob_bytes_[(size_t) layer];
     return !complement_partial_ ||
-           complement_offsets_[index] + layer_blob_bytes_[(size_t) layer] <= complement_pin_limit_;
+           (lb <= complement_pin_limit_ && off <= complement_pin_limit_ - lb);
 }
 
 void FileExpertSource::repin_join() {
@@ -1516,7 +1525,8 @@ bool FileExpertSource::wake_ram(std::string& err) {
             const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
             if (idx >= complement_offsets_.size()) continue;
             const uint64_t off = complement_offsets_[idx];
-            if (off == kNoComplement || off >= complement_bytes_ || off + bytes <= complement_shed_from_) continue;
+            if (off == kNoComplement || off >= complement_bytes_ ||
+                (bytes <= complement_shed_from_ && off <= complement_shed_from_ - bytes)) continue;
             LoadItem it;
             it.file = load_file;
             it.off = file_off_ + layer_offsets_[(size_t) layer] + (uint64_t) expert * bytes;
@@ -1549,7 +1559,9 @@ void FileExpertSource::repin_start(int threads) {
         // the ranges end where a blob starts on a page boundary, about 1 GiB apart (a blob never spans two ranges,
         // so every copy from one stays a copy from registered memory); the last one ends where the load registered
         constexpr uint64_t kPage = 4096, kUnit = 1ull << 30, kHuge = 2ull << 20;
-        const uint64_t end = (complement_bytes_ + kHuge - 1) / kHuge * kHuge;
+        const uint64_t end = complement_bytes_ > std::numeric_limits<uint64_t>::max() - (kHuge - 1)
+                                 ? (complement_bytes_ / kHuge * kHuge)
+                                 : (complement_bytes_ + kHuge - 1) / kHuge * kHuge;
         std::vector<uint64_t> starts;
         for (uint64_t off : complement_offsets_)
             if (off != kNoComplement && off < complement_bytes_ && off % kPage == 0) starts.push_back(off);
@@ -1598,6 +1610,11 @@ bool FileExpertSource::repin_finish(std::string& err) {
     if (!pin_state_) { err = "the RAM copy was not registered again"; return false; }
     for (size_t i = 0; i + 1 < pin_units_.size(); ++i)
         if (pin_state_[i].load() != 1) {
+            for (size_t j = 0; j + 1 < pin_units_.size(); ++j)
+                if (pin_state_[j].load() == 1) {
+                    (void) cudaHostUnregister((uint8_t*) complement_arena_ + pin_units_[j]);
+                    pin_state_[j].store(0, std::memory_order_release);
+                }
             err = "the driver refused to register the RAM copy again";
             return false;
         }

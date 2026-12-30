@@ -114,14 +114,14 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     }
     one_each_ = one_each;
     auto slots_in = [&](uint64_t room, uint64_t left_free) {
-        return (int) std::min<uint64_t>(room > left_free ? (room - left_free) / one_each : 0, (uint64_t) n_expert_);
+        return (int) std::min<uint64_t>(one_each > 0 && room > left_free ? (room - left_free) / one_each : 0, (uint64_t) n_expert_);
     };
     if (!load_rank(err)) return false;
     const uint64_t asked_free = (uint64_t) s_.vram_reserve_mib << 20;
     int copies = slots_in(free_b, reserve.copies + asked_free);
     int main_homes = slots_in(free_b, reserve.homes + asked_free);
     start_floor_ = free_floor_ = asked_free;
-    if (s_.expert_cache > 0) {
+    if (s_.expert_cache > 0 && n_layers_ > 0) {
         cap_per_layer_ = s_.expert_cache / n_layers_;
         exact_per_layer_ = std::min<int64_t>(cap_per_layer_, n_expert_);   // honoured or refused (plan_ext), never trimmed
     }
@@ -155,13 +155,14 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     uint64_t avail = available();
     // places per layer above the reserve, less the spare each layer keeps, in `bytes` of RAM
     auto places_in = [&](uint64_t bytes) {
+        if (one_each_ram == 0) return (uint64_t) 0;
         const uint64_t places = core::ram_tier_room(bytes, tier_reserve, true) / one_each_ram;
         return places > 0 ? places - 1 : 0;
     };
     const bool ram_given = s_.resident_budget > 0 || s_.diag_tier_ram >= 0 || s_.experts_in_memory;
     auto ram_in = [&] {
         int slots = s_.experts_in_memory ? n_expert_ : (int) std::min<uint64_t>(places_in(avail), (uint64_t) n_expert_);
-        if (s_.resident_budget > 0)
+        if (s_.resident_budget > 0 && one_each_ram > 0)
             slots = std::min(slots, (int) std::min<uint64_t>(s_.resident_budget / one_each_ram, (uint64_t) n_expert_));
         if (s_.diag_tier_ram >= 0) slots = std::min(s_.diag_tier_ram, n_expert_);
         return slots;
@@ -170,13 +171,16 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // what the machine can give the tier whatever else runs: its RAM (or the container's) less the engine's own buffers.
     // The home-versus-copies choice reads this alone, so the cache state at start never moves it.
     const uint64_t machine = std::min(platform::total_physical_memory(), hm.cgroup_limit);
-    const uint64_t total = machine - std::min(machine, hm.available - hm.pinnable);   // less what a pin cannot take
+    const uint64_t unpinnable = hm.available > hm.pinnable ? hm.available - hm.pinnable : 0;
+    const uint64_t total = machine - std::min(machine, unpinnable);   // less what a pin cannot take
     // In --gpu-mode split each card's tier holds only n_layers_ of s_.profile_layers MoE layers, so one_each_ram is
     // that slice's size; share the machine's whole expert RAM room proportionally across the slices so split tiers do
     // not each claim the whole host RAM and falsely switch from VRAM homes to copies-only.
     const uint64_t model_host = std::max(host_bytes_, s_.host_cache_keep);
     const uint64_t whole_room = core::ram_tier_room(total > model_host ? total - model_host : 0, tier_reserve, true);
-    const uint64_t cap_places = core::policy::split_ram_share(whole_room, n_layers_, s_.profile_layers) / one_each_ram;
+    const uint64_t cap_places = one_each_ram > 0
+                                    ? core::policy::split_ram_share(whole_room, n_layers_, s_.profile_layers) / one_each_ram
+                                    : 0;
     // (a model that keeps its homes reads it as no room: plan_homes then homes all the card holds)
     const int ram_cap = ram_given ? -1 : s_.keep_homes ? 0 : (int) std::min<uint64_t>(cap_places > 0 ? cap_places - 1 : 0, 1u << 20);
     homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
@@ -807,6 +811,7 @@ const uint8_t* ExpertTier::blob_of(int layer, int e) const {
     const int32_t r = ram_idx_[(size_t) layer * n_expert_ + e];
     if (r >= 0) return ram_[(size_t) layer] + (size_t) r * el.blob_bytes;
     if (s_.experts_in_memory) return ram_[(size_t) layer] + (size_t) e * el.blob_bytes;
+    if (file_.data() == nullptr) return nullptr;
     return file_.data() + s_.range.offset + el.offset + (uint64_t) e * el.blob_bytes;
 }
 
@@ -849,8 +854,11 @@ void ExpertTier::land(int layer) {
             pending_[keep++] = p;
             continue;
         }
-        if (const cudaError_t ce = cudaEventSynchronize(events_[(size_t) p.event]); ce != cudaSuccess)
+        if (const cudaError_t ce = cudaEventSynchronize(events_[(size_t) p.event]); ce != cudaSuccess) {
             moengine::log::error(s_.area.c_str(), "tier land layer %d sync: %s", layer, cudaGetErrorString(ce));
+            free_events_.push_back(p.event);
+            continue;
+        }
         apply(p);
     }
     pending_.resize(keep);
@@ -872,8 +880,11 @@ void ExpertTier::land(int layer) {
 void ExpertTier::land_all() {
     issue(-1, kAllPieces);
     for (const Pending& p : pending_) {
-        if (const cudaError_t ce = cudaEventSynchronize(events_[(size_t) p.event]); ce != cudaSuccess)
+        if (const cudaError_t ce = cudaEventSynchronize(events_[(size_t) p.event]); ce != cudaSuccess) {
             moengine::log::error(s_.area.c_str(), "tier land_all layer %d sync: %s", p.layer, cudaGetErrorString(ce));
+            free_events_.push_back(p.event);
+            continue;
+        }
         apply(p);
     }
     pending_.clear();
@@ -1234,6 +1245,7 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     };
     if (home) {   // the home's bytes first: the stream keeps the order
         place = spare_[(size_t) layer];
+        if (place < 0) return -1;
         spare_[(size_t) layer] = -1;
     }
     const int ev = free_events_.back();
@@ -1524,7 +1536,10 @@ bool ExpertTier::recalled() const {
 
 void ExpertTier::restore(bool ranked_too) {
     if (recall_.empty()) recall_.resize((size_t) n_layers_);
-    cudaDeviceSynchronize();   // a slot arena opened or mapped again is zeroed off the copy stream: the copies go after it
+    if (const cudaError_t se = cudaDeviceSynchronize(); se != cudaSuccess) {   // a slot arena opened or mapped again is zeroed off the copy stream
+        moengine::log::error(s_.area.c_str(), "tier restore sync failed: %s", cudaGetErrorString(se));
+        return;
+    }
     const int64_t nb = base_slots(), promoted = promoted_;
     for (int l = 0; l < n_layers_; ++l) {
         const int64_t lo = base_lo_[(size_t) l], xlo = nb + (int64_t) l * ext_per_layer_;
@@ -1993,7 +2008,10 @@ void ExpertTier::grow() {
     busy_.resize((size_t) slot_total(), 0);
     moengine::log::info(s_.area.c_str(), "VRAM expert tier %lld of %d experts per layer (%lld beside the prompt workspaces)",
                  (long long) (per_layer_ + n), n_expert_, (long long) per_layer_);
-    cudaDeviceSynchronize();   // the arena's zeroing is not ordered against the copy stream
+    if (const cudaError_t se = cudaDeviceSynchronize(); se != cudaSuccess) {   // the arena's zeroing is not ordered against the copy stream
+        moengine::log::error(s_.area.c_str(), "tier expand sync failed: %s", cudaGetErrorString(se));
+        return;
+    }
     if (recalled()) {   // what a shrink or lend took off the card goes back first
         restore(true);
         return;

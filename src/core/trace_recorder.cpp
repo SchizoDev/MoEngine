@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include "moengine/platform/file.hpp"
 
 namespace moengine::core::trace {
 
@@ -286,11 +287,13 @@ void Recorder::write_dump(const std::string& reason, std::string& path, std::str
     path = dir_ + "/" + dump_name;
     const std::string tmp = path + ".tmp";
     {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f) { err = "cannot open " + tmp + " for writing"; return; }
-        f.write(json.data(), (std::streamsize) json.size());
-        f.close();
-        if (!f) {
+        std::FILE* f = std::fopen(tmp.c_str(), "wb");
+        if (f == nullptr) { err = "cannot open " + tmp + " for writing"; return; }
+        bool ok = (json.empty() || std::fwrite(json.data(), 1, json.size(), f) == json.size()) &&
+                  std::fflush(f) == 0;
+        if (ok) ok = moengine::platform::sync_fd(moengine::platform::file_fd(f));
+        ok = (std::fclose(f) == 0) && ok;
+        if (!ok) {
             err = "writing " + tmp + " failed";
             std::error_code e2;
             fs::remove(tmp, e2);

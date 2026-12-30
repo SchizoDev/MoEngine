@@ -309,7 +309,14 @@ bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus) {
     if (cpus.empty()) return false;
     cpu_set_t set;
     CPU_ZERO(&set);
-    for (int c : cpus) CPU_SET(c, &set);
+    int added = 0;
+    for (int c : cpus) {
+        if (c >= 0 && c < CPU_SETSIZE) {
+            CPU_SET(c, &set);
+            ++added;
+        }
+    }
+    if (added == 0) return false;
     return pthread_setaffinity_np(th.native_handle(), sizeof set, &set) == 0;
 }
 

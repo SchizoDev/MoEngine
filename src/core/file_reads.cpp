@@ -83,8 +83,10 @@ void FileReads::run() {
         cv_.wait(lk, [&] { return quit_ || ready_; });
         if (quit_) return;
         ready_ = false;
+        std::vector<Blob> local = std::move(batch_);
+        batch_.clear();
         lk.unlock();
-        const bool ok = direct_.is_open() ? read_direct(batch_) : read_buffered(batch_);
+        const bool ok = direct_.is_open() ? read_direct(local) : read_buffered(local);
         lk.lock();
         ok_ = ok;
         done_ = true;

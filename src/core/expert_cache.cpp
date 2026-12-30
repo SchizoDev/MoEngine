@@ -5,6 +5,7 @@
 
 #include <cuda_runtime.h>
 #include "moengine/core/vmm.hpp"
+#include "moengine/log.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -29,6 +30,10 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
     const uint64_t g = vmm::granularity();
     if (g == 0) {
         err = "ExpertCache: cannot read the driver's allocation granularity";
+        return false;
+    }
+    if (want > std::numeric_limits<uint64_t>::max() - (g - 1)) {
+        err = "ExpertCache: requested reservation overflows uint64_t";
         return false;
     }
     const uint64_t total = (want + g - 1) / g * g;
@@ -69,7 +74,12 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
 }
 
 void ExpertCache::release_segmented() {
-    if (base_ != nullptr) cudaDeviceSynchronize();
+    if (base_ != nullptr) {
+        if (const cudaError_t se = cudaDeviceSynchronize(); se != cudaSuccess) {
+            moengine::log::error("moengine", "ExpertCache::release_segmented sync failed: %s", cudaGetErrorString(se));
+            (void) cudaGetLastError();
+        }
+    }
     for (size_t i = 0; i < segs_.size(); ++i)
         if (segs_[i] != 0) vmm::unmap(base_ + seg_off_[i], (uint64_t) seg_size_[i], segs_[i]);
     if (base_ != nullptr && reserved_ > 0) vmm::release_range(base_, reserved_);
@@ -164,6 +174,10 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         return false;
     }
 
+    if (n_slots > 0 && (uint64_t) blob_bytes > std::numeric_limits<uint64_t>::max() / (uint64_t) n_slots) {
+        err = "ExpertCache: requested cache size overflows uint64_t";
+        return false;
+    }
     const uint64_t want = (uint64_t) n_slots * (uint64_t) blob_bytes;
 
     // ---- **THE ALLOCATION IS CHECKED AGAINST THE CARD, NOT AGAINST THE REQUEST.**
@@ -350,17 +364,20 @@ int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
     }
     if (next_free_ >= slots_) return kNotResident;   // full: no eviction, deliberately - see the header
     residency_[at] = (int32_t) next_free_;
+    ++admitted_;
     return (int32_t) next_free_++;
 }
 
 uint8_t* ExpertCache::device_slot(int32_t slot) {
-    if (slot < 0 || slot >= slots_) return nullptr;
+    const int64_t bound = live_slots_ > 0 ? live_slots_ : slots_;
+    if (slot < 0 || slot >= bound || base_ == nullptr) return nullptr;
     if (!off_.empty()) return base_ + off_[(size_t) slot];
     return base_ + (size_t) slot * (size_t) blob_;
 }
 
 const uint8_t* ExpertCache::device_slot(int32_t slot) const {
-    if (slot < 0 || slot >= slots_) return nullptr;
+    const int64_t bound = live_slots_ > 0 ? live_slots_ : slots_;
+    if (slot < 0 || slot >= bound || base_ == nullptr) return nullptr;
     if (!off_.empty()) return base_ + off_[(size_t) slot];
     return base_ + (size_t) slot * (size_t) blob_;
 }

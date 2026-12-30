@@ -184,29 +184,31 @@ StreamStats stream_bandwidth(const uint8_t* src, uint64_t bytes, uint64_t chunk,
     uint8_t* dst = nullptr;
     cudaStream_t s{};
     if (cudaMalloc(&dst, (size_t) chunk) != cudaSuccess) {
+        (void) cudaGetLastError();
         moengine::log::error("moengine", "stream_bandwidth: cudaMalloc failed for %llu B", (unsigned long long) chunk);
         st.seconds = -1.0;
         return st;
     }
-    cudaStreamCreate(&s);
+    bool ok = cudaStreamCreate(&s) == cudaSuccess;
 
     // one untimed pass so the first transfer's page-fault and setup cost is not in the measurement
-    for (uint64_t off = 0; off + chunk <= bytes; off += chunk) {
-        cudaMemcpyAsync(dst, src + off, (size_t) chunk, cudaMemcpyHostToDevice, s);
+    for (uint64_t off = 0; ok && off + chunk <= bytes; off += chunk) {
+        ok = cudaMemcpyAsync(dst, src + off, (size_t) chunk, cudaMemcpyHostToDevice, s) == cudaSuccess;
     }
-    cudaStreamSynchronize(s);
+    ok = ok && cudaStreamSynchronize(s) == cudaSuccess;
 
     const auto t0 = std::chrono::steady_clock::now();
-    for (int it = 0; it < iters; ++it) {
-        for (uint64_t off = 0; off + chunk <= bytes; off += chunk) {
-            cudaMemcpyAsync(dst, src + off, (size_t) chunk, cudaMemcpyHostToDevice, s);
+    for (int it = 0; ok && it < iters; ++it) {
+        for (uint64_t off = 0; ok && off + chunk <= bytes; off += chunk) {
+            ok = cudaMemcpyAsync(dst, src + off, (size_t) chunk, cudaMemcpyHostToDevice, s) == cudaSuccess;
         }
     }
-    cudaStreamSynchronize(s);
-    st.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    ok = ok && cudaStreamSynchronize(s) == cudaSuccess;
+    st.seconds = ok ? std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() : -1.0;
+    if (!ok) (void) cudaGetLastError();
 
-    cudaStreamDestroy(s);
-    cudaFree(dst);
+    if (s) (void) cudaStreamDestroy(s);
+    (void) cudaFree(dst);
     return st;
 }
 
