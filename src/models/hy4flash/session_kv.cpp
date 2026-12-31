@@ -1,4 +1,5 @@
 // src/models/hy4flash/session_kv.cpp - Hy4Session KV arena sizing, trim, residency, and conversation snapshots.
+#include "core/kv_rollback.hpp"
 #include "models/hy4flash/session_internal.hpp"
 
 namespace moengine::models::hy4flash {
@@ -61,30 +62,34 @@ model::Result Hy4Session::ensure_kv_capacity(int64_t need_tokens) {
                 }
             }
         }
-        std::string err;
+        std::vector<core::KvGrowItem<core::ElasticArray>> items;
+        items.reserve(static_cast<size_t>(m.n_sparse_layers) * 2u);
         for (int si = 0; si < m.n_sparse_layers; ++si) {
-            if (!sparse_kv_[static_cast<size_t>(si)].ensure(need_kv_b, reserve, err, stream_)) {
-                if (model_.lend_vram_for_kv(sparse_kv_[static_cast<size_t>(si)].growth(need_kv_b) + (32ull << 20),
-                                            /*allow_below_min=*/true)) {
-                    err.clear();
-                    if (!sparse_kv_[static_cast<size_t>(si)].ensure(need_kv_b, reserve, err, stream_)) {
-                        return {model::Status::Refused, "hy4flash: KV grow failed: " + err};
-                    }
-                } else {
-                    return {model::Status::Refused, "hy4flash: KV grow failed: " + err};
-                }
+            items.push_back(core::make_kv_grow_item(sparse_kv_[static_cast<size_t>(si)], need_kv_b));
+            items.push_back(core::make_kv_grow_item(sparse_idx_k_[static_cast<size_t>(si)], need_idx_b));
+        }
+        // Note: pre-loop workspace trims (shared_scratch shrunk to kBaseScratch/kTightScratch, fetch_scratch_,
+        // prefill_stage_) remain at their safe low-water state until the next kv_trim(0); kv_backed_tokens_
+        // is updated only after every layer's KV and index arrays succeed.
+        std::string err;
+        auto ensure_with_lend = [&](core::ElasticArray& arr, uint64_t target_b, std::string& e) -> bool {
+            if (arr.ensure(target_b, reserve, e, stream_)) return true;
+            if (model_.lend_vram_for_kv(arr.growth(target_b) + (32ull << 20), /*allow_below_min=*/true)) {
+                e.clear();
+                return arr.ensure(target_b, reserve, e, stream_);
             }
-            if (!sparse_idx_k_[static_cast<size_t>(si)].ensure(need_idx_b, reserve, err, stream_)) {
-                if (model_.lend_vram_for_kv(sparse_idx_k_[static_cast<size_t>(si)].growth(need_idx_b) + (32ull << 20),
-                                            /*allow_below_min=*/true)) {
-                    err.clear();
-                    if (!sparse_idx_k_[static_cast<size_t>(si)].ensure(need_idx_b, reserve, err, stream_)) {
-                        return {model::Status::Refused, "hy4flash: KV grow failed: " + err};
-                    }
-                } else {
-                    return {model::Status::Refused, "hy4flash: KV grow failed: " + err};
-                }
+            return false;
+        };
+        auto before_trim = []() {};
+        auto after_trim = [&](bool any_unusable) {
+            if (any_unusable) {
+                moengine::log::warn("moengine hy4flash",
+                                    "KV grow rollback encountered an unusable VMM array; expert cache reclaim proceeding");
             }
+            model_.reclaim_vram_from_kv();
+        };
+        if (!core::ensure_all_or_rollback(items, ensure_with_lend, before_trim, after_trim, err)) {
+            return {model::Status::Refused, "hy4flash: KV grow failed: " + err};
         }
     }
     kv_backed_tokens_ = std::max(kv_backed_tokens_, need_tokens);

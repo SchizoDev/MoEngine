@@ -61,6 +61,12 @@ inline bool is_unimplemented_openai_family(std::string_view path) {
     return false;
 }
 
+inline bool is_busy_control_error(std::string_view err) {
+    return err.find("is busy") != std::string_view::npos ||
+           err.find("while requests are active") != std::string_view::npos ||
+           err.find("while requests are running") != std::string_view::npos;
+}
+
 inline int64_t unix_now_s() {
     return std::chrono::duration_cast<std::chrono::seconds>(
                std::chrono::system_clock::now().time_since_epoch())

@@ -1,5 +1,6 @@
 // src/models/inkling2/session_kv.cpp - InklingSession demand-paged VMM KV management (up to 1M max-model-len)
 // and RAM-only conversation caching (zero default SSD writes). Authored by Gemini (Antigravity).
+#include "core/kv_rollback.hpp"
 #include "models/inkling2/session_internal.hpp"
 
 namespace moengine::models::inkling2 {
@@ -50,40 +51,44 @@ model::Result InklingSession::ensure_kv_capacity(int64_t need_tokens) {
                 model_.lend_vram_for_kv(grow + reserve - free_b, /*allow_below_min=*/true);
             }
         }
-        std::string err;
+        std::vector<core::KvGrowItem<core::ElasticArray>> items;
+        items.reserve(static_cast<size_t>(m.n_full_visits) * 2u +
+                      (model_.dspark_enabled() ? static_cast<size_t>(model_.dspark().n_full_layers) * 2u : 0u));
         for (int i = 0; i < m.n_full_visits; ++i) {
-            for (core::ElasticArray* arr : {full_k_[static_cast<size_t>(i)].get(), full_v_[static_cast<size_t>(i)].get()}) {
-                if (!arr->ensure(need_b, reserve, err, stream_)) {
-                    if (model_.lend_vram_for_kv(arr->growth(need_b) + (32ull << 20), /*allow_below_min=*/true)) {
-                        err.clear();
-                        if (!arr->ensure(need_b, reserve, err, stream_)) {
-                            return {model::Status::Refused, "inkling2: KV grow failed: " + err};
-                        }
-                    } else {
-                        return {model::Status::Refused, "inkling2: KV grow failed: " + err};
-                    }
-                }
-            }
+            items.push_back(core::make_kv_grow_item(full_k_[static_cast<size_t>(i)], need_b));
+            items.push_back(core::make_kv_grow_item(full_v_[static_cast<size_t>(i)], need_b));
         }
         if (model_.dspark_enabled()) {
             const DsparkWeights& ds = model_.dspark();
             const uint64_t ds_need_b =
                 static_cast<uint64_t>(need_tokens) * static_cast<uint64_t>(ds.num_kv_heads * ds.head_dim) * 2ull;
             for (int i = 0; i < ds.n_full_layers; ++i) {
-                for (core::ElasticArray* arr :
-                     {dspark_full_k_[static_cast<size_t>(i)].get(), dspark_full_v_[static_cast<size_t>(i)].get()}) {
-                    if (!arr->ensure(ds_need_b, reserve, err, stream_)) {
-                        if (model_.lend_vram_for_kv(arr->growth(ds_need_b) + (32ull << 20), /*allow_below_min=*/true)) {
-                            err.clear();
-                            if (!arr->ensure(ds_need_b, reserve, err, stream_)) {
-                                return {model::Status::Refused, "inkling2: DSpark KV grow failed: " + err};
-                            }
-                        } else {
-                            return {model::Status::Refused, "inkling2: DSpark KV grow failed: " + err};
-                        }
-                    }
-                }
+                items.push_back(core::make_kv_grow_item(dspark_full_k_[static_cast<size_t>(i)], ds_need_b));
+                items.push_back(core::make_kv_grow_item(dspark_full_v_[static_cast<size_t>(i)], ds_need_b));
             }
+        }
+        std::string err;
+        auto ensure_with_lend = [&](core::ElasticArray& arr, uint64_t target_b, std::string& e) -> bool {
+            if (arr.ensure(target_b, reserve, e, stream_)) return true;
+            if (model_.lend_vram_for_kv(arr.growth(target_b) + (32ull << 20), /*allow_below_min=*/true)) {
+                e.clear();
+                return arr.ensure(target_b, reserve, e, stream_);
+            }
+            return false;
+        };
+        auto before_trim = [&]() {
+            drain_stream();
+            model_.invalidate_graphs();
+        };
+        auto after_trim = [&](bool any_unusable) {
+            if (any_unusable) {
+                moengine::log::warn("moengine inkling2",
+                                    "KV grow rollback encountered an unusable VMM array; regrowing expert caches");
+            }
+            model_.regrow_expert_caches();
+        };
+        if (!core::ensure_all_or_rollback(items, ensure_with_lend, before_trim, after_trim, err)) {
+            return {model::Status::Refused, "inkling2: KV grow failed: " + err};
         }
     }
     kv_backed_tokens_ = std::max(kv_backed_tokens_, need_tokens);

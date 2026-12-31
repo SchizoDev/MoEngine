@@ -316,8 +316,10 @@ void HttpServer::handle_sleep_wake(int fd, const HttpRequest& req, const std::st
     if (!ok) {
         const bool down = err.find("not running") != std::string::npos || err.find("disconnected") != std::string::npos;
         const bool nf = err.find("not found") != std::string::npos;
+        const bool busy = !nf && !down && is_busy_control_error(err);
         send_error(fd, nf ? 404 : (down ? 503 : 409), nf ? "Not Found" : (down ? "Service Unavailable" : "Conflict"),
-                   nf ? "not_found_error" : (down ? "server_error" : "conflict"), err, cors);
+                   nf ? "not_found_error" : (down ? "server_error" : "conflict"), err, cors,
+                   busy ? "Retry-After: 2\r\n" : "");
         return;
     }
     moengine::Json out = moengine::Json::make_object({
@@ -357,7 +359,7 @@ void HttpServer::handle_load_unload(int fd, const HttpRequest& req, const std::s
         if (!router_->load_model(target_model, err)) {
             push_log("load failed: " + err, "ctrl", "err");
             const bool nf = err.find("not found") != std::string::npos;
-            const bool busy = err.find("is busy") != std::string::npos;
+            const bool busy = is_busy_control_error(err);
             if (nf) {
                 send_error(fd, 404, "Not Found", "not_found_error", err, cors);
             } else if (busy) {
@@ -378,8 +380,10 @@ void HttpServer::handle_load_unload(int fd, const HttpRequest& req, const std::s
     if (!router_->unload_model(target_model, err)) {
         push_log("unload failed: " + err, "ctrl", "err");
         const bool nf = err.find("not found") != std::string::npos;
+        const bool busy = !nf && is_busy_control_error(err);
         send_error(fd, nf ? 404 : 409, nf ? "Not Found" : "Conflict",
-                   nf ? "not_found_error" : "conflict", err, cors);
+                   nf ? "not_found_error" : "conflict", err, cors,
+                   busy ? "Retry-After: 2\r\n" : "");
         return;
     }
     push_log("unloaded " + unl_name, "ctrl", "info");
