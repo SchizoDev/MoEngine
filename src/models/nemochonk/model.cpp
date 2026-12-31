@@ -407,6 +407,7 @@ NemochonkModel::~NemochonkModel() {
     }
     expert_cache_.set_drain_hook({});
     expert_cache_.free_device_table();
+    if (draft_head_screen_) cudaFree(draft_head_screen_);
     if (head_screen_) cudaFree(head_screen_);
     if (weight_dev_) cudaFree(weight_dev_);
     if (tok_embeddings_host_) cudaFreeHost(tok_embeddings_host_);
@@ -1059,6 +1060,17 @@ model::Result NemochonkModel::plan(const model::LoadRequest& req, core::LoadPlan
                 return {model::Status::Error, "nemochonk: cudaMalloc failed for the draft head screen (" +
                                                    std::to_string(screen_bytes) + " B)"};
             }
+            // Also allocate a compact 33,280-row (30 MiB) 2-bit subset screen for MTP drafting (Tekken tokens 0..33279
+            // are special tokens + top-32K BPE frequency merges; Speculative-only, 0 target KLD, 8x faster draft head).
+            if (mtp_enabled_ && meta_.vocab_size > 33280) {
+                draft_head_rows_ = 33280;
+                const size_t draft_bytes = moengine::kernels::mx_screen_bytes(meta_.dim, draft_head_rows_);
+                if (cudaMalloc(reinterpret_cast<void**>(&draft_head_screen_), draft_bytes) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    draft_head_screen_ = nullptr;
+                    draft_head_rows_ = 0;
+                }
+            }
         } else {
             moengine::log::warn("moengine nemochonk", "no mx_screen draft head for width %d; drafting uses the verbatim head",
                               meta_.dim);
@@ -1151,14 +1163,24 @@ model::Result NemochonkModel::attach(const model::LoadRequest& req,
         } else {
             moengine::kernels::mx_screen_pack(output_weight_.planes, meta_.dim, meta_.vocab_size, head_screen_, nullptr);
         }
+        if (draft_head_screen_ && draft_head_rows_ > 0) {
+            if (output_weight_.bf16) {
+                moengine::kernels::mx_screen_pack_bf16(output_weight_.bf16_weights(), meta_.dim, draft_head_rows_,
+                                                       draft_head_screen_, nullptr);
+            } else {
+                moengine::kernels::mx_screen_pack(output_weight_.planes, meta_.dim, draft_head_rows_,
+                                                  draft_head_screen_, nullptr);
+            }
+        }
         if (cudaDeviceSynchronize() != cudaSuccess) {  // sync-ok: one-time load screen pack
             (void) cudaGetLastError();
             return {model::Status::Error, "nemochonk: the draft head's 2-bit screen failed"};
         }
-        moengine::log::info("moengine nemochonk", "draft head screen: %s %d rows, %.1f MiB",
+        moengine::log::info("moengine nemochonk", "verify head screen: %s %d rows (%.1f MiB)%s",
                             output_weight_.bf16 ? "BF16" : "block-MXFP8", static_cast<int>(meta_.vocab_size),
                             static_cast<double>(moengine::kernels::mx_screen_bytes(meta_.dim, meta_.vocab_size)) /
-                                (1024.0 * 1024.0));
+                                (1024.0 * 1024.0),
+                            draft_head_screen_ ? "; MTP subset screen: 33280 rows (30.0 MiB)" : "");
     }
 
     if (dflash2_enabled_) {

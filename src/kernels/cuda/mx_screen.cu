@@ -153,6 +153,119 @@ __global__ void __launch_bounds__(128) mx_screen_score_f32_kernel(const uint4* _
     }
 }
 
+// Batched 2-bit screen scoring for B in [2..4] rows: reads the 240 MiB 2-bit screen ONCE across all B rows.
+// `x_f32` is B * N_IN floats (<= 48 KB, L1/L2 resident across all tiles); only xsum + warp reduction live in smem.
+template <int N_IN, int B>
+__global__ void __launch_bounds__(128) mx_screen_score_f32_batch_kernel(const uint4* __restrict__ wq,
+                                                                        const uint32_t* __restrict__ sc,
+                                                                        const float* __restrict__ x_f32, int n_rows,
+                                                                        int cand_stride, int part_stride,
+                                                                        float2* __restrict__ cand_all,
+                                                                        float2* __restrict__ part_all) {
+    constexpr int kNw4 = px::nw4(N_IN);
+    constexpr int NW = kNw4 / 4;
+    constexpr int NB = N_IN / 32;
+    __shared__ float s_xsum[B][NB];
+    __shared__ float s_red[B][4][32];
+    const int tile = (int) blockIdx.x;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const size_t base = ((size_t) tile * kNw4 + warp * NW) * 32 + lane;
+    uint4 w[NW];
+    uint32_t s[NW];
+#pragma unroll
+    for (int j = 0; j < NW; ++j) {
+        w[j] = __ldcs(wq + base + (size_t) j * 32);
+        s[j] = __ldcs(sc + base + (size_t) j * 32);
+    }
+    const int row = tile * 32 + lane;
+    pdl_wait();
+    if (tid < NB) {
+#pragma unroll
+        for (int b = 0; b < B; ++b) {
+            const float4* x4 = reinterpret_cast<const float4*>(x_f32 + (size_t) b * N_IN);
+            float sum = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float4 v = __ldg(x4 + tid * 8 + i);
+                sum += (v.x + v.y) + (v.z + v.w);
+            }
+            s_xsum[b][tid] = sum;
+        }
+    }
+    __syncthreads();
+    float acc[B];
+#pragma unroll
+    for (int b = 0; b < B; ++b) acc[b] = 0.0f;
+#pragma unroll
+    for (int j = 0; j < NW; ++j) {
+        const int w4 = warp * NW + j;
+        const uint32_t ww[4] = {w[j].x, w[j].y, w[j].z, w[j].w};
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int g = 2 * w4 + h;
+            const float sg = __half2float(__ushort_as_half((unsigned short) (h ? (s[j] >> 16) : (s[j] & 0xffff))));
+            float P[B];
+#pragma unroll
+            for (int b = 0; b < B; ++b) P[b] = 0.0f;
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                const uint32_t v = ww[2 * h + c];
+                const int idx0 = g * 8 + c * 4;
+#pragma unroll
+                for (int ii = 0; ii < 4; ++ii) {
+                    const uint32_t q = (v >> (2 * ii)) & 0x03030303u;
+                    const float q0 = (float) (q & 3u);
+                    const float q1 = (float) ((q >> 8) & 3u);
+                    const float q2 = (float) ((q >> 16) & 3u);
+                    const float q3 = (float) (q >> 24);
+#pragma unroll
+                    for (int b = 0; b < B; ++b) {
+                        const float4* x4 = reinterpret_cast<const float4*>(x_f32 + (size_t) b * N_IN);
+                        const float4 xf = __ldg(x4 + idx0 + ii);
+                        P[b] = fmaf(q0, xf.x, P[b]);
+                        P[b] = fmaf(q1, xf.y, P[b]);
+                        P[b] = fmaf(q2, xf.z, P[b]);
+                        P[b] = fmaf(q3, xf.w, P[b]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int b = 0; b < B; ++b) {
+                acc[b] = fmaf(sg, P[b] - 1.5f * s_xsum[b][g], acc[b]);
+            }
+        }
+    }
+#pragma unroll
+    for (int b = 0; b < B; ++b) s_red[b][warp][lane] = acc[b];
+    __syncthreads();
+    if (warp != 0) return;
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+        float v = s_red[b][0][lane] + s_red[b][1][lane] + s_red[b][2][lane] + s_red[b][3][lane];
+        if (row >= n_rows) v = __int_as_float(0xff800000);
+        float m = v;
+#pragma unroll
+        for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        float e = v > __int_as_float(0xff800000) ? expf(v - m) : 0.0f;
+#pragma unroll
+        for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(0xffffffffu, e, o);
+        if (lane == 0) part_all[(size_t) b * part_stride + tile] = make_float2(m, e);
+        float2* cand = cand_all + (size_t) b * cand_stride;
+        for (int k = 0; k < px::kPer; ++k) {
+            float bv = v;
+            int bi = lane;
+#pragma unroll
+            for (int o = 16; o; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            if (lane == 0) cand[tile * px::kPer + k] = make_float2(bv, __int_as_float(tile * 32 + bi));
+            if (lane == bi) v = __int_as_float(0xff800000);
+        }
+    }
+}
+
 constexpr int kCap = px::kMaxCand;   // 64: a multiple of 16
 
 struct Picked {   // the scratch past the tiles': the listed rows, their approximate and exact scores, their count
@@ -413,6 +526,103 @@ void mx_screen_top1_bf16(const void* screen, const void* head_bf16, const float*
     }
 #undef MX_TOP1_BF16
     check("mx_screen_top1_bf16");
+}
+
+namespace {
+template <int N_IN, int B, bool IS_BF16>
+void launch_top1_batch_impl(const uint4* wq, const uint32_t* sc, const void* head, const float* x_f32, int n_in,
+                            int64_t n_rows, void* scratch, int32_t* out_ids, cudaStream_t s) {
+    const int tiles = (int) px::tiles(n_rows);
+    const int cand_stride = tiles * px::kPer;
+    const int part_stride = tiles;
+    float2* cand_all = (float2*) scratch;
+    float2* part_all = cand_all + (size_t) B * cand_stride;
+    Picked* pk_all = (Picked*) ((char*) scratch + (size_t) B * (size_t) (cand_stride + part_stride) * sizeof(float2));
+    // Align pk_all to 16 bytes.
+    uintptr_t pka = (reinterpret_cast<uintptr_t>(pk_all) + 15u) & ~uintptr_t(15u);
+    pk_all = reinterpret_cast<Picked*>(pka);
+    launch_pdl(mx_screen_score_f32_batch_kernel<N_IN, B>, dim3((unsigned) tiles), dim3(128), 0, s, wq, sc, x_f32,
+               (int) n_rows, cand_stride, part_stride, cand_all, part_all);
+    for (int b = 0; b < B; ++b) {
+        float2* cand = cand_all + (size_t) b * cand_stride;
+        float2* part = part_all + (size_t) b * part_stride;
+        Picked* pk = pk_all + b;
+        const float* xb = x_f32 + (size_t) b * n_in;
+        launch_pdl(mx_screen_collect_kernel<false>, dim3(1), dim3(512), 0, s, tiles, (const float2*) cand, nullptr, pk,
+                   out_ids + b);
+        if constexpr (IS_BF16) {
+            launch_pdl(mx_screen_bf16_rows_kernel, dim3((unsigned) kCap), dim3(32), 0, s, (const uint16_t*) head, xb,
+                       n_in, pk->list, &pk->count, kCap, pk->ex);
+        } else {
+            launch_pdl(mx_screen_mxfp8_rows_kernel, dim3((unsigned) kCap), dim3(32), 0, s, (const uint8_t*) head, xb,
+                       n_in, pk->list, &pk->count, kCap, pk->ex);
+        }
+        launch_pdl(mx_screen_pick_kernel<false>, dim3(1), dim3(32), 0, s, tiles, (const float2*) part, nullptr, pk,
+                   out_ids + b, nullptr, nullptr);
+    }
+}
+}  // namespace
+
+void mx_screen_top1_batch(const void* screen, const void* head_mxfp8, const float* x_f32, int n_in, int64_t n_rows,
+                          int T, void* scratch, int32_t* out_ids, void* stream) {
+    if (T <= 0) return;
+    if (T == 1) {
+        mx_screen_top1(screen, head_mxfp8, x_f32, n_in, n_rows, nullptr, scratch, out_ids, nullptr, nullptr, stream);
+        return;
+    }
+    check_width(n_in, "mx_screen_top1_batch");
+    const cudaStream_t s = (cudaStream_t) stream;
+    const uint4* wq = (const uint4*) screen;
+    const uint32_t* sc = (const uint32_t*) px::scales(const_cast<void*>(screen), n_rows, n_in);
+#define MX_BATCH(N, B) launch_top1_batch_impl<N, B, false>(wq, sc, head_mxfp8, x_f32, n_in, n_rows, scratch, out_ids, s)
+    if (n_in == 3072) {
+        if (T == 2) MX_BATCH(3072, 2);
+        else if (T == 3) MX_BATCH(3072, 3);
+        else if (T == 4) MX_BATCH(3072, 4);
+        else {
+            for (int t = 0; t < T; ++t)
+                mx_screen_top1(screen, head_mxfp8, x_f32 + (size_t) t * n_in, n_in, n_rows, nullptr, scratch,
+                               out_ids + t, nullptr, nullptr, stream);
+        }
+    } else {
+        for (int t = 0; t < T; ++t)
+            mx_screen_top1(screen, head_mxfp8, x_f32 + (size_t) t * n_in, n_in, n_rows, nullptr, scratch, out_ids + t,
+                           nullptr, nullptr, stream);
+    }
+#undef MX_BATCH
+    check("mx_screen_top1_batch");
+}
+
+void mx_screen_top1_bf16_batch(const void* screen, const void* head_bf16, const float* x_f32, int n_in,
+                               int64_t n_rows, int T, void* scratch, int32_t* out_ids, void* stream) {
+    if (T <= 0) return;
+    if (T == 1) {
+        mx_screen_top1_bf16(screen, head_bf16, x_f32, n_in, n_rows, nullptr, scratch, out_ids, nullptr, nullptr,
+                            stream);
+        return;
+    }
+    check_width(n_in, "mx_screen_top1_bf16_batch");
+    const cudaStream_t s = (cudaStream_t) stream;
+    const uint4* wq = (const uint4*) screen;
+    const uint32_t* sc = (const uint32_t*) px::scales(const_cast<void*>(screen), n_rows, n_in);
+#define MX_BATCH_BF16(N, B)                                                                                            \
+    launch_top1_batch_impl<N, B, true>(wq, sc, head_bf16, x_f32, n_in, n_rows, scratch, out_ids, s)
+    if (n_in == 3072) {
+        if (T == 2) MX_BATCH_BF16(3072, 2);
+        else if (T == 3) MX_BATCH_BF16(3072, 3);
+        else if (T == 4) MX_BATCH_BF16(3072, 4);
+        else {
+            for (int t = 0; t < T; ++t)
+                mx_screen_top1_bf16(screen, head_bf16, x_f32 + (size_t) t * n_in, n_in, n_rows, nullptr, scratch,
+                                    out_ids + t, nullptr, nullptr, stream);
+        }
+    } else {
+        for (int t = 0; t < T; ++t)
+            mx_screen_top1_bf16(screen, head_bf16, x_f32 + (size_t) t * n_in, n_in, n_rows, nullptr, scratch,
+                                out_ids + t, nullptr, nullptr, stream);
+    }
+#undef MX_BATCH_BF16
+    check("mx_screen_top1_bf16_batch");
 }
 
 }  // namespace moengine::kernels

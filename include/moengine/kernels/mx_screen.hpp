@@ -32,5 +32,11 @@ void mx_screen_top1(const void* screen, const void* head_mxfp8, const float* x_f
 void mx_screen_top1_bf16(const void* screen, const void* head_bf16, const float* x_f32, int n_in,
                          int64_t n_rows, const int32_t* map, void* scratch, int32_t* out_id, float* out_prob,
                          float* out_logprob, void* stream);
+/// Batched greedy argmax for T in [1..4] rows: reads the 2-bit screen ONCE across all T rows, then rescores each
+/// row's candidates against the exact head weights. `scratch` must hold T * mx_screen_scratch_bytes(n_rows) bytes.
+void mx_screen_top1_batch(const void* screen, const void* head_mxfp8, const float* x_f32, int n_in, int64_t n_rows,
+                          int T, void* scratch, int32_t* out_ids, void* stream);
+void mx_screen_top1_bf16_batch(const void* screen, const void* head_bf16, const float* x_f32, int n_in,
+                               int64_t n_rows, int T, void* scratch, int32_t* out_ids, void* stream);
 
 }  // namespace moengine::kernels

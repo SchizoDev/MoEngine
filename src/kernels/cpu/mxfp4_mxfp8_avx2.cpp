@@ -125,6 +125,10 @@ void mxfp4_mxfp8_deq_rows_avx2(const uint8_t* w_base, size_t w_row_bytes, int n_
                 for (int i = nb; i < 32; ++i) acc[i] = _mm_setzero_ps();
             }
             for (int b = 0; b < nb; ++b) {
+                if (xs0 && xs0[b] == 0.0f) {
+                    if (nb <= 32) acc[b] = _mm_setzero_ps();
+                    continue;
+                }
                 const size_t boff = static_cast<size_t>(b) * 17;
                 if (b + 4 < nb) {
                     const size_t poff = static_cast<size_t>(b + 4) * 17;
@@ -184,6 +188,21 @@ void mxfp4_mxfp8_deq_rows_avx2(const uint8_t* w_base, size_t w_row_bytes, int n_
                     for (int i = i0; i < 32; ++i) acc[t][i] = _mm_setzero_ps();
                 }
                 for (int b = 0; b < nb; ++b) {
+                    if (x_scale_ptrs) {
+                        bool any_nz = false;
+                        for (int t = 0; t < jn; ++t) {
+                            if (x_scale_ptrs[j0 + t][b] != 0.0f) {
+                                any_nz = true;
+                                break;
+                            }
+                        }
+                        if (!any_nz) {
+                            if (nb <= 32) {
+                                for (int t = 0; t < jn; ++t) acc[t][b] = _mm_setzero_ps();
+                            }
+                            continue;
+                        }
+                    }
                     const size_t boff = static_cast<size_t>(b) * 17;
                     if (b + 4 < nb) {
                         const size_t poff = static_cast<size_t>(b + 4) * 17;
@@ -208,6 +227,10 @@ void mxfp4_mxfp8_deq_rows_avx2(const uint8_t* w_base, size_t w_row_bytes, int n_
                         vhalf);
                     const int lane = b & 31;
                     for (int t = 0; t < jn; ++t) {
+                        if (x_scale_ptrs && x_scale_ptrs[j0 + t][b] == 0.0f) {
+                            if (nb <= 32) acc[t][b] = _mm_setzero_ps();
+                            continue;
+                        }
                         const float* xd = x_deq_ptrs[j0 + t] + static_cast<size_t>(b) * 32;
                         const __m256 x0 = _mm256_loadu_ps(xd);
                         const __m256 x1 = _mm256_loadu_ps(xd + 8);

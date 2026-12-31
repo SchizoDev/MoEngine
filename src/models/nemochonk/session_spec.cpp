@@ -91,7 +91,8 @@ void NemochonkSession::settle_dflash2_pending(int kept_n) {
 
 bool NemochonkSession::mtp_screen_head(const float* h_out, int32_t* out_id, float* out_lp) {
     const auto& m = model_.meta();
-    const uint8_t* screen = model_.head_screen();
+    const uint8_t* screen = model_.draft_head_screen();
+    const int64_t screen_rows = model_.draft_head_rows();
     if (screen == nullptr || d_mx_screen_scratch_ == nullptr) {
         if (!screen_fallback_warned_) {
             screen_fallback_warned_ = true;
@@ -103,10 +104,10 @@ bool NemochonkSession::mtp_screen_head(const float* h_out, int32_t* out_id, floa
     }
     if (model_.output_weight().bf16) {
         moengine::kernels::mx_screen_top1_bf16(screen, model_.output_weight().bf16_weights(), h_out,
-                                               m.dim, m.vocab_size, nullptr, d_mx_screen_scratch_, out_id, nullptr,
+                                               m.dim, screen_rows, nullptr, d_mx_screen_scratch_, out_id, nullptr,
                                                out_lp, stream_);
     } else {
-        moengine::kernels::mx_screen_top1(screen, model_.output_weight().planes, h_out, m.dim, m.vocab_size,
+        moengine::kernels::mx_screen_top1(screen, model_.output_weight().planes, h_out, m.dim, screen_rows,
                                           nullptr, d_mx_screen_scratch_, out_id, nullptr, out_lp, stream_);
     }
     return true;

@@ -681,7 +681,8 @@ model::Result NemochonkSession::init(NemochonkSession* shared_owner) {
             ok = ok && dev_alloc(d_tap_tmp_, static_cast<size_t>(Dflash2Drafter::kTapRows) * m.dim);
         }
         if (model_.head_screen() != nullptr) {
-            const size_t screen_scratch = moengine::kernels::mx_screen_scratch_bytes(m.vocab_size);
+            // 4x scratch supports batched 2-bit verify-head screening for T in [1..4] in one screen read.
+            const size_t screen_scratch = 4u * moengine::kernels::mx_screen_scratch_bytes(m.vocab_size);
             ok = ok && (cudaMalloc(reinterpret_cast<void**>(&d_mx_screen_scratch_), screen_scratch) == cudaSuccess);
         }
 

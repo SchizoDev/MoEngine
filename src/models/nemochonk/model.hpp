@@ -163,6 +163,8 @@ public:
     const uint16_t* tok_embeddings_device() const { return tok_embeddings_device_; }
     const DenseMatrix& output_weight() const { return output_weight_; }
     const uint8_t* head_screen() const { return head_screen_; }
+    const uint8_t* draft_head_screen() const { return draft_head_screen_ ? draft_head_screen_ : head_screen_; }
+    int64_t draft_head_rows() const { return draft_head_screen_ ? draft_head_rows_ : meta_.vocab_size; }
     float* final_norm() const { return final_norm_; }
     float* final_read_logit() const { return final_read_logit_; }
     const uint8_t* host_expert_arena() const { return host_expert_arena_; }
@@ -251,7 +253,9 @@ private:
 
     void* weight_dev_ = nullptr;
     uint64_t weight_bytes_ = 0;
-    uint8_t* head_screen_ = nullptr;   // 2-bit copy of the MXFP8 output head for MTP drafting (mx_screen)
+    uint8_t* head_screen_ = nullptr;        // 2-bit copy of full 262K output head (mx_screen)
+    uint8_t* draft_head_screen_ = nullptr;  // 2-bit copy of top-33K frequency-ranked subset for MTP drafting
+    int64_t draft_head_rows_ = 0;
 
     uint16_t* tok_embeddings_host_ = nullptr;
     uint64_t tok_embeddings_host_bytes_ = 0;

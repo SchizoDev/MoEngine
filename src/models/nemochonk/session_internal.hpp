@@ -230,9 +230,15 @@ inline void quantize_f32_to_mxfp8_deq_cpu(const float* src, int cols, float* dst
             const float a = std::fabs(p[i]);
             if (a > amax) amax = a;
         }
+        if (amax == 0.0f) {
+            dst_scales[b] = 0.0f;
+            float* d = dst_deq + static_cast<size_t>(b) * 32;
+            std::memset(d, 0, 32 * sizeof(float));
+            continue;
+        }
         uint8_t sb = 0u;
         float inv = 0.0f;
-        if (amax > 0.0f) {
+        {
             const float ratio = amax * (1.0f / 448.0f);
             uint32_t bits = 0;
             std::memcpy(&bits, &ratio, sizeof(bits));
@@ -492,9 +498,7 @@ private:
                             for (int r = 0; r < ff_dim_; ++r) {
                                 float v = hr[r];
                                 if (v > 0.0f) {
-                                    float c = static_cast<float>(static_cast<double>(clamp_s_) *
-                                                                 std::tanh(static_cast<double>(v) *
-                                                                           static_cast<double>(inv_clamp_)));
+                                    const float c = clamp_s_ * std::tanh(v * inv_clamp_);
                                     hr[r] = c * c;
                                 } else {
                                     hr[r] = 0.0f;
@@ -560,9 +564,7 @@ private:
                         for (int k = 0; k < nr; ++k) {
                             float v = hr[k];
                             if (v > 0.0f) {
-                                float c = static_cast<float>(static_cast<double>(clamp_s_) *
-                                                             std::tanh(static_cast<double>(v) *
-                                                                       static_cast<double>(inv_clamp_)));
+                                const float c = clamp_s_ * std::tanh(v * inv_clamp_);
                                 hr[k] = c * c;
                             } else {
                                 hr[k] = 0.0f;

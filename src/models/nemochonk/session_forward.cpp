@@ -1578,22 +1578,18 @@ model::Result NemochonkSession::decode_window(const model::DecodeRequest& r) {
             d_hist = d_history_;
             hist_len = r.history_len;
         }
-        const int max_screen_T = model_.output_weight().bf16 ? 4 : 2;
         const bool use_verify_screen = use_doorbell && r.logits == nullptr && !sampled && sp.logit_bias == nullptr &&
                                        d_hist == nullptr && model_.head_screen() != nullptr &&
-                                       d_mx_screen_scratch_ != nullptr && r.n_tokens >= 1 && r.n_tokens <= max_screen_T;
+                                       d_mx_screen_scratch_ != nullptr && r.n_tokens >= 1 && r.n_tokens <= 4;
         if (use_verify_screen) {
-            for (int t = 0; t < r.n_tokens; ++t) {
-                const float* row_h = d_normed_ + static_cast<size_t>(t) * m.dim;
-                if (model_.output_weight().bf16) {
-                    moengine::kernels::mx_screen_top1_bf16(model_.head_screen(), model_.output_weight().bf16_weights(),
-                                                           row_h, m.dim, m.vocab_size, nullptr, d_mx_screen_scratch_,
-                                                           d_pick_ + t, nullptr, nullptr, stream_);
-                } else {
-                    moengine::kernels::mx_screen_top1(model_.head_screen(), model_.output_weight().planes,
-                                                      row_h, m.dim, m.vocab_size, nullptr, d_mx_screen_scratch_,
-                                                      d_pick_ + t, nullptr, nullptr, stream_);
-                }
+            if (model_.output_weight().bf16) {
+                moengine::kernels::mx_screen_top1_bf16_batch(model_.head_screen(), model_.output_weight().bf16_weights(),
+                                                             d_normed_, m.dim, m.vocab_size, r.n_tokens,
+                                                             d_mx_screen_scratch_, d_pick_, stream_);
+            } else {
+                moengine::kernels::mx_screen_top1_batch(model_.head_screen(), model_.output_weight().planes,
+                                                        d_normed_, m.dim, m.vocab_size, r.n_tokens,
+                                                        d_mx_screen_scratch_, d_pick_, stream_);
             }
             logits_deferred_ = true;
         } else {
