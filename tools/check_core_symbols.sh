@@ -26,7 +26,7 @@ if [[ -f "${build_dir}/CMakeCache.txt" ]]; then
   done
 fi
 
-forbidden_re='(ggml_|ggml::|exl3_|exl3::|basalt_pack|basalt_format_plugin_|moengine_format_plugin_|VirtualGguf|gguf_register_virtual|register_gguf_view)'
+forbidden_re='(ggml_|ggml::|exl3_|exl3::|basalt_pack|basalt_format_plugin_|moengine_format_plugin_|VirtualGguf|gguf_register_virtual|register_gguf_view|q8_1|block_q8_1|native_q8_1|dp4a|mmq)'
 core_libs=(
   libcore.a
   libmodel_file.a

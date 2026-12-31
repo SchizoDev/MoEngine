@@ -28,7 +28,7 @@ export const EXTRA_RULES = [
     id: "no-silent-onload-ptq",
     severity: "BLOCK",
     filePattern: /^src\/(?!.*(?:^|\/)tests?\/).*\.(cpp|hpp|cu|cuh)$/,
-    linePattern: /\b(encode_q6_k|q8_0_encode|Conv::Bf16ToQ8_0|Conv::Bf16ToQ4_0|DirectForm::Q6_K|nvfp4_quantize)\s*\(/,
+    linePattern: /(\b(encode_q6_k|q8_0_encode|Conv::Bf16ToQ8_0|Conv::Bf16ToQ4_0|nvfp4_quantize)\s*\(|\bDirectForm::Q(?:8_0|6_K)\b)/,
     reason: "On-load weight requantization violates Pillar 4 (Provider-Faithful).",
   },
   {
@@ -55,18 +55,18 @@ export const EXTRA_RULES = [
   {
     id: "no-kernel-device-sync",
     severity: "BLOCK",
-    filePattern: /^src\/kernels\/(?!.*(?:^|\/)tests?\/).*\.(cu|cuh|cpp|hpp)$/,
+    filePattern: /^src\/(?:kernels|models\/[^/]+\/kernels)\/(?!.*(?:^|\/)tests?\/).*\.(cu|cuh|cpp|hpp)$/,
     linePattern: /\bcudaDeviceSynchronize\s*\(/,
     allowLinePattern: /\/\/\s*sync-ok:/i,
-    reason: "cudaDeviceSynchronize() inside src/kernels/ stalls all streams and violates Pillar 7 (Hardware-Roofline Speed).",
+    reason: "cudaDeviceSynchronize() inside src/kernels/ or src/models/*/kernels/ stalls all streams and violates Pillar 7 (Hardware-Roofline Speed).",
   },
   {
     id: "no-hotpath-device-sync",
     severity: "WARN",
     filePattern: /^src\/(models|dense|prefill)\/(?!.*(?:^|\/)tests?\/).*\.(cu|cuh|cpp|hpp)$/,
-    linePattern: /\b(cudaDeviceSynchronize|cudaMemcpy)\s*\(/,
+    linePattern: /\b(cudaDeviceSynchronize|cudaStreamSynchronize|cudaMemcpy)\s*\(/,
     allowLinePattern: /\/\/\s*sync-ok:/i,
-    reason: "Synchronous cudaDeviceSynchronize()/cudaMemcpy() on model/prefill paths risks stalling decode/CUDA graphs (Pillar 7); use async stream ops or annotate '// sync-ok: <reason>' for init/teardown.",
+    reason: "Synchronous cudaDeviceSynchronize()/cudaStreamSynchronize()/cudaMemcpy() on model/prefill paths risks stalling decode/CUDA graphs (Pillar 7); use async stream ops or annotate '// sync-ok: <reason>' for init/teardown.",
   },
   {
     id: "no-engine-env-knobs",
@@ -114,6 +114,14 @@ export const EXTRA_RULES = [
     linePattern: /\b(ex2|rcp|div|lg2|sin|cos|sqrt|tanh)\.approx(\.ftz)?\b/,
     allowLinePattern: /\/\/\s*ptx-ok:/i,
     reason: "Inline fast-math PTX (*.approx.ftz) bypasses --use_fast_math removal (PR #86); use IEEE math or annotate '// ptx-ok: <reason>' with KLD proof.",
+  },
+  {
+    id: "no-legacy-qquant-in-models",
+    severity: "BLOCK",
+    filePattern: /^src\/(?:models|dense)\/(?!.*(?:^|\/)tests?\/).*\.(cu|cuh|cpp|hpp|cmake)$/,
+    linePattern: /\b(?:q8_1|block_q8_1|native_q8_1_bytes|native_quantize_q8_1|dp4a|__dp4a|iq_kernels|moe_fused_iq|s2_gemv_q8|q80_screen\w*)\b|\bmmq::/,
+    allowLinePattern: /\/\/\s*qquant-ok:/i,
+    reason: "Legacy GGML Q-quant / q8_1 / dp4a / mmq references in src/models/ or src/dense/ violate Pillar 4 (Provider-Faithful) & Pillar 7 (Hardware-Roofline Speed); use native BF16/FP8/MXFP8/NVFP4/MXFP4 kernels or annotate '// qquant-ok: <reason>' only for tracked legacy bridges.",
   },
 ];
 

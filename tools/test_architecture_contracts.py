@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -240,6 +242,46 @@ class DocumentationHygieneTests(unittest.TestCase):
                         broken.append(f"{p.relative_to(ROOT)}:{idx} -> {target}")
         self.assertEqual(over_limit, [], f"Docs over CONTRIBUTING.md 300-line cap: {over_limit}")
         self.assertEqual(broken, [], f"Broken internal markdown links: {broken}")
+
+
+
+class PillarGateContractTests(unittest.TestCase):
+    """Verifies tools/check_pillars.mjs blocks legacy Q-quant, DirectForm PTQ, and kernel/stream sync regressions."""
+
+    def _scan_js(self, file_path: str, line_text: str) -> str:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        js = (
+            "import { scanAddedLines } from './tools/check_pillars.mjs'; "
+            f"const res = scanAddedLines([{{ file: {json.dumps(file_path)}, lineNo: 1, text: {json.dumps(line_text)} }}]); "
+            "console.log(res.map(r => `${r.rule}:${r.severity}`).join(','));"
+        )
+        proc = subprocess.run([node, "--input-type=module", "-e", js], cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, f"node failed: {proc.stderr}")
+        return proc.stdout.strip()
+
+    def test_blocks_legacy_qquant_in_models_and_dense(self):
+        out = self._scan_js("src/models/hy4flash/model.cpp", "native_quantize_q8_1(x, xq, dim, T, s);")
+        self.assertIn("no-legacy-qquant-in-models:BLOCK", out)
+        out_mmq = self._scan_js("src/dense/forward.cpp", "prefill::mmq::run(ctx, s);")
+        self.assertIn("no-legacy-qquant-in-models:BLOCK", out_mmq)
+        out_ok = self._scan_js("src/models/hy4flash/model.cpp", "native_quantize_q8_1(x, xq, dim, T, s); // qquant-ok: test")
+        self.assertNotIn("no-legacy-qquant-in-models", out_ok)
+
+    def test_blocks_directform_q8_0_and_q6_k_without_parens(self):
+        out_q8 = self._scan_js("src/models/qwen4exp/load/direct_dense.cpp", "case DirectForm::Q8_0: break;")
+        self.assertIn("no-silent-onload-ptq:BLOCK", out_q8)
+        out_q6 = self._scan_js("src/models/qwen4exp/load/direct_dense.cpp", "if (f == DirectForm::Q6_K) return;")
+        self.assertIn("no-silent-onload-ptq:BLOCK", out_q6)
+
+    def test_blocks_device_sync_in_per_model_kernels(self):
+        out = self._scan_js("src/models/hy4flash/kernels/foo.cu", "cudaDeviceSynchronize();")
+        self.assertIn("no-kernel-device-sync:BLOCK", out)
+
+    def test_warns_on_stream_sync_in_model_hotpath(self):
+        out = self._scan_js("src/models/hy4flash/session.cpp", "cudaStreamSynchronize(stream_);")
+        self.assertIn("no-hotpath-device-sync:WARN", out)
 
 
 if __name__ == "__main__":
