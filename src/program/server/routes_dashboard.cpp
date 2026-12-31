@@ -1023,6 +1023,10 @@ void HttpServer::handle_static_asset(int fd, const HttpRequest&, const std::stri
     }
     std::error_code ec;
     const std::filesystem::path base = std::filesystem::weakly_canonical(cfg_.web_dir, ec);
+    if (ec) {
+        send_error(fd, 403, "Forbidden", "forbidden", "invalid web directory", cors);
+        return;
+    }
     const std::filesystem::path tgt = std::filesystem::weakly_canonical(base / rel_path, ec);
     const std::string base_s = base.string();
     const std::string tgt_s = tgt.string();
