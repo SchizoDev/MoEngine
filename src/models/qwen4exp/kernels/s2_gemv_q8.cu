@@ -89,7 +89,7 @@ void s2_gemv_q8(const uint8_t* act, const uint8_t* codes, const float* scales, f
         moengine::log::error("moengine", "s2_gemv_q8 launch: %s", cudaGetErrorString(e));
         std::exit(1);
     }
-    if (stream == nullptr) cudaDeviceSynchronize();
+    if (stream == nullptr) cudaDeviceSynchronize();  // sync-ok: synchronous null-stream test wrapper
 }
 
 }  // namespace moengine::kernels

@@ -61,10 +61,28 @@ target_link_libraries(spec_dflash2_host PUBLIC moengine_safetensors model_file p
 add_library(spec_dflash2 STATIC src/spec/dflash2.cpp)
 target_include_directories(spec_dflash2 PUBLIC include)
 target_link_libraries(spec_dflash2 PUBLIC spec_dflash2_host core kernels window_gemm ${_gpu_runtime_target} PRIVATE warnings)
-add_library(kernels_cpu STATIC src/kernels/cpu/expert.cpp src/kernels/cpu/pool.cpp
-            src/kernels/cpu/cpu_quota.cpp src/kernels/cpu/expert_layout.cpp src/kernels/cpu/q2_avx2.cpp
+find_package(Threads REQUIRED)
+
+# ---- kernels_cpu_native (Core, zero ggml_quants / q8_1 / q2_0 / IQ / K-quant symbols) ----
+add_library(kernels_cpu_native STATIC
+            src/kernels/cpu/pool.cpp
+            src/kernels/cpu/cpu_quota.cpp
+            src/kernels/cpu/expert_layout.cpp
+            src/kernels/cpu/native_expert.cpp
+            src/kernels/cpu/fp32_act_avx2.cpp
+            src/kernels/cpu/fp32_act_avx512.cpp
+            src/kernels/cpu/mxfp4_mxfp8_avx2.cpp
+            src/kernels/cpu/kq_avx1.cpp)
+target_include_directories(kernels_cpu_native PUBLIC include)
+target_link_libraries(kernels_cpu_native PUBLIC Threads::Threads platform)
+
+# ---- kernels_cpu_ggml (Legacy GGML/IQ/K-quant/Q2/EXL3 CPU backend) ----
+add_library(kernels_cpu_ggml STATIC
+            src/kernels/cpu/legacy_cpu_hooks.cpp
+            src/kernels/cpu/expert.cpp
+            src/kernels/cpu/q2_avx2.cpp
             src/kernels/cpu/q2_avx2_vnni.cpp)
-target_include_directories(kernels_cpu PUBLIC include)
+target_include_directories(kernels_cpu_ggml PUBLIC include)
 # only the kernel files get the AVX-512 / AVX2 flags; the pool and the probe run on any x86-64,
 # and the engine picks the kernels at run time (cpu_avx512_ok).
 # `-mavx512vnni` alone is not enough: VBMI is a separate feature bit.
@@ -73,8 +91,14 @@ set_source_files_properties(src/kernels/cpu/expert.cpp
 set_source_files_properties(src/kernels/cpu/q2_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
 # the same Q2_0 rows with the AVX-VNNI instructions, called only behind cpu_avxvnni_ok()
 set_source_files_properties(src/kernels/cpu/q2_avx2_vnni.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avxvnni_flags}")
-find_package(Threads REQUIRED)
-target_link_libraries(kernels_cpu PUBLIC Threads::Threads platform)
+target_link_libraries(kernels_cpu_ggml PUBLIC kernels_cpu_native Threads::Threads platform)
+
+add_library(kernels_cpu_ggml_init OBJECT src/kernels/cpu/legacy_cpu_hooks_init.cpp)
+target_include_directories(kernels_cpu_ggml_init PRIVATE include)
+
+add_library(kernels_cpu INTERFACE)
+target_link_libraries(kernels_cpu INTERFACE kernels_cpu_native kernels_cpu_ggml)
+target_sources(kernels_cpu INTERFACE $<TARGET_OBJECTS:kernels_cpu_ggml_init>)
 
 # ---- ggml, extracted ----
 #
@@ -110,23 +134,21 @@ foreach(_isa avx2 avx512)
 endforeach()
 # part of kernels_cpu (the pool calls these and they call its CPU probe: one library, so GNU ld's
 # one-pass static linking has no cycle to resolve)
-target_sources(kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels/cpu/iq_avx512.cpp
-                                         src/kernels/cpu/fp32_act_avx2.cpp src/kernels/cpu/fp32_act_avx512.cpp
+target_sources(kernels_cpu_ggml PRIVATE src/kernels/cpu/iq_avx512.cpp
                                          src/kernels/cpu/nvfp4_avx512.cpp
                                          src/kernels/cpu/nvfp4_avx2.cpp src/kernels/cpu/nvfp4_avx2_vnni.cpp
                                          src/kernels/cpu/nvfp4_avx2_dpbusd.cpp
                                          src/kernels/cpu/mxfp4_avx2.cpp src/kernels/cpu/mxfp4_avx2_vnni.cpp
-                                         src/kernels/cpu/mxfp4_mxfp8_avx2.cpp
                                          src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/iq_avx2_vnni.cpp
                                          src/kernels/cpu/iq1_avx2.cpp
                                          src/kernels/cpu/kq_avx2.cpp
-                                         src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/ggml/ggml_cpu_dispatch.cpp
+                                         src/kernels/cpu/ggml/ggml_cpu_dispatch.cpp
                                          $<TARGET_OBJECTS:ggml_dots_avx2> $<TARGET_OBJECTS:ggml_dots_avx512>
                                          $<TARGET_OBJECTS:mxfp8_dots_avx2> $<TARGET_OBJECTS:mxfp8_dots_avx512>)
 if(_moengine_have_plugin_exl3)
-  target_sources(kernels_cpu PRIVATE src/kernels/cpu/exl3_cpu.cpp src/kernels/cpu/exl3_avx2.cpp
+  target_sources(kernels_cpu_ggml PRIVATE src/kernels/cpu/exl3_cpu.cpp src/kernels/cpu/exl3_avx2.cpp
                                    src/kernels/cpu/exl3_avx512.cpp)
-  target_compile_definitions(kernels_cpu PUBLIC MOENGINE_PLUGIN_EXL3=1)
+  target_compile_definitions(kernels_cpu_ggml PUBLIC MOENGINE_PLUGIN_EXL3=1)
 endif()
 # the i-quant rows also use BMI2 (pdep/pext for the sign masks; cpu_avx512_ok requires it).
 set_source_files_properties(src/kernels/cpu/iq_avx512.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx512_flags};-mbmi2")
@@ -154,7 +176,7 @@ if(_moengine_have_plugin_exl3)
   set_source_files_properties(src/kernels/cpu/exl3_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
   set_source_files_properties(src/kernels/cpu/exl3_avx512.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx512_flags}")
 endif()
-target_link_libraries(kernels_cpu PUBLIC ggml_quants)
+target_link_libraries(kernels_cpu_ggml PUBLIC ggml_quants)
 if(MOENGINE_ARM64)
   moengine_arm64_kernels_cpu()   # the NEON kernels in place of the x86 ones (cmake/arm64.cmake)
   # deferred to the end of this file, when every target and test exists: the x86 kernels' own tests are not built
@@ -226,4 +248,4 @@ add_library(dense_core STATIC
   src/dense/lora.cpp
   src/dense/lora_kernels.cu)
 target_include_directories(dense_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(dense_core PUBLIC core model model_file artifact kernels kernels_cpu window_gemm prefill_fp8 prefill_fp4 prefill_mxfp8 tiers vision_core vision_cuda moengine_plugins_gpu ${_gpu_runtime_target} ${_gpu_blas_target})
+target_link_libraries(dense_core PUBLIC core model model_file artifact kernels kernels_cpu_native window_gemm prefill_fp8 prefill_fp4 prefill_mxfp8 tiers vision_core vision_cuda moengine_plugins_gpu ${_gpu_runtime_target} ${_gpu_blas_target})

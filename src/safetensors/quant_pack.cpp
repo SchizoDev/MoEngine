@@ -76,24 +76,6 @@ float bf16_to_f32(uint16_t h) {
 // ---- Q8_0 -------------------------------------------------------------------------------------------------------------------
 uint64_t q8_0_bytes(int64_t n) { return n > 0 && n % kQ8Block == 0 ? (uint64_t) n / kQ8Block * kQ8Bytes : 0; }
 
-void q8_0_encode(const float* x, int64_t n, uint8_t* out) {
-    for (int64_t b = 0; b < n / kQ8Block; ++b) {
-        const float* src = x + b * kQ8Block;
-        float amax = 0.0f;
-        for (int i = 0; i < kQ8Block; ++i)
-            if (std::fabs(src[i]) > amax) amax = std::fabs(src[i]);
-        const uint16_t dh = kernels::f16_from_f32(amax / 127.0f);
-        const float back = kernels::f32_from_f16(dh);
-        uint8_t* o = out + (uint64_t) b * kQ8Bytes;
-        std::memcpy(o, &dh, 2);
-        int8_t* q = (int8_t*) (o + 2);
-        for (int i = 0; i < kQ8Block; ++i) {
-            const double v = back != 0.0f ? std::nearbyint((double) src[i] / (double) back) : 0.0;
-            q[i] = (int8_t) (v < -127.0 ? -127.0 : v > 127.0 ? 127.0 : v);
-        }
-    }
-}
-
 // ---- NVFP4 blocks (type 40) -------------------------------------------------------------------------------------------------
 uint64_t nvfp4_row_bytes(int64_t cols) {
     return cols > 0 && cols % kNvfp4Block == 0 ? (uint64_t) cols / kNvfp4Block * kNvfp4Bytes : 0;
@@ -109,40 +91,6 @@ void nvfp4_repack_row(const uint8_t* codes, const uint8_t* scales, int64_t cols,
                 blk[4 + s * 8 + j] = (uint8_t) (nib(codes, v) | (uint8_t) (nib(codes, v + 8) << 4));
             }
     }
-}
-
-float nvfp4_quantize(const float* w, int64_t rows, int64_t cols, std::vector<uint8_t>& codes,
-                     std::vector<uint8_t>& scales) {
-    const int64_t n = rows * cols;
-    float amax = 0.0f;
-    for (int64_t i = 0; i < n; ++i) amax = std::max(amax, std::fabs(w[i]));
-    const float s2 = amax > 0.0f ? amax / (6.0f * 448.0f) : 1.0f;
-    const int64_t groups = cols / kNvfp4Sub;
-    codes.assign((size_t) (n / 2), 0);
-    scales.assign((size_t) (rows * groups), 0);
-    std::vector<uint8_t> code_row((size_t) cols);
-    for (int64_t r = 0; r < rows; ++r) {
-        const float* row = w + r * cols;
-        for (int64_t g = 0; g < groups; ++g) {
-            const float* blk = row + g * kNvfp4Sub;
-            float bmax = 0.0f;
-            for (int64_t j = 0; j < kNvfp4Sub; ++j) bmax = std::max(bmax, std::fabs(blk[j]));
-            const float sc = std::max(bmax / 6.0f / s2, std::exp2(-9.0f));
-            const uint8_t sc8 = e4m3_code(sc);
-            scales[(size_t) (r * groups + g)] = sc8;
-            const float div = moengine::e4m3_to_fp32(sc8) * s2;
-            for (int64_t j = 0; j < kNvfp4Sub; ++j) {
-                const float q = div != 0.0f ? blk[j] / div : 0.0f;
-                int mag = 0;
-                const float a = std::fabs(q);
-                while (mag < 7 && a > kE2M1Mid[mag]) ++mag;
-                code_row[(size_t) (g * kNvfp4Sub + j)] = (uint8_t) (mag | (q < 0.0f ? 8 : 0));
-            }
-        }
-        for (int64_t i = 0; i < cols; i += 2)
-            codes[(size_t) (r * cols / 2 + i / 2)] = (uint8_t) (code_row[(size_t) i] | (code_row[(size_t) (i + 1)] << 4));
-    }
-    return s2;
 }
 
 uint8_t e4m3_code(float x) { return moengine::e4m3_encode_magnitude(x); }

@@ -32,7 +32,6 @@ using moengine::safetensors::kTokenUnused;
 using moengine::safetensors::kTokenUserDefined;
 using moengine::safetensors::bf16_to_f32;
 using moengine::safetensors::f32_to_bf16;
-using moengine::safetensors::q8_0_encode;
 using moengine::safetensors::TokenizerSections;
 using moengine::safetensors::TokenizerSpec;
 
@@ -284,26 +283,9 @@ void test_dense_helpers() {
     CHECK(std::fabs(y[0] + std::exp(2.0)) < 1e-6);
     CHECK(y[0] == (float) (-std::exp((double) x[0])));   // f64, rounded once
 
-    CHECK(direct_form_bytes(DirectForm::Q6_K, 256) == 210);
-
-    // Q8_0: 64 values, decoded back as d * q
-    std::vector<float> w(64);
-    for (int i = 0; i < 64; ++i) w[(size_t) i] = (float) (i - 32) * 0.25f;
-    std::vector<uint8_t> q8(68);
-    q8_0_encode(w.data(), 64, q8.data());
-    CHECK(direct_form_bytes(DirectForm::Q8_0, 64) == 68);
-    double worst8 = 0.0;
-    for (int b = 0; b < 2; ++b) {
-        const uint16_t dh = (uint16_t) (q8[(size_t) b * 34] | (q8[(size_t) b * 34 + 1] << 8));
-        const float db = moengine::kernels::f32_from_f16(dh);
-        CHECK(db > 0.0f);
-        for (int i = 0; i < 32; ++i) {
-            const int8_t c = (int8_t) q8[(size_t) b * 34 + 2 + (size_t) i];
-            worst8 = std::max(worst8, std::fabs((double) db * (double) c - (double) w[(size_t) (b * 32 + i)]));
-        }
-    }
-    // a block resolves its values to within one step of its own f16 scale
-    CHECK(worst8 <= 2.0 * 0.0625);
+    CHECK(direct_form_bytes(DirectForm::BF16, 64) == 128);
+    CHECK(direct_form_bytes(DirectForm::FP8_B128, 128) == 132);
+    CHECK(direct_form_bytes(DirectForm::MXFP8, 128) == 132);
 
     // the expert blob and its layout
     DirectMeta m;

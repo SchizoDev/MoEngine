@@ -1300,7 +1300,7 @@ bool hc8_make(const uint16_t* w, int rows, int cols, Hc8Copy& c) {
     c.s = reinterpret_cast<uint16_t*>(c.q + n);
     cudaMemset(c.s, 0, (size_t) rows * srow * 2);
     hc8_quant_kernel<<<(unsigned) ((groups + 255) / 256), 256>>>(w, groups, gpr, srow, c.q, c.s, nullptr);
-    cudaDeviceSynchronize();
+    cudaDeviceSynchronize();  // sync-ok: one-time model load quantization
     return true;
 }
 

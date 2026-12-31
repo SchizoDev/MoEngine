@@ -227,7 +227,7 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
         std::exit(1);
     }
     if (stream == nullptr) {
-        const cudaError_t s = cudaDeviceSynchronize();
+        const cudaError_t s = cudaDeviceSynchronize();  // sync-ok: synchronous null-stream test wrapper
         if (s != cudaSuccess) {
             moengine::log::error("moengine", "router_top10: %s", cudaGetErrorString(s));
             std::exit(1);

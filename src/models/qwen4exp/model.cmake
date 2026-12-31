@@ -204,6 +204,9 @@ add_library(model_qwen4exp STATIC
   src/models/qwen4exp/load/qfn_run.cpp)
 target_include_directories(model_qwen4exp PRIVATE ${_gpu_include_directories})
 target_include_directories(model_qwen4exp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
+if(_moengine_legacy_mmq)
+  target_compile_definitions(model_qwen4exp PRIVATE MOENGINE_LEGACY_MMQ=1)
+endif()
 target_link_libraries(model_qwen4exp PUBLIC artifact model tokenizer serve_shared model_qwen4exp_engine engine_session grammar model_qwen4exp_prefill spec spec_dflash2_host moengine_safetensors vision_cuda ${_gpu_runtime_target})
 
 if(BUILD_TESTING)

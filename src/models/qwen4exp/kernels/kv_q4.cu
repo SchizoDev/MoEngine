@@ -115,7 +115,7 @@ __device__ __forceinline__ void q4_store(uint8_t* pool, long long row, int b, in
 // One block = one 32-value group of one KV head of K (blockIdx.z = 0) or V (1); 32 threads. KV streaming: the VRAM
 // page only if the block is resident (table >= 0), the host copy always (identity layout) when there is one.
 template <bool FP4>
-__global__ void kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
+__global__ void kv_append_nvfp4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
                                     const int32_t* __restrict__ table, const int32_t* __restrict__ step,
                                     const float* __restrict__ kcur, const float* __restrict__ vcur,
                                     int kv_heads, int head_dim, int page_size, KvHostPools host) {
@@ -155,7 +155,7 @@ __global__ void kv_append_q4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t* _
 
 // Gather step[kStepWidth] cells into FP16 scratch (the non-fused attention paths)
 template <bool FP4>
-__global__ void kv_gather_q4_kernel(const uint8_t* __restrict__ k_q4, const uint8_t* __restrict__ v_q4,
+__global__ void kv_gather_nvfp4_kernel(const uint8_t* __restrict__ k_q4, const uint8_t* __restrict__ v_q4,
                                     const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
                                     const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
                                     uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
@@ -230,10 +230,10 @@ void kv_append_q4_step(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, 
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / QK4_0), 2);
     const KvHostPools h = host ? *host : KvHostPools{};
     if (fp4)
-        kv_append_q4_kernel<true><<<grid, 32, 0, (cudaStream_t) stream>>>(
+        kv_append_nvfp4_kernel<true><<<grid, 32, 0, (cudaStream_t) stream>>>(
             k_q4, v_q4, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, h);
     else
-        kv_append_q4_kernel<false><<<grid, 32, 0, (cudaStream_t) stream>>>(
+        kv_append_nvfp4_kernel<false><<<grid, 32, 0, (cudaStream_t) stream>>>(
             k_q4, v_q4, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, h);
     check("kv_append_q4 launch");
 }
@@ -266,11 +266,11 @@ void kv_gather_q4_step(const uint8_t* k_q4, const uint8_t* v_q4, const int32_t* 
     const int rows_per_block = 4;
     const unsigned num_blocks = (unsigned) ((total_blocks + rows_per_block - 1) / rows_per_block);
     if (fp4)
-        kv_gather_q4_kernel<true><<<dim3(num_blocks), dim3(32, rows_per_block), 0, (cudaStream_t) stream>>>(
+        kv_gather_nvfp4_kernel<true><<<dim3(num_blocks), dim3(32, rows_per_block), 0, (cudaStream_t) stream>>>(
             k_q4, v_q4, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, k_scratch,
             v_scratch);
     else
-        kv_gather_q4_kernel<false><<<dim3(num_blocks), dim3(32, rows_per_block), 0, (cudaStream_t) stream>>>(
+        kv_gather_nvfp4_kernel<false><<<dim3(num_blocks), dim3(32, rows_per_block), 0, (cudaStream_t) stream>>>(
             k_q4, v_q4, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, k_scratch,
             v_scratch);
     check("kv_gather_q4 launch");

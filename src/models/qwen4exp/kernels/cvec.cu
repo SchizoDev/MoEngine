@@ -107,7 +107,7 @@ bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int
     for (int d = 0; d < kDevices; ++d) {
         if (g_dev[d].dir == nullptr) continue;
         cudaSetDevice(d);
-        cudaDeviceSynchronize();
+        cudaDeviceSynchronize();  // sync-ok: control-vector device teardown before free
         cudaFree(g_dev[d].dir);
         cudaFree(g_dev[d].s);
         g_dev[d] = DevTables{};

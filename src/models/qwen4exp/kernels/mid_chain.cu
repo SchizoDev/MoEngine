@@ -616,7 +616,7 @@ void MID_FN(mid_chain_init)() {
         MID_TRIPLES
 #undef X
     }
-    cudaDeviceSynchronize();
+    cudaDeviceSynchronize();  // sync-ok: one-time kernel smem attribute init
     d.ok = ok && cudaGetLastError() == cudaSuccess;
     if (!d.ok) {
         moengine::log::error("moengine", "mid_chain: FATAL: kernel initialisation failed on a covered device (%s)", cudaGetErrorString(cudaGetLastError()));

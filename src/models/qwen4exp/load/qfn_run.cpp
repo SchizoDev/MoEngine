@@ -430,30 +430,34 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                 char msg[224];
                 std::snprintf(msg, sizeof msg, "layer %lld's experts are %s%s%s/%s (ggml types %d/%d/%d), which "
                                                "this engine has no GPU kernels for: format not supported for decode",
-                              (long long) l, moengine::core::ggml_type_name((uint32_t) f.gu_type),
+                              (long long) l, moengine::core::quant_type_name((uint32_t) f.gu_type),
                               f.up_type != f.gu_type ? "+" : "",
-                              f.up_type != f.gu_type ? moengine::core::ggml_type_name((uint32_t) f.up_type) : "",
-                              moengine::core::ggml_type_name((uint32_t) f.d_type), f.gu_type, f.up_type, f.d_type);
+                              f.up_type != f.gu_type ? moengine::core::quant_type_name((uint32_t) f.up_type) : "",
+                              moengine::core::quant_type_name((uint32_t) f.d_type), f.gu_type, f.up_type, f.d_type);
                 return fatal_start_error(msg);
             }
             if ((o.peer_device >= 1 || split_mode) && exl3) {   // peer or split
                 char msg[224];
                 std::snprintf(msg, sizeof msg, "layer %lld's experts are %s/%s: EXL3 experts run on one GPU only "
                                                "(not with peer or split)",
-                              (long long) l, moengine::core::ggml_type_name((uint32_t) f.gu_type),
-                              moengine::core::ggml_type_name((uint32_t) f.d_type));
+                              (long long) l, moengine::core::quant_type_name((uint32_t) f.gu_type),
+                              moengine::core::quant_type_name((uint32_t) f.d_type));
                 return fatal_start_error(msg);
             }
             // Q6_K experts run on the fast kernels only (decode-once grouped / device-planned tail, MMQ prefill, CPU
             // dot): a pair or shape outside them is refused rather than routed to a general path.
+#ifdef MOENGINE_LEGACY_MMQ
             if ((f.gu_type == 14 || f.d_type == 14) &&
                 (!moengine::kernels::dec_moe_formats_ok(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type) ||
                  !moengine::prefill::mmq::fits(f.gu_type, 2 * f.n_ff) || !moengine::prefill::mmq::fits(f.d_type, f.n_embd))) {
+#else
+            if (f.gu_type == 14 || f.d_type == 14) {
+#endif
                 char msg[224];
                 std::snprintf(msg, sizeof msg, "layer %lld's experts are %s/%s: Q6_K experts have fast kernels only "
                                                "for the covered pairs and shapes",
-                              (long long) l, moengine::core::ggml_type_name((uint32_t) f.gu_type),
-                              moengine::core::ggml_type_name((uint32_t) f.d_type));
+                              (long long) l, moengine::core::quant_type_name((uint32_t) f.gu_type),
+                              moengine::core::quant_type_name((uint32_t) f.d_type));
                 return fatal_start_error(msg);
             }
         }
@@ -467,9 +471,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             // a layer whose up rows have their own type shows both: gate+up/down
             const bool mixed = f.up_type != f.gu_type;
             moengine::log::info("moengine generate", "experts %s%s%s/%s, layers %lld-%lld: decode %s, prefill %s, CPU tier dot",
-                         moengine::core::ggml_type_name((uint32_t) f.gu_type), mixed ? "+" : "",
-                         mixed ? moengine::core::ggml_type_name((uint32_t) f.up_type) : "",
-                         moengine::core::ggml_type_name((uint32_t) f.d_type), (long long) l, (long long) e,
+                         moengine::core::quant_type_name((uint32_t) f.gu_type), mixed ? "+" : "",
+                         mixed ? moengine::core::quant_type_name((uint32_t) f.up_type) : "",
+                         moengine::core::quant_type_name((uint32_t) f.d_type), (long long) l, (long long) e,
                          moengine::kernels::dec_moe_layer_ok(f, o.peer_device >= 1 || split_mode)
                              ? "device-planned tail + grouped kernels" : "grouped kernels",
                          (f.gu_type == 46 && f.up_type == 46 && f.d_type == 46 && moengine::prefill::mxfp8::built())
@@ -478,10 +482,16 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                                    ? "FP8_B128 tensor cores"
                                    : (f.gu_type == 30 && f.up_type == 30 && f.d_type == 30)
                                          ? "BF16 tensor cores"
-                                         : (moengine::prefill::mmq::fits(f.gu_type, 2 * f.n_ff) &&
-                                                    moengine::prefill::mmq::fits(f.up_type, 2 * f.n_ff) &&
-                                                    moengine::prefill::mmq::fits(f.d_type, f.n_embd)
-                                                ? "MMQ" : "dequant GEMM"));
+                                         : (f.gu_type == 40 && f.up_type == 40 && f.d_type == 40)
+                                               ? "NVFP4 tensor cores"
+#ifdef MOENGINE_LEGACY_MMQ
+                                               : (moengine::prefill::mmq::fits(f.gu_type, 2 * f.n_ff) &&  // qquant-ok: MOENGINE_LEGACY_MMQ plugins only
+                                                          moengine::prefill::mmq::fits(f.up_type, 2 * f.n_ff) &&  // qquant-ok: MOENGINE_LEGACY_MMQ plugins only
+                                                          moengine::prefill::mmq::fits(f.d_type, f.n_embd)  // qquant-ok: MOENGINE_LEGACY_MMQ plugins only
+                                                      ? "MMQ" : "dequant GEMM"));
+#else
+                                               : "dequant GEMM");
+#endif
             l = e + 1;
         }
     }

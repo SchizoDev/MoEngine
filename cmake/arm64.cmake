@@ -25,7 +25,8 @@ endfunction()
 # NEON builds of both dot products, and the x86 kernels' names (probes that say no) in.
 function(moengine_arm64_kernels_cpu)
   # the AVX kernels carry a tier suffix past the ISA: `_vnni` (AVX-VNNI-INT8) and `_dpbusd` (the NVFP4 rows' AVX-VNNI rung)
-  moengine_drop_sources(kernels_cpu "(_avx[0-9]*(_vnni|_dpbusd)?\\.cpp$|/expert\\.cpp$|TARGET_OBJECTS:(ggml_dots|mxfp8_dots)_avx)")
+  moengine_drop_sources(kernels_cpu_native "(_avx[0-9]*(_vnni|_dpbusd)?\\.cpp$)")
+  moengine_drop_sources(kernels_cpu_ggml "(_avx[0-9]*(_vnni|_dpbusd)?\\.cpp$|/expert\\.cpp$|TARGET_OBJECTS:(ggml_dots|mxfp8_dots)_avx)")
   set_target_properties(ggml_dots_avx2 ggml_dots_avx512 mxfp8_dots_avx2 mxfp8_dots_avx512 PROPERTIES EXCLUDE_FROM_ALL ON)
   add_library(ggml_dots_neon OBJECT src/kernels/cpu/ggml/ggml_cpu_dots_neon.c)
   target_include_directories(ggml_dots_neon PRIVATE include src/kernels/cpu/ggml)
@@ -43,7 +44,7 @@ function(moengine_arm64_kernels_cpu)
                              ggml_mxfp8_q8_0_prep=ggml_mxfp8_q8_0_prep_neon
                              ggml_mxfp8_q8_0_rows=ggml_mxfp8_q8_0_rows_neon)
   set_target_properties(mxfp8_dots_neon PROPERTIES C_STANDARD 11 C_EXTENSIONS ON POSITION_INDEPENDENT_CODE ON)
-  target_sources(kernels_cpu PRIVATE src/kernels/cpu/q2_neon.cpp src/kernels/cpu/x86_absent.cpp
+  target_sources(kernels_cpu_ggml PRIVATE src/kernels/cpu/q2_neon.cpp src/kernels/cpu/x86_absent.cpp
                                      $<TARGET_OBJECTS:ggml_dots_neon> $<TARGET_OBJECTS:mxfp8_dots_neon>)
   set_source_files_properties(src/kernels/cpu/q2_neon.cpp PROPERTIES COMPILE_OPTIONS "${MOENGINE_NEON_FLAGS}")
 endfunction()

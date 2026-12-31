@@ -97,7 +97,7 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
         std::exit(1);
     }
     if (stream == nullptr) {
-        const cudaError_t se = cudaDeviceSynchronize();
+        const cudaError_t se = cudaDeviceSynchronize();  // sync-ok: synchronous null-stream test wrapper
         if (se != cudaSuccess) {
             moengine::log::error("moengine", "gr_read: %s", cudaGetErrorString(se));
             std::exit(1);
@@ -110,7 +110,7 @@ void gr_write(const float* R, const float* block_out, const float* inject, const
     if (s.n_embd <= 0 || s.hc <= 0) return;
     native_gr_post(R, block_out, inject, R_out, (int) s.n_embd, (int) s.hc, stream);
     if (stream == nullptr) {
-        const cudaError_t e = cudaDeviceSynchronize();
+        const cudaError_t e = cudaDeviceSynchronize();  // sync-ok: synchronous null-stream test wrapper
         if (e != cudaSuccess) {
             moengine::log::error("moengine", "gr_write: %s", cudaGetErrorString(e));
             std::exit(1);

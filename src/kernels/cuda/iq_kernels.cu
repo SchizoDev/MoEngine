@@ -3948,6 +3948,37 @@ template<> struct SplitF32<47> {
     }
 };
 
+template<> struct SplitF32<46> {
+    struct W { float2 w[4]; float d; };
+    static constexpr int kBlockElems = 128;
+    static constexpr int kCallsPerBlock = 16;   // 8 values per call, 4 sub-blocks of 32
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
+        const block_mxfp8* b = (const block_mxfp8*) vbq + kbx;
+        const uint8_t* q = b->qs + 8 * iqs;
+        const uint32_t q0 = *reinterpret_cast<const uint32_t*>(q);
+        const uint32_t q1 = *reinterpret_cast<const uint32_t*>(q + 4);
+        W r;
+        r.w[0] = __half22float2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (q0 & 0xFFFFu), __NV_E4M3));
+        r.w[1] = __half22float2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (q0 >> 16), __NV_E4M3));
+        r.w[2] = __half22float2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (q1 & 0xFFFFu), __NV_E4M3));
+        r.w[3] = __half22float2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (q1 >> 16), __NV_E4M3));
+        const uint8_t e = b->d[iqs >> 2];
+        r.d = e == 0xFFu ? 0.0f : (e == 0u ? ldexpf(1.0f, -127) : __uint_as_float((uint32_t) e << 23));
+        return r;
+    }
+    __device__ static float apply(const W& r, const float* __restrict__ x, int kbx, int iqs) {
+        const float* xp = x + (size_t) kbx * 128 + (size_t) iqs * 8;
+        const float4 a0 = *reinterpret_cast<const float4*>(xp);
+        const float4 a1 = *reinterpret_cast<const float4*>(xp + 4);
+        float s = 0.0f;
+        s = fmaf(r.w[0].x, a0.x, s); s = fmaf(r.w[0].y, a0.y, s);
+        s = fmaf(r.w[1].x, a0.z, s); s = fmaf(r.w[1].y, a0.w, s);
+        s = fmaf(r.w[2].x, a1.x, s); s = fmaf(r.w[2].y, a1.y, s);
+        s = fmaf(r.w[3].x, a1.z, s); s = fmaf(r.w[3].y, a1.w, s);
+        return s * r.d;
+    }
+};
+
 template<> struct SplitF32<30> {
     struct W { float2 w[4]; };
     static constexpr int kBlockElems = 8;
@@ -4166,6 +4197,9 @@ void grouped_fp32_impl(const NativeExpertLayout& L, const unsigned long long* gr
         } else if (L.gu_type == 30) {
             const dim3 ggu((unsigned) ((2 * Lh.n_ff + 7) / 8), (unsigned) gy);
             native_gu_fp32_kernel<30, 32><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, Lh, gate, up);
+        } else if (L.gu_type == 46) {
+            const dim3 ggu((unsigned) ((2 * Lh.n_ff + 7) / 8), (unsigned) gy);
+            native_gu_fp32_kernel<46, 32><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, Lh, gate, up);
         } else {
             const dim3 ggu((unsigned) ((2 * Lh.n_ff + 7) / 8), (unsigned) gy);
             native_gu_fp32_kernel<47, 32><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, Lh, gate, up);
@@ -4184,6 +4218,9 @@ void grouped_fp32_impl(const NativeExpertLayout& L, const unsigned long long* gr
     } else if (L.d_type == 30) {
         const dim3 gd((unsigned) ((L.n_embd + 15) / 16), (unsigned) gy);
         native_down_fp32_kernel<30, 16><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, h, L, (int) n_ffk, out);
+    } else if (L.d_type == 46) {
+        const dim3 gd((unsigned) ((L.n_embd + 7) / 8), (unsigned) gy);
+        native_down_fp32_kernel<46, 32><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, h, L, (int) n_ffk, out);
     } else {
         const dim3 gd((unsigned) ((L.n_embd + 7) / 8), (unsigned) gy);
         native_down_fp32_kernel<47, 32><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, h, L, (int) n_ffk, out);
@@ -4208,6 +4245,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
 #endif
     if (L.n_ff % 32 != 0) { moengine::log::error("moengine", "native_expert_grouped: n_ff %lld", (long long) L.n_ff); return; }
     if ((L.gu_type == 40 && L.up_type == 40 && L.d_type == 40) ||
+        (L.gu_type == 46 && L.up_type == 46 && L.d_type == 46) ||
         (L.gu_type == 47 && L.up_type == 47 && L.d_type == 47) ||
         (L.gu_type == 30 && L.up_type == 30 && L.d_type == 30)) {
         grouped_fp32_impl<ACT>(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,

@@ -80,7 +80,7 @@ void check_launch(const char* what) {
 /// faulted becomes visible only at the NEXT call's `cudaGetLastError()`, which then names the wrong kernel -
 /// exactly the mis-attribution that makes a `kv_append` failure look like a later one.
 void check_sync(const char* what) {
-    const cudaError_t e = cudaDeviceSynchronize();
+    const cudaError_t e = cudaDeviceSynchronize();  // sync-ok: synchronous null-stream test wrapper
     if (e != cudaSuccess) {
         moengine::log::error("moengine", "qsa: %s (synchronise): %s", what, cudaGetErrorString(e));
         std::exit(1);

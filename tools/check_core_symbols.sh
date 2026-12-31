@@ -44,6 +44,8 @@ core_libs=(
   libspec_dflash2.a
   libtiers.a
   libexpert_tier.a
+  libkernels_cpu_native.a
+  libmodel_qwen4exp.a
 )
 
 checked=0

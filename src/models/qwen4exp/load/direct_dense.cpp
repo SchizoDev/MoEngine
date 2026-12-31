@@ -18,9 +18,6 @@ namespace st = moengine::safetensors;
 using Binding = moengine::models::qwen4exp::load::TensorBinding;
 
 constexpr uint64_t kAlign = 64;
-constexpr int64_t kQ6KBlock = 256;
-constexpr uint64_t kQ6KBytes = 210;
-
 uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
 
 // ---- the checkpoint's storage, decoded to values a row at a time
@@ -347,8 +344,6 @@ const char* direct_form_name(DirectForm f) {
         case DirectForm::BF16: return "BF16";
         case DirectForm::F16: return "F16";
         case DirectForm::F32: return "F32";
-        case DirectForm::Q8_0: return "Q8_0";
-        case DirectForm::Q6_K: return "Q6_K";
         case DirectForm::FP8_B128: return "FP8_B128";
         case DirectForm::MXFP8: return "MXFP8";
         default: return "auto";
@@ -378,8 +373,6 @@ uint64_t direct_form_bytes(DirectForm f, int64_t n) {
         case DirectForm::BF16:
         case DirectForm::F16: return (uint64_t) n * 2;
         case DirectForm::F32: return (uint64_t) n * 4;
-        case DirectForm::Q8_0: return st::q8_0_bytes(n);
-        case DirectForm::Q6_K: return n % kQ6KBlock == 0 ? (uint64_t) n / kQ6KBlock * kQ6KBytes : 0;
         case DirectForm::FP8_B128:
         case DirectForm::MXFP8: return (uint64_t) ((n + 127) / 128) * 132ull;
         default: return 0;
@@ -429,8 +422,8 @@ const DirectDenseSpec* direct_dense_spec(const std::string& n) {
         {"self_attn.o_proj.weight", "attn_output.weight", DirectForm::Auto, DirectTransform::Id},
         {"self_attn.q_proj.weight", "attn_q.weight", DirectForm::Auto, DirectTransform::Id},
         {"self_attn.v_proj.weight", "attn_v.weight", DirectForm::Auto, DirectTransform::Id},
-        {"lm_head.weight", "output.weight", DirectForm::Q8_0, DirectTransform::Id},
-        {"embed_tokens.weight", "token_embd.weight", DirectForm::Q8_0, DirectTransform::Id},
+        {"lm_head.weight", "output.weight", DirectForm::BF16, DirectTransform::Id},
+        {"embed_tokens.weight", "token_embd.weight", DirectForm::BF16, DirectTransform::Id},
         {"hyper_connection_mixer.hc_norm.weight", "output_hc_norm.weight", DirectForm::F32, DirectTransform::Norm},
         {"hyper_connection_mixer.input_mix_weight_down.weight", "output_hc_down.weight", DirectForm::BF16, DirectTransform::Id},
         {"hyper_connection_mixer.input_mix_weight_up.weight", "output_hc_up.weight", DirectForm::BF16, DirectTransform::Id},

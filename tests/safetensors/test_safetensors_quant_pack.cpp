@@ -50,23 +50,7 @@ void test_q8_0() {
     CHECK(q8_0_bytes(0) == 0);
     CHECK(q8_0_bytes(48) == 0);                               // not whole blocks: the kernels cannot read it
 
-    std::vector<float> w(64);
-    for (int i = 0; i < 64; ++i) w[(size_t) i] = (float) (i - 32) * 0.25f;
-    std::vector<uint8_t> q8(68);
-    q8_0_encode(w.data(), 64, q8.data());
-    double worst = 0.0;
-    for (int b = 0; b < 2; ++b) {
-        // the block's own layout, read back independently: fp16 d, then 32 signed codes
-        uint16_t dh;
-        std::memcpy(&dh, q8.data() + (size_t) b * 34, 2);
-        const float d = moengine::kernels::f32_from_f16(dh);
-        CHECK(d > 0.0f);
-        for (int i = 0; i < 32; ++i) {
-            const int8_t c = (int8_t) q8[(size_t) b * 34 + 2 + (size_t) i];
-            worst = std::max(worst, std::fabs((double) d * (double) c - (double) w[(size_t) (b * 32 + i)]));
-        }
-    }
-    CHECK(worst <= 2.0 * 0.0625);                             // within one step of the block's own scale
+
 }
 
 void test_nvfp4() {
@@ -107,29 +91,7 @@ void test_nvfp4() {
     }
     CHECK(worst == 0.0);                                     // a bit-preserving repack
 
-    // a matrix quantized here: the block scales and the codes decode back within one E2M1 step
-    std::vector<float> w((size_t) (rows * cols));
-    for (int64_t i = 0; i < rows * cols; ++i) w[(size_t) i] = (float) (((i * 37) % 101) - 50) * 0.031f;
-    std::vector<uint8_t> qcodes, qscales;
-    const float tail = nvfp4_quantize(w.data(), rows, cols, qcodes, qscales);
-    float amax = 0.0f;
-    for (float v : w) amax = std::max(amax, std::fabs(v));
-    CHECK(std::fabs(tail - amax / (6.0f * 448.0f)) <= 1e-9f);
-    double worst_q = 0.0;
-    for (int64_t r = 0; r < rows; ++r) {
-        std::vector<uint8_t> packed((size_t) nvfp4_row_bytes(cols));
-        nvfp4_repack_row(qcodes.data() + (size_t) (r * cols / 2), qscales.data() + (size_t) (r * cols / 16), cols,
-                         packed.data());
-        for (int64_t b = 0; b < cols / kNvfp4Block; ++b) {
-            float out[64];
-            moengine::dequantize_nvfp4(packed.data() + (size_t) (b * kNvfp4Bytes), out);
-            for (int64_t j = 0; j < kNvfp4Block; ++j) {
-                const double value = (double) out[j] * (double) tail;
-                worst_q = std::max(worst_q, std::fabs(value - (double) w[(size_t) (r * cols + b * kNvfp4Block + j)]));
-            }
-        }
-    }
-    CHECK(worst_q <= 0.3);                                  // one E2M1 step of the matrix's own scale
+
 
     // the E4M3 scale encoder: nearest, saturating, an exact tie to the even code
     CHECK(e4m3_code(0.0f) == 0);

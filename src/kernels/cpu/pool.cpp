@@ -2,10 +2,8 @@
 #include "moengine/kernels/cpu/pool.hpp"
 #include "moengine/core/progress.hpp"
 #include "moengine/kernels/cpu/cpu_quota.hpp"
-#if defined(MOENGINE_PLUGIN_EXL3)
-#include "moengine/kernels/cpu/exl3_cpu.hpp"
-#endif
 #include "moengine/kernels/cpu/expert_layout.hpp"
+#include "moengine/kernels/cpu/legacy_cpu_hooks.hpp"
 #include "moengine/kernels/cpu/swiglu.hpp"
 
 #include <algorithm>
@@ -534,15 +532,12 @@ void ExpertPool::native_gu_range(int e, int r0, int r1) {
                 sb.ff[t][r] = swiglu(glu, gbuf[t][r], ubuf[t][r]);
         return;
     }
-#if defined(MOENGINE_PLUGIN_EXL3)
-    if (exl3_supported(nfmt_->gu_type)) {
+    if (const LegacyCpuHooks* h = legacy_cpu_hooks(); h != nullptr && h->exl3_gu_raw != nullptr) {
         float* gp[MAXT];
         float* up[MAXT];
         for (int t = 0; t < j.nt; ++t) { gp[t] = sb.ff[t]; up[t] = sb.exl3_u[t]; }
-        exl3_gu_rows_raw(exl3_isa(), *nfmt_, j.blob, (const float* const*) j.nact, j.nt, gp, up, r0, r1);
-        return;
+        if (h->exl3_gu_raw(*nfmt_, j.blob, (const float* const*) j.nact, j.nt, gp, up, r0, r1)) return;
     }
-#endif
     float* ff[MAXT];
     for (int t = 0; t < j.nt; ++t) ff[t] = sb.ff[t];
     native_gu_rows(*nfmt_, j.blob, j.nact, j.nt, ff, r0, r1);
@@ -565,14 +560,12 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
 
 void ExpertPool::native_quantize(int e) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
-#if defined(MOENGINE_PLUGIN_EXL3)
-    if (exl3_supported(nfmt_->gu_type)) {
+    if (const LegacyCpuHooks* h = legacy_cpu_hooks(); h != nullptr && h->exl3_finish != nullptr) {
         float* gp[MAXT];
         float* up[MAXT];
         for (int t = 0; t < mjobs_[e].nt; ++t) { gp[t] = sb.ff[t]; up[t] = sb.exl3_u[t]; }
-        exl3_gu_finish_swiglu(exl3_isa(), *nfmt_, mjobs_[e].blob, mjobs_[e].nt, gp, up, gp);
+        (void) h->exl3_finish(*nfmt_, mjobs_[e].blob, mjobs_[e].nt, gp, up, gp);
     }
-#endif
     for (int t = 0; t < mjobs_[e].nt; ++t)
         if (q2_native_kernels(nfmt_->d_type) && nfmt_->n_ff <= kActMaxWidth) act_quant_any(sb.ff[t], (int) nfmt_->n_ff, sb.a2[t]);
         else native_quant_h(*nfmt_, sb.ff[t], sb.hq[t]);

@@ -278,7 +278,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
     sigmoid_scale_rows_kernel<<<dim3(g_embd, 1u), THREADS, 0, (cudaStream_t) stream>>>(out, g, (int) n_embd);
 
     if (stream == nullptr) {
-        const cudaError_t e = cudaDeviceSynchronize();
+        const cudaError_t e = cudaDeviceSynchronize();  // sync-ok: synchronous null-stream test wrapper
         if (e != cudaSuccess) {
             moengine::log::error("moengine", "shared_expert: %s", cudaGetErrorString(e));
             std::exit(1);
@@ -299,7 +299,7 @@ void moe_combine(const float* parts, const float* weights, const float* shared, 
     moe_combine_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(parts, weights, shared, y, (int) n_embd,
                                                                    (int) k, shared != nullptr);
     if (stream == nullptr) {
-        const cudaError_t e = cudaDeviceSynchronize();
+        const cudaError_t e = cudaDeviceSynchronize();  // sync-ok: synchronous null-stream test wrapper
         if (e != cudaSuccess) {
             moengine::log::error("moengine", "moe_combine: %s", cudaGetErrorString(e));
             std::exit(1);

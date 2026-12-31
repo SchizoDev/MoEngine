@@ -370,7 +370,7 @@ void s_gemv(const uint16_t* x, const uint8_t* codes, const float* scales, const 
             moengine::log::error("moengine", "s_gemv: unsupported code_bits %d", form.code_bits);
             std::exit(1);
     }
-    const cudaError_t e = cudaDeviceSynchronize();
+    const cudaError_t e = cudaDeviceSynchronize();  // sync-ok: synchronous legacy test wrapper
     if (e != cudaSuccess) {
         moengine::log::error("moengine", "s_gemv: %s", cudaGetErrorString(e));
         std::exit(1);
@@ -515,7 +515,7 @@ static void s_gemv_split_impl(const uint16_t* x, const uint8_t* codes, const flo
             moengine::log::error("moengine", "s_gemv_split: unsupported code_bits %d", form.code_bits);
             std::exit(1);
     }
-    const cudaError_t e = cudaDeviceSynchronize();
+    const cudaError_t e = cudaDeviceSynchronize();  // sync-ok: synchronous legacy test wrapper
     if (e != cudaSuccess) {
         moengine::log::error("moengine", "s_gemv_split: %s", cudaGetErrorString(e));
         std::exit(1);
@@ -553,7 +553,7 @@ void finish(const char* who, void* stream) {
         std::exit(1);
     }
     if (stream != nullptr) return;
-    const cudaError_t s = cudaDeviceSynchronize();
+    const cudaError_t s = cudaDeviceSynchronize();  // sync-ok: synchronous null-stream test wrapper
     if (s != cudaSuccess) {
         moengine::log::error("moengine", "%s: %s", who, cudaGetErrorString(s));
         std::exit(1);

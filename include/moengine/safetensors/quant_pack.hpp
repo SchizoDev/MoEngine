@@ -30,9 +30,6 @@ inline constexpr int64_t kQ8Block = 32;    ///< values one block holds
 inline constexpr int64_t kQ8Bytes = 34;    ///< fp16 d, then 32 int8 codes
 /// The bytes of `values` as Q8_0 rows, or 0 when they are not whole blocks (the kernels read Q8_0 only for those).
 uint64_t q8_0_bytes(int64_t values);
-/// ggml's reference rounding over blocks of 32: d = amax / 127 stored as fp16, then the codes rounded against that
-/// stored scale. The kernel reads it back as d * q.
-void q8_0_encode(const float* values, int64_t n, uint8_t* out);
 
 // ---- NVFP4 blocks (MoEngine type 40) -----------------------------------------------------------------------------------------
 inline constexpr int64_t kNvfp4Block = 64;   ///< values one block holds
@@ -44,10 +41,6 @@ uint64_t nvfp4_row_bytes(int64_t cols);
 /// and 2i + 1 in the high one, `scales` [cols / 16] are UE4M3; a block's sub-block s keeps value j in the low nibble of
 /// byte 8s + j and value j + 8 in its high nibble (`checkpoint.nvfp4_rows`).
 void nvfp4_repack_row(const uint8_t* codes, const uint8_t* scales, int64_t cols, uint8_t* out);
-/// Values -> ModelOpt's NVFP4: per matrix the scale amax / (6 * 448), per 16 values the UE4M3 scale of the largest
-/// magnitude over 6 scales, then E2M1 codes to nearest.  Returns the matrix's FP32 scale (the pack's blob tail).
-float nvfp4_quantize(const float* values, int64_t rows, int64_t cols, std::vector<uint8_t>& codes,
-                     std::vector<uint8_t>& scales);
 /// The nearest E4M3 code of a non-negative value (a block scale), saturating at 448, an exact tie to the even code.
 uint8_t e4m3_code(float v);
 
