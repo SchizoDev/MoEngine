@@ -505,6 +505,7 @@ private:
     core::SlotModifier steer_mod_{};
     const SteeringGpuTable* steer_table_ = nullptr;
     bool steer_graphs_armed_ = false;
+    bool logits_deferred_ = false;  // true when greedy decode used 2-bit mx_screen_top1 and skipped d_logits_
 
     // Leader-side state staged by batch_stage for batch_forward.
     model::GraphLru<core::CapturedGraph>::Key batch_graph_key_;

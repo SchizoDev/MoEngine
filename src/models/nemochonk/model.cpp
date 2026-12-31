@@ -1049,9 +1049,9 @@ model::Result NemochonkModel::plan(const model::LoadRequest& req, core::LoadPlan
                             static_cast<double>(need) / (1024.0 * 1024.0 * 1024.0));
     }
 
-    // MTP drafting screens the 262K-vocab head through a 2-bit copy (mx_screen); built in attach once the head's rows
-    // have landed on the card. Both head formats (verbatim BF16 and block-MXFP8) get a screen.
-    if (mtp_enabled_ && output_weight_.rows == meta_.vocab_size) {
+    // Screen the 262K-vocab head through a 2-bit copy (mx_screen) for both MTP drafting and greedy single-slot
+    // verify windows; built in attach once the head's rows have landed on the card.
+    if (output_weight_.rows == meta_.vocab_size) {
         if (moengine::kernels::mx_screen_supported(meta_.dim)) {
             const size_t screen_bytes = moengine::kernels::mx_screen_bytes(meta_.dim, meta_.vocab_size);
             if (cudaMalloc(reinterpret_cast<void**>(&head_screen_), screen_bytes) != cudaSuccess) {

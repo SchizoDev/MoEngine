@@ -300,6 +300,69 @@ __global__ void wide_residual_read_rmsnorm_kernel(const float* __restrict__ stre
         factors[s] = residual_in_fp32 ? f : bf16_round(f);
     }
 
+    __shared__ float smem[32];
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int n_warps = (bdim + 31) >> 5;
+
+    // Fast register-cached float4 path (NemoChonk dim=3072, bdim=256 => 3 float4/thread): zero dst global roundtrip.
+    constexpr int kMaxVecPerThread = 4;
+    if ((dim & 3) == 0 && (dim >> 2) <= bdim * kMaxVecPerThread) {
+        const int dim4 = dim >> 2;
+        const float4* base4 = reinterpret_cast<const float4*>(base);
+        const float4* nw4 = reinterpret_cast<const float4*>(norm_w);
+        float4* dst4 = reinterpret_cast<float4*>(dst);
+        float4 reg[kMaxVecPerThread];
+        float sum_sq = 0.0f;
+#pragma unroll
+        for (int k = 0; k < kMaxVecPerThread; ++k) {
+            const int v = tid + k * bdim;
+            if (v < dim4) {
+                float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
+                for (int s = 0; s < n_streams; ++s) {
+                    const float fs = factors[s];
+                    const float4 x = base4[static_cast<int64_t>(s) * dim4 + v];
+                    m0 = fmaf(fs, x.x, m0);
+                    m1 = fmaf(fs, x.y, m1);
+                    m2 = fmaf(fs, x.z, m2);
+                    m3 = fmaf(fs, x.w, m3);
+                }
+                if (!residual_in_fp32) {
+                    m0 = bf16_round(m0);
+                    m1 = bf16_round(m1);
+                    m2 = bf16_round(m2);
+                    m3 = bf16_round(m3);
+                }
+                reg[k] = make_float4(m0, m1, m2, m3);
+                sum_sq = fmaf(m0, m0, sum_sq);
+                sum_sq = fmaf(m1, m1, sum_sq);
+                sum_sq = fmaf(m2, m2, sum_sq);
+                sum_sq = fmaf(m3, m3, sum_sq);
+            }
+        }
+        sum_sq = warp_sum(sum_sq);
+        if (lane == 0) smem[wid] = sum_sq;
+        __syncthreads();
+        float total_sq = (tid < n_warps) ? smem[tid] : 0.0f;
+        if (wid == 0) {
+            total_sq = warp_sum(total_sq);
+            if (lane == 0) smem[0] = rsqrtf(total_sq / static_cast<float>(dim) + eps);
+        }
+        __syncthreads();
+        const float inv_rms = smem[0];
+#pragma unroll
+        for (int k = 0; k < kMaxVecPerThread; ++k) {
+            const int v = tid + k * bdim;
+            if (v < dim4) {
+                const float4 w = nw4[v];
+                const float4 m = reg[k];
+                dst4[v] = make_float4(bf16_round(m.x * inv_rms * w.x), bf16_round(m.y * inv_rms * w.y),
+                                      bf16_round(m.z * inv_rms * w.z), bf16_round(m.w * inv_rms * w.w));
+            }
+        }
+        return;
+    }
+
     float sum_sq = 0.0f;
     for (int c = tid; c < dim; c += bdim) {
         float mix = 0.0f;
@@ -311,13 +374,9 @@ __global__ void wide_residual_read_rmsnorm_kernel(const float* __restrict__ stre
         sum_sq += m * m;
     }
 
-    __shared__ float smem[32];
-    int lane = tid & 31;
-    int wid = tid >> 5;
     sum_sq = warp_sum(sum_sq);
     if (lane == 0) smem[wid] = sum_sq;
     __syncthreads();
-    int n_warps = (bdim + 31) >> 5;
     float total_sq = (tid < n_warps) ? smem[tid] : 0.0f;
     if (wid == 0) {
         total_sq = warp_sum(total_sq);

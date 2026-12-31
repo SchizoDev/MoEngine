@@ -884,7 +884,7 @@ model::Result NemochonkSession::draft_begin(int32_t anchor, int64_t pos, int n) 
 
     const int bucket = decode_ctx_bucket(pos - 1 + steps, m.dsa_topk);
     const int max_keys = decode_ctx_bucket_max_keys(bucket, m.dsa_topk, max_ctx_);
-    const bool can_graph = model_.expert_cache().is_full() && model_.expert_cache().d_expert_table() != nullptr &&
+    const bool can_graph = model_.expert_cache().d_expert_table() != nullptr &&
                            h_doorbell_ != nullptr && m.shortcut_moe &&
                            (m.n_moe + steps <= kernels::kDoorbellMaxLayers) &&
                            m.num_experts_per_tok <= kernels::kDoorbellMaxPairs && !mtp_graph_failed_[steps][bucket];

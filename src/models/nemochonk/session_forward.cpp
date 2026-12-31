@@ -1034,7 +1034,6 @@ void NemochonkSession::record_decode_doorbell_body(int T, bool save_gdp_snaps, b
         cudaMemcpyAsync(d_last_hidden_, d_normed_, static_cast<size_t>(T) * m.dim * sizeof(float),
                         cudaMemcpyDeviceToDevice, cu);
     }
-    dense_linear(d_normed_, model_.output_weight(), d_logits_, T);
 }
 
 void NemochonkSession::record_doorbell_hits(int moe_idx, const kernels::NemochonkDoorbellLayer* lay) {
@@ -1091,8 +1090,8 @@ void NemochonkSession::flush_pending_promos(int protect_from_layer) {
             return a.second < b.second;
         };
         // A steady-state window promotes at most 8 experts so the async PCIe copies stay hidden behind sampling,
-        // GDP replay and MTP drafting of the same window.
-        const size_t limit = cache.is_full() ? 8 : 32;
+        // GDP replay and MTP drafting of the same window; while warming up an underfilled cache, admit up to 64.
+        const size_t limit = cache.is_full() ? 8 : 64;
         if (promo.pending_promos.size() > limit) {
             std::partial_sort(promo.pending_promos.begin(),
                               promo.pending_promos.begin() + static_cast<ptrdiff_t>(limit),
@@ -1509,7 +1508,8 @@ model::Result NemochonkSession::decode_window(const model::DecodeRequest& r) {
         invalidate_kv_graphs();
         steer_graphs_armed_ = true;
     }
-    const bool use_doorbell = model_.expert_cache().is_full() && model_.expert_cache().d_expert_table() != nullptr &&
+    logits_deferred_ = false;
+    const bool use_doorbell = model_.expert_cache().d_expert_table() != nullptr &&
                               h_doorbell_ != nullptr && m.shortcut_moe && m.n_moe <= kernels::kDoorbellMaxLayers &&
                               m.expert_latent_dim <= kernels::kDoorbellMaxLatentDim && m.num_experts_per_tok <= 32 &&
                               r.n_tokens * m.num_experts_per_tok <= kernels::kDoorbellMaxPairs &&
@@ -1578,7 +1578,30 @@ model::Result NemochonkSession::decode_window(const model::DecodeRequest& r) {
             d_hist = d_history_;
             hist_len = r.history_len;
         }
-        moengine::kernels::sample_tokens(d_logits_, r.n_tokens, m.vocab_size, d_hist, hist_len, sp, d_pick_, stream_);
+        const int max_screen_T = model_.output_weight().bf16 ? 4 : 2;
+        const bool use_verify_screen = use_doorbell && r.logits == nullptr && !sampled && sp.logit_bias == nullptr &&
+                                       d_hist == nullptr && model_.head_screen() != nullptr &&
+                                       d_mx_screen_scratch_ != nullptr && r.n_tokens >= 1 && r.n_tokens <= max_screen_T;
+        if (use_verify_screen) {
+            for (int t = 0; t < r.n_tokens; ++t) {
+                const float* row_h = d_normed_ + static_cast<size_t>(t) * m.dim;
+                if (model_.output_weight().bf16) {
+                    moengine::kernels::mx_screen_top1_bf16(model_.head_screen(), model_.output_weight().bf16_weights(),
+                                                           row_h, m.dim, m.vocab_size, nullptr, d_mx_screen_scratch_,
+                                                           d_pick_ + t, nullptr, nullptr, stream_);
+                } else {
+                    moengine::kernels::mx_screen_top1(model_.head_screen(), model_.output_weight().planes,
+                                                      row_h, m.dim, m.vocab_size, nullptr, d_mx_screen_scratch_,
+                                                      d_pick_ + t, nullptr, nullptr, stream_);
+                }
+            }
+            logits_deferred_ = true;
+        } else {
+            if (use_doorbell) {
+                dense_linear(d_normed_, model_.output_weight(), d_logits_, r.n_tokens);
+            }
+            moengine::kernels::sample_tokens(d_logits_, r.n_tokens, m.vocab_size, d_hist, hist_len, sp, d_pick_, stream_);
+        }
         if (cudaMemcpyAsync(h_router_ids_, d_pick_, static_cast<size_t>(r.n_tokens) * sizeof(int32_t),
                             cudaMemcpyDeviceToHost, cu) != cudaSuccess ||
             cudaStreamSynchronize(cu) != cudaSuccess) {
@@ -1591,6 +1614,9 @@ model::Result NemochonkSession::decode_window(const model::DecodeRequest& r) {
             *r.next_token = h_router_ids_[r.n_tokens - 1];
         }
     } else {
+        if (use_doorbell) {
+            dense_linear(d_normed_, model_.output_weight(), d_logits_, r.n_tokens);
+        }
         if (cudaStreamSynchronize(cu) != cudaSuccess) {
             return {model::Status::Error, "nemochonk: stream synchronize failed"};
         }
@@ -1618,6 +1644,10 @@ model::Result NemochonkSession::copy_logits(int row, float* out) {
     }
     const auto& m = model_.meta();
     cudaStream_t cu = static_cast<cudaStream_t>(stream_);
+    if (logits_deferred_) {
+        dense_linear(d_normed_, model_.output_weight(), d_logits_, last_T_);
+        logits_deferred_ = false;
+    }
     if (cudaMemcpyAsync(out, d_logits_ + static_cast<size_t>(row) * m.vocab_size,
                         static_cast<size_t>(m.vocab_size) * sizeof(float), cudaMemcpyDeviceToHost, cu) != cudaSuccess ||
         cudaStreamSynchronize(cu) != cudaSuccess) {
@@ -1635,6 +1665,10 @@ model::Result NemochonkSession::row_logprobs(int row0, int n, const int32_t* pic
         return {model::Status::Error, "nemochonk: row_logprobs top out of range"};
     }
     const auto& m = model_.meta();
+    if (logits_deferred_) {
+        dense_linear(d_normed_, model_.output_weight(), d_logits_, last_T_);
+        logits_deferred_ = false;
+    }
     const size_t need_rows = static_cast<size_t>(n);
     if (need_rows > lp_cap_rows_) {
         dev_free(d_lp_picks_);
