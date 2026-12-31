@@ -141,11 +141,13 @@ __device__ __forceinline__ float mxfp4_row_dot_mxfp8(const uint32_t (&w)[ITERS][
     for (int it = 0; it < ITERS; ++it) {
         const int b = lane + 32 * it;
         if (b >= nb) continue;
-        const int sh = (b & 3) * 8;
-        const float sw = mxfp4_scale(static_cast<uint8_t>((w[it][0] >> sh) & 0xffu));
         const BlockMxfp8& sb = x_row[b >> 2];
         const int sub = b & 3;
-        const float sx = ue8m0_to_f32_mx(sb.scales[sub]);
+        const uint8_t sc_x = sb.scales[sub];
+        if (sc_x == 0u) continue;
+        const int sh = (b & 3) * 8;
+        const float sw = mxfp4_scale(static_cast<uint8_t>((w[it][0] >> sh) & 0xffu));
+        const float sx = ue8m0_to_f32_mx(sc_x);
         const uint32_t* x32 = reinterpret_cast<const uint32_t*>(sb.codes + sub * 32);
         float t[16];
 #pragma unroll
@@ -830,8 +832,7 @@ __global__ void mxfp4_expert_w1_grouped_mxfp8_kernel(const BlockMxfp8* __restric
             if (lane == 0) {
                 float val = 0.0f;
                 if (dot > 0.0f) {
-                    float c = static_cast<float>(static_cast<double>(clamp_scale) *
-                                                 tanh(static_cast<double>(dot) * static_cast<double>(inv_scale)));
+                    const float c = clamp_scale * tanhf(dot * inv_scale);
                     val = c * c;
                 }
                 s_h[warp_in_blk * 4 + k] = val;
@@ -890,6 +891,59 @@ __global__ void mxfp4_expert_w2_grouped_mxfp8_kernel(const BlockMxfp8* __restric
     const uint8_t* w2 = static_cast<const uint8_t*>(group_blobs[g]) + w1_bytes;
     const uint8_t* row_ptr = w2 + static_cast<size_t>(r) * static_cast<size_t>(nb) * 17;
 
+    // Fast single-token sparse path (95%+ of decode expert hits): check h_mxfp8 zero subblocks BEFORE loading w2 from VRAM.
+    if (p1 - p0 == 1) {
+        const BlockMxfp8* x_row = h_mxfp8 + static_cast<int64_t>(p0) * nsb_ff;
+        float acc = 0.0f;
+#pragma unroll
+        for (int it = 0; it < ITERS; ++it) {
+            const int b = lane + 32 * it;
+            if (b >= nb) continue;
+            const BlockMxfp8& sb = x_row[b >> 2];
+            const int sub = b & 3;
+            const uint8_t sc_x = sb.scales[sub];
+            if (sc_x == 0u) continue;
+            const uint32_t* p = reinterpret_cast<const uint32_t*>(row_ptr + ((static_cast<size_t>(b) * 17) & ~size_t(3)));
+            uint32_t wb[5];
+#pragma unroll
+            for (int k = 0; k < 5; ++k) wb[k] = __ldg(p + k);
+            const int sh = (b & 3) * 8;
+            const float sw = mxfp4_scale(static_cast<uint8_t>((wb[0] >> sh) & 0xffu));
+            const float sx = ue8m0_to_f32_mx(sc_x);
+            const uint32_t* x32 = reinterpret_cast<const uint32_t*>(sb.codes + sub * 32);
+            float t[16];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const uint32_t n = __funnelshift_rc(wb[k], wb[k + 1], sh + 8);
+                const uint32_t xa = x32[k];
+                const uint32_t xc = x32[k + 4];
+                const uint32_t xp0 = __byte_perm(xa, xc, 0x5140u);
+                const uint32_t xp1 = __byte_perm(xa, xc, 0x7362u);
+                const float2 pr0 = pair_e2m1x4_e4m3x4(e2m1x4(n), xp0);
+                const float2 pr1 = pair_e2m1x4_e4m3x4(e2m1x4(n >> 16), xp1);
+                t[4 * k + 0] = pr0.x;
+                t[4 * k + 1] = pr0.y;
+                t[4 * k + 2] = pr1.x;
+                t[4 * k + 3] = pr1.y;
+            }
+            float v[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) v[k] = t[k] + t[k + 8];
+            const float s = ((v[0] + v[4]) + (v[2] + v[6])) + ((v[1] + v[5]) + (v[3] + v[7]));
+            acc = fmaf(sw * sx, s, acc);
+        }
+        const float dot = warp_sum(acc);
+        if (lane == 0) {
+            if (out_slots != nullptr) {
+                const int slot = group_slots != nullptr ? group_slots[p0] : group_tokens[p0];
+                out_slots[static_cast<int64_t>(slot) * n_in + r] = dot;
+            } else {
+                atomicAdd(out_latent + static_cast<int64_t>(group_tokens[p0]) * n_in + r, group_weights[p0] * dot);
+            }
+        }
+        return;
+    }
+
     uint32_t w[ITERS][5];
     mxfp4_row_load<ITERS>(row_ptr, nb, lane, w);
 
@@ -930,124 +984,187 @@ __global__ void doorbell_plan_and_ring_kernel(const int32_t* __restrict__ router
                                               int32_t* __restrict__ hit_slots, float* __restrict__ hit_weights,
                                               int32_t* __restrict__ d_hit_ng, NemochonkDoorbell* d_doorbell) {
     moengine::kernels::pdl_wait();
+    constexpr int kMaxFastExperts = 512;
+    __shared__ int s_hit_ng;
     __shared__ int s_miss_ng;
-    __shared__ int hit_eids[kDoorbellMaxPairs];
-    __shared__ int hit_cnt[kDoorbellMaxPairs];
-    __shared__ int hit_pos[kDoorbellMaxPairs];
-    __shared__ int miss_eids_local[kDoorbellMaxPairs];
-    __shared__ int miss_cnt[kDoorbellMaxPairs];
-    __shared__ int miss_pos[kDoorbellMaxPairs];
+    __shared__ int s_hit_pairs;
+    __shared__ int s_miss_pairs;
+    __shared__ int16_t s_map[kMaxFastExperts];  // >=0: hit group idx; < -1: -(miss_idx + 2); -1: unseen
+    __shared__ int32_t s_hit_eids[kDoorbellMaxPairs];
+    __shared__ int32_t s_hit_cnt[kDoorbellMaxPairs];
+    __shared__ int32_t s_hit_pos[kDoorbellMaxPairs];
+    __shared__ int32_t s_hit_off[kDoorbellMaxPairs + 1];
+    __shared__ int32_t s_hit_tok[kDoorbellMaxPairs];
+    __shared__ int32_t s_hit_slt[kDoorbellMaxPairs];
+    __shared__ float s_hit_w[kDoorbellMaxPairs];
+    __shared__ int32_t s_miss_eids[kDoorbellMaxPairs];
+    __shared__ int32_t s_miss_cnt[kDoorbellMaxPairs];
+    __shared__ int32_t s_miss_pos[kDoorbellMaxPairs];
+    __shared__ int32_t s_miss_off[kDoorbellMaxPairs + 1];
+    __shared__ int32_t s_miss_tok[kDoorbellMaxPairs];
+    __shared__ int32_t s_miss_slt[kDoorbellMaxPairs];
+    __shared__ float s_miss_w[kDoorbellMaxPairs];
+    __shared__ uint32_t s_miss_mask[kDoorbellMaxT];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int n_pairs = T * topk;
+    const void* const* tbl = d_expert_table + static_cast<size_t>(moe_idx) * n_experts;
     NemochonkDoorbellLayer* lay = &d_doorbell->layers[db_slot];
 
-    if (threadIdx.x == 0) {
-        const void* const* tbl = d_expert_table + static_cast<size_t>(moe_idx) * n_experts;
-        int n_pairs = T * topk;
+    if (n_experts <= kMaxFastExperts) {
+        for (int i = tid; i < n_experts; i += static_cast<int>(blockDim.x)) s_map[i] = -1;
+    }
+    if (tid < T) s_miss_mask[tid] = 0u;
+    __syncthreads();
+
+    if (tid == 0) {
         int hit_ng = 0;
         int miss_ng = 0;
 
-        // First pass: collect unique hit/miss experts and counts (n_pairs <= kDoorbellMaxPairs).
-        for (int p = 0; p < n_pairs; ++p) {
-            int eid = router_ids[p];
-            if (tbl[eid] != nullptr) {
-                int idx = -1;
-                for (int g = 0; g < hit_ng; ++g) {
-                    if (hit_eids[g] == eid) {
-                        idx = g;
-                        break;
-                    }
-                }
-                if (idx < 0) {
-                    hit_eids[hit_ng] = eid;
-                    hit_cnt[hit_ng] = 1;
+        if (n_experts <= kMaxFastExperts) {
+            // O(n_pairs) grouping entirely in shared memory (zero PCIe writes inside loop).
+            for (int p = 0; p < n_pairs; ++p) {
+                const int eid = router_ids[p];
+                const int16_t cur = s_map[eid];
+                if (cur >= 0) {
+                    ++s_hit_cnt[cur];
+                } else if (cur < -1) {
+                    ++s_miss_cnt[-(cur + 2)];
+                } else if (tbl[eid] != nullptr) {
+                    s_map[eid] = static_cast<int16_t>(hit_ng);
+                    s_hit_eids[hit_ng] = eid;
+                    s_hit_cnt[hit_ng] = 1;
                     ++hit_ng;
                 } else {
-                    ++hit_cnt[idx];
-                }
-            } else {
-                int idx = -1;
-                for (int g = 0; g < miss_ng; ++g) {
-                    if (miss_eids_local[g] == eid) {
-                        idx = g;
-                        break;
-                    }
-                }
-                if (idx < 0) {
-                    miss_eids_local[miss_ng] = eid;
-                    miss_cnt[miss_ng] = 1;
+                    s_map[eid] = static_cast<int16_t>(-(miss_ng + 2));
+                    s_miss_eids[miss_ng] = eid;
+                    s_miss_cnt[miss_ng] = 1;
                     ++miss_ng;
+                }
+            }
+        } else {
+            for (int p = 0; p < n_pairs; ++p) {
+                const int eid = router_ids[p];
+                if (tbl[eid] != nullptr) {
+                    int idx = -1;
+                    for (int g = 0; g < hit_ng; ++g) {
+                        if (s_hit_eids[g] == eid) { idx = g; break; }
+                    }
+                    if (idx < 0) { s_hit_eids[hit_ng] = eid; s_hit_cnt[hit_ng] = 1; ++hit_ng; }
+                    else { ++s_hit_cnt[idx]; }
                 } else {
-                    ++miss_cnt[idx];
+                    int idx = -1;
+                    for (int g = 0; g < miss_ng; ++g) {
+                        if (s_miss_eids[g] == eid) { idx = g; break; }
+                    }
+                    if (idx < 0) { s_miss_eids[miss_ng] = eid; s_miss_cnt[miss_ng] = 1; ++miss_ng; }
+                    else { ++s_miss_cnt[idx]; }
                 }
             }
         }
 
-        // Prefix sums for hit & miss groups.
         int off = 0;
-        hit_offsets[0] = 0;
-        lay->hit_ng = static_cast<uint32_t>(hit_ng);
+        s_hit_off[0] = 0;
         for (int g = 0; g < hit_ng; ++g) {
-            hit_blobs[g] = tbl[hit_eids[g]];
-            lay->hit_eids[g] = hit_eids[g];
-            hit_pos[g] = off;
-            off += hit_cnt[g];
-            hit_offsets[g + 1] = off;
+            s_hit_pos[g] = off;
+            off += s_hit_cnt[g];
+            s_hit_off[g + 1] = off;
         }
-        *d_hit_ng = hit_ng;
+        s_hit_pairs = off;
 
         off = 0;
-        lay->miss_offsets[0] = 0;
+        s_miss_off[0] = 0;
         for (int g = 0; g < miss_ng; ++g) {
-            lay->miss_eids[g] = miss_eids_local[g];
-            miss_pos[g] = off;
-            off += miss_cnt[g];
-            lay->miss_offsets[g + 1] = off;
+            s_miss_pos[g] = off;
+            off += s_miss_cnt[g];
+            s_miss_off[g + 1] = off;
         }
+        s_miss_pairs = off;
 
-        // Second pass: scatter tokens & weights into grouped arrays and record per-token CPU miss bitmask.
-        for (int t = 0; t < T; ++t) lay->miss_mask[t] = 0u;
+        // O(n_pairs) scatter into shared memory buffers.
         for (int p = 0; p < n_pairs; ++p) {
-            int eid = router_ids[p];
-            int tok = p / topk;
-            float w = router_w[p];
-            if (tbl[eid] != nullptr) {
-                for (int g = 0; g < hit_ng; ++g) {
-                    if (hit_eids[g] == eid) {
-                        int dst = hit_pos[g]++;
-                        hit_tokens[dst] = tok;
-                        hit_slots[dst] = p;
-                        hit_weights[dst] = w;
-                        break;
-                    }
-                }
+            const int eid = router_ids[p];
+            const int tok = p / topk;
+            const float w = router_w[p];
+            int grp = -1;
+            bool is_hit = false;
+            if (n_experts <= kMaxFastExperts) {
+                const int16_t m = s_map[eid];
+                if (m >= 0) { is_hit = true; grp = m; }
+                else { grp = -(m + 2); }
+            } else if (tbl[eid] != nullptr) {
+                is_hit = true;
+                for (int g = 0; g < hit_ng; ++g) if (s_hit_eids[g] == eid) { grp = g; break; }
             } else {
-                lay->miss_mask[tok] |= (1u << (p - tok * topk));
-                for (int g = 0; g < miss_ng; ++g) {
-                    if (miss_eids_local[g] == eid) {
-                        int dst = miss_pos[g]++;
-                        lay->miss_tokens[dst] = tok;
-                        lay->miss_slots[dst] = p;
-                        lay->miss_weights[dst] = w;
-                        break;
-                    }
-                }
+                for (int g = 0; g < miss_ng; ++g) if (s_miss_eids[g] == eid) { grp = g; break; }
+            }
+            if (is_hit) {
+                const int dst = s_hit_pos[grp]++;
+                s_hit_tok[dst] = tok;
+                s_hit_slt[dst] = p;
+                s_hit_w[dst] = w;
+            } else {
+                s_miss_mask[tok] |= (1u << (p - tok * topk));
+                const int dst = s_miss_pos[grp]++;
+                s_miss_tok[dst] = tok;
+                s_miss_slt[dst] = p;
+                s_miss_w[dst] = w;
             }
         }
+        s_hit_ng = hit_ng;
         s_miss_ng = miss_ng;
     }
     __syncthreads();
 
-    int miss_ng = s_miss_ng;
-    if (miss_ng > 0) {
-        int total = T * latent_dim;
-        for (int i = threadIdx.x; i < total; i += blockDim.x) {
-            lay->latent_in[i] = latent_in[i];
-        }
-        // Publish every thread's mapped-host writes before thread 0 releases the doorbell seq.
-        __threadfence_system();
-        __syncthreads();
+    // Parallel coalesced flush of device hit buffers and host-mapped doorbell metadata.
+    const int hit_ng = s_hit_ng;
+    const int miss_ng = s_miss_ng;
+    const int hit_pairs = s_hit_pairs;
+    const int miss_pairs = s_miss_pairs;
+
+    if (tid == 0) {
+        *d_hit_ng = hit_ng;
+        lay->hit_ng = static_cast<uint32_t>(hit_ng);
     }
-    if (threadIdx.x == 0) {
-        __threadfence_system();
+    if (tid < hit_ng) {
+        const int eid = s_hit_eids[tid];
+        hit_blobs[tid] = tbl[eid];
+        lay->hit_eids[tid] = eid;
+    }
+    if (tid <= hit_ng) hit_offsets[tid] = s_hit_off[tid];
+    if (tid < hit_pairs) {
+        hit_tokens[tid] = s_hit_tok[tid];
+        hit_slots[tid] = s_hit_slt[tid];
+        hit_weights[tid] = s_hit_w[tid];
+    }
+    if (tid < T) lay->miss_mask[tid] = s_miss_mask[tid];
+
+    if (miss_ng > 0) {
+        if (tid < miss_ng) lay->miss_eids[tid] = s_miss_eids[tid];
+        if (tid <= miss_ng) lay->miss_offsets[tid] = s_miss_off[tid];
+        if (tid < miss_pairs) {
+            lay->miss_tokens[tid] = s_miss_tok[tid];
+            lay->miss_slots[tid] = s_miss_slt[tid];
+            lay->miss_weights[tid] = s_miss_w[tid];
+        }
+        const int total = T * latent_dim;
+        if ((total & 3) == 0 && (reinterpret_cast<uintptr_t>(latent_in) & 15) == 0 &&
+            (reinterpret_cast<uintptr_t>(lay->latent_in) & 15) == 0) {
+            const float4* src4 = reinterpret_cast<const float4*>(latent_in);
+            float4* dst4 = reinterpret_cast<float4*>(lay->latent_in);
+            const int total4 = total >> 2;
+            for (int i = tid; i < total4; i += static_cast<int>(blockDim.x)) dst4[i] = src4[i];
+        } else {
+            for (int i = tid; i < total; i += static_cast<int>(blockDim.x)) lay->latent_in[i] = latent_in[i];
+        }
+    } else if (tid == 0) {
+        lay->miss_offsets[0] = 0;
+    }
+
+    // Publish every thread's mapped-host writes before thread 0 releases the doorbell seq.
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
         uint32_t win_id = *d_win_id;
         doorbell_seq_store(lay, (win_id << 8) | static_cast<uint32_t>(miss_ng & 0xff));
     }
