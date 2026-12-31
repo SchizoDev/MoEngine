@@ -228,6 +228,7 @@ __device__ __forceinline__ unsigned long long kth_key(Final& f, int nc, const fl
                 if (lane >= o) incl += v;
             }
             const int need = f.need, excl = incl - s;
+            __syncwarp();
             if (excl < need && incl >= need) {
                 int acc = excl, j = 0;
                 while (acc + b[j] < need) acc += b[j++];

@@ -253,13 +253,13 @@ NemochonkSession::~NemochonkSession() {
     dev_free(d_grp_slots_);
     dev_free(d_grp_weights_);
     dev_free(d_prefill_slots_);
-    if (d_mmq_xq_) cudaFree(d_mmq_xq_);
-    dev_free(d_mmq_h_);
-    if (d_mmq_hq_) cudaFree(d_mmq_hq_);
-    dev_free(d_mmq_out_);
-    dev_free(d_mmq_bounds_);
+    if (d_mx8_grp_xq_) cudaFree(d_mx8_grp_xq_);
+    dev_free(d_mx8_grp_h_);
+    if (d_mx8_grp_hq_) cudaFree(d_mx8_grp_hq_);
+    dev_free(d_mx8_grp_out_);
+    dev_free(d_mx8_grp_bounds_);
     dev_free(d_mxfp8_blk_);
-    host_free(h_mmq_bounds_);
+    host_free(h_mx8_grp_bounds_);
     if (cublas_) cublasDestroy(static_cast<cublasHandle_t>(cublas_));
     if (d_cublas_ws_) cudaFree(d_cublas_ws_);
     dev_free(d_bf16_act_);
@@ -314,7 +314,6 @@ NemochonkSession::~NemochonkSession() {
     dev_free(d_tap_tmp_);
     if (d_wgemm_act_) cudaFree(d_wgemm_act_);
     if (d_mx_screen_scratch_) cudaFree(d_mx_screen_scratch_);
-    if (d_screen_q8_) cudaFree(d_screen_q8_);
     if (moe_done_event_) cudaEventDestroy(static_cast<cudaEvent_t>(moe_done_event_));
     if (moe_stream_) cudaStreamDestroy(static_cast<cudaStream_t>(moe_stream_));
     if (side_fork_ev_) cudaEventDestroy(static_cast<cudaEvent_t>(side_fork_ev_));
@@ -471,7 +470,6 @@ model::Result NemochonkSession::init(NemochonkSession* shared_owner) {
         side_join_ev_ = shared_owner->side_join_ev_;
         d_wgemm_act_ = shared_owner->d_wgemm_act_;
         d_mx_screen_scratch_ = shared_owner->d_mx_screen_scratch_;
-        d_screen_q8_ = shared_owner->d_screen_q8_;
         d_tap_tmp_ = shared_owner->d_tap_tmp_;
         d_emb_bf16_ = shared_owner->d_emb_bf16_;
         d_emb_f32_ = shared_owner->d_emb_f32_;
@@ -521,14 +519,14 @@ model::Result NemochonkSession::init(NemochonkSession* shared_owner) {
         d_grp_slots_ = shared_owner->d_grp_slots_;
         d_grp_weights_ = shared_owner->d_grp_weights_;
         d_prefill_slots_ = shared_owner->d_prefill_slots_;
-        mmq_ok_ = shared_owner->mmq_ok_;
-        d_mmq_xq_ = shared_owner->d_mmq_xq_;
-        d_mmq_h_ = shared_owner->d_mmq_h_;
-        d_mmq_hq_ = shared_owner->d_mmq_hq_;
-        d_mmq_out_ = shared_owner->d_mmq_out_;
-        d_mmq_bounds_ = shared_owner->d_mmq_bounds_;
+        mx8_grp_ok_ = shared_owner->mx8_grp_ok_;
+        d_mx8_grp_xq_ = shared_owner->d_mx8_grp_xq_;
+        d_mx8_grp_h_ = shared_owner->d_mx8_grp_h_;
+        d_mx8_grp_hq_ = shared_owner->d_mx8_grp_hq_;
+        d_mx8_grp_out_ = shared_owner->d_mx8_grp_out_;
+        d_mx8_grp_bounds_ = shared_owner->d_mx8_grp_bounds_;
         d_mxfp8_blk_ = shared_owner->d_mxfp8_blk_;
-        h_mmq_bounds_ = shared_owner->h_mmq_bounds_;
+        h_mx8_grp_bounds_ = shared_owner->h_mx8_grp_bounds_;
         cublas_ = shared_owner->cublas_;
         d_cublas_ws_ = shared_owner->d_cublas_ws_;
         d_bf16_act_ = shared_owner->d_bf16_act_;
@@ -680,8 +678,6 @@ model::Result NemochonkSession::init(NemochonkSession* shared_owner) {
         if (model_.mtp_enabled() && model_.head_screen() != nullptr) {
             const size_t screen_scratch = moengine::kernels::mx_screen_scratch_bytes(m.vocab_size);
             ok = ok && (cudaMalloc(reinterpret_cast<void**>(&d_mx_screen_scratch_), screen_scratch) == cudaSuccess);
-            ok = ok && (cudaMalloc(reinterpret_cast<void**>(&d_screen_q8_),
-                                   moengine::kernels::native_q8_1_bytes(m.dim, 1)) == cudaSuccess);
         }
 
         ok = ok && dev_alloc(d_emb_bf16_, static_cast<size_t>(kSubChunk) * m.dim);
@@ -820,18 +816,18 @@ model::Result NemochonkSession::init(NemochonkSession* shared_owner) {
             emb_stage_ev_[i] = ev;
         }
 
-        mmq_ok_ = moengine::prefill::mxfp8::built() && (m.expert_hidden_dim % 128 == 0) &&
+        mx8_grp_ok_ = moengine::prefill::mxfp8::built() && (m.expert_hidden_dim % 128 == 0) &&
                   (m.expert_latent_dim % 128 == 0);
-        if (mmq_ok_) {
-            const size_t xq_bytes = moengine::prefill::mxfp8::act_bytes(kMmqMaxRows, m.expert_latent_dim);
-            const size_t hq_bytes = moengine::prefill::mxfp8::act_bytes(kMmqMaxRows, m.expert_hidden_dim);
-            ok = ok && (cudaMalloc(&d_mmq_xq_, xq_bytes) == cudaSuccess);
-            ok = ok && dev_alloc(d_mmq_h_, static_cast<size_t>(kMmqMaxRows) * m.expert_hidden_dim);
-            ok = ok && (cudaMalloc(&d_mmq_hq_, hq_bytes) == cudaSuccess);
-            ok = ok && dev_alloc(d_mmq_out_, static_cast<size_t>(kMmqMaxRows) * m.expert_latent_dim);
-            ok = ok && dev_alloc(d_mmq_bounds_, static_cast<size_t>(m.num_experts) + 256);
+        if (mx8_grp_ok_) {
+            const size_t xq_bytes = moengine::prefill::mxfp8::act_bytes(kMx8GrpMaxRows, m.expert_latent_dim);
+            const size_t hq_bytes = moengine::prefill::mxfp8::act_bytes(kMx8GrpMaxRows, m.expert_hidden_dim);
+            ok = ok && (cudaMalloc(&d_mx8_grp_xq_, xq_bytes) == cudaSuccess);
+            ok = ok && dev_alloc(d_mx8_grp_h_, static_cast<size_t>(kMx8GrpMaxRows) * m.expert_hidden_dim);
+            ok = ok && (cudaMalloc(&d_mx8_grp_hq_, hq_bytes) == cudaSuccess);
+            ok = ok && dev_alloc(d_mx8_grp_out_, static_cast<size_t>(kMx8GrpMaxRows) * m.expert_latent_dim);
+            ok = ok && dev_alloc(d_mx8_grp_bounds_, static_cast<size_t>(m.num_experts) + 256);
             ok = ok && dev_alloc(d_mxfp8_blk_, static_cast<size_t>(m.num_experts) + 64);
-            ok = ok && host_alloc(h_mmq_bounds_, static_cast<size_t>(m.num_experts) + 256);
+            ok = ok && host_alloc(h_mx8_grp_bounds_, static_cast<size_t>(m.num_experts) + 256);
         }
         {
             cublasHandle_t h = nullptr;
@@ -863,7 +859,7 @@ model::Result NemochonkSession::init(NemochonkSession* shared_owner) {
         }
 
         ok = ok && dev_alloc(d_stream_ring_, static_cast<size_t>(2 * kRingBatchSize) * m.expert_blob_bytes());
-        const size_t ring_max_pairs = static_cast<size_t>(kMmqMaxRows);
+        const size_t ring_max_pairs = static_cast<size_t>(kMx8GrpMaxRows);
         for (int i = 0; i < 2; ++i) {
             cudaEvent_t ce = nullptr, ge = nullptr;
             ok = ok && (cudaEventCreateWithFlags(&ce, cudaEventDisableTiming) == cudaSuccess);

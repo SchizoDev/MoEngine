@@ -175,4 +175,18 @@ void attn_decode(const AttnRunArgs& a, int T, void* stream);
 /// Blackwell `sm_120` BF16->FP32 Tensor Core FlashAttention prefill (causal, SWA ring, relative bias, fused gate + sink).
 void attn_prefill_tc(const AttnRunArgs& a, int T, void* stream);
 
+/// Scratch bytes required by `mxfp8_expert_grouped` for up to `max_T` tokens and `max_pairs` routed expert pairs.
+size_t mxfp8_expert_grouped_scratch_bytes(int max_T, int max_pairs, int H, int F);
+
+/// Native Blackwell MXFP8 x MXFP8 grouped MoE decode kernel for Inkling-2-Mini L20-23 (T <= 16).
+/// Quantizes FP32 inputs `x_f32 [T, H]` and SiTU hidden activations to dynamic MXFP8 (E4M3 + UE8M0 per 32 elements,
+/// matching Inkling-2-Mini hf_quant_config.json), applies softcapped SiTU
+///   h = (gate_softcap * tanh(g / gate_softcap)) * sigmoid(g) * (up_softcap * tanh(u / up_softcap)),
+/// and writes `y_out [ent_dst[e], H]` in a width-invariant order (bitwise identical across T = 1..16).
+/// Skips null `grp_ptr[g]` entries (CPU-spilled experts).
+void mxfp8_expert_grouped(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+                          const int32_t* ent_dst, const int32_t* ent_tok, int T, int cap_groups, int cap_entries,
+                          int H, int F, float gate_softcap, float up_softcap, const float* x_f32, void* scratch,
+                          float* y_out, void* stream);
+
 }  // namespace moengine::models::inkling2::kernels

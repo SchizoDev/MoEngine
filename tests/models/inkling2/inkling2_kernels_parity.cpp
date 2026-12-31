@@ -566,6 +566,217 @@ void test_bf16_f32_gemv_batch(std::mt19937& rng) {
     }
 }
 
+
+// ---- 6. Native MXFP8 x MXFP8 grouped MoE decode parity + width invariance (T=1..16) ----
+static uint8_t host_f32_to_e4m3(float x) {
+    if (x == 0.0f) return 0u;
+    const uint8_t sign = (x < 0.0f) ? 0x80u : 0x00u;
+    float a = std::fabs(x);
+    if (a > 448.0f) a = 448.0f;
+    uint8_t best = 0u;
+    float best_err = std::fabs(a);
+    for (int code = 1; code <= 126; ++code) {
+        const int exp = (code >> 3) & 0xF;
+        const int man = code & 0x7;
+        float val;
+        if (exp == 0) val = std::ldexp(static_cast<float>(man) / 8.0f, -6);
+        else val = std::ldexp(1.0f + static_cast<float>(man) / 8.0f, exp - 7);
+        const float err = std::fabs(a - val);
+        if (err < best_err || (err == best_err && ((code & 1) == 0))) {
+            best_err = err;
+            best = static_cast<uint8_t>(code);
+        }
+    }
+    return static_cast<uint8_t>(sign | best);
+}
+
+static float host_e4m3_to_f32(uint8_t code) {
+    const float sign = (code & 0x80u) ? -1.0f : 1.0f;
+    const int exp = (code >> 3) & 0xF;
+    const int man = code & 0x7;
+    if (exp == 0xF && man == 0x7) return 0.0f;
+    if (exp == 0) return sign * std::ldexp(static_cast<float>(man) / 8.0f, -6);
+    return sign * std::ldexp(1.0f + static_cast<float>(man) / 8.0f, exp - 7);
+}
+
+static float host_ue8m0_to_f32(uint8_t u) {
+    if (u == 0xFFu) return 0.0f;
+    if (u == 0u) return std::ldexp(1.0f, -127);
+    return std::ldexp(1.0f, static_cast<int>(u) - 127);
+}
+
+static std::vector<float> host_mxfp8_quant_dequant(const float* x, int n_in) {
+    std::vector<float> out(static_cast<size_t>(n_in), 0.0f);
+    for (int g = 0; g < n_in / 32; ++g) {
+        float amax = 0.0f;
+        for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(x[g * 32 + i]));
+        uint8_t exp_u8 = 0u;
+        float sc = 0.0f;
+        if (amax > 0.0f) {
+            const float raw = amax * (1.0f / 448.0f);
+            if (raw > 1.17549435e-38f) {
+                uint32_t bits = 0;
+                std::memcpy(&bits, &raw, 4);
+                uint32_t e = ((bits + 0x007FFFFFu) & 0x7F800000u) >> 23;
+                if (e > 254u) e = 254u;
+                exp_u8 = static_cast<uint8_t>(e);
+                sc = host_ue8m0_to_f32(exp_u8);
+            } else {
+                sc = host_ue8m0_to_f32(0u);
+            }
+        }
+        const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+        for (int i = 0; i < 32; ++i) {
+            const uint8_t q = host_f32_to_e4m3(x[g * 32 + i] * inv);
+            out[static_cast<size_t>(g * 32 + i)] = host_e4m3_to_f32(q) * sc;
+        }
+    }
+    return out;
+}
+
+static void test_mxfp8_expert_grouped(std::mt19937& rng) {
+    std::printf("[6] testing native MXFP8 x MXFP8 grouped MoE decode (FP64 ref + width invariance)...\n");
+    const int H = 256, F = 128, E = 4, K = 2, max_T = 16;
+    const float gcap = 4.0f, ucap = 25.0f;
+    const int sb_h = H / 128, sb_f = F / 128;
+    const size_t gu_b = static_cast<size_t>(F) * sb_h * 132ull;
+    const size_t dn_b = static_cast<size_t>(H) * sb_f * 132ull;
+    const size_t blob_b = 2ull * gu_b + dn_b;
+
+    std::uniform_int_distribution<int> exp_dist(122, 126);
+    std::uniform_int_distribution<int> code_dist(0, 125);
+    std::uniform_int_distribution<int> sign_dist(0, 1);
+
+    std::vector<std::vector<uint8_t>> blobs(static_cast<size_t>(E));
+    std::vector<uint8_t> all_blobs(static_cast<size_t>(E) * blob_b, 0u);
+    for (int e = 0; e < E; ++e) {
+        blobs[e].resize(blob_b, 0u);
+        auto fill_mat = [&](size_t off, int rows, int n_sb) {
+            for (int r = 0; r < rows; ++r) {
+                for (int sb = 0; sb < n_sb; ++sb) {
+                    uint8_t* p = blobs[e].data() + off + (static_cast<size_t>(r) * n_sb + sb) * 132ull;
+                    for (int s = 0; s < 4; ++s) p[s] = static_cast<uint8_t>(exp_dist(rng));
+                    for (int i = 0; i < 128; ++i) {
+                        p[4 + i] = static_cast<uint8_t>((sign_dist(rng) << 7) | code_dist(rng));
+                    }
+                }
+            }
+        };
+        fill_mat(0, F, sb_h);
+        fill_mat(gu_b, F, sb_h);
+        fill_mat(2ull * gu_b, H, sb_f);
+        std::memcpy(all_blobs.data() + static_cast<size_t>(e) * blob_b, blobs[e].data(), blob_b);
+    }
+    DevBuf<uint8_t> d_blobs(all_blobs.size());
+    d_blobs.upload(all_blobs);
+
+    auto deq_row = [&](int e, size_t mat_off, int row, int n_in) {
+        const int n_sb = n_in / 128;
+        const uint8_t* p = blobs[e].data() + mat_off + static_cast<size_t>(row) * n_sb * 132ull;
+        std::vector<double> w(static_cast<size_t>(n_in), 0.0);
+        for (int sb = 0; sb < n_sb; ++sb) {
+            const uint8_t* b = p + static_cast<size_t>(sb) * 132ull;
+            for (int s = 0; s < 4; ++s) {
+                const double sc = static_cast<double>(host_ue8m0_to_f32(b[s]));
+                for (int i = 0; i < 32; ++i) {
+                    w[static_cast<size_t>(sb * 128 + s * 32 + i)] = sc * static_cast<double>(host_e4m3_to_f32(b[4 + s * 32 + i]));
+                }
+            }
+        }
+        return w;
+    };
+
+    std::vector<float> h_x(static_cast<size_t>(max_T) * H);
+    {
+        std::uniform_real_distribution<float> xdist(-0.5f, 0.5f);
+        for (float& v : h_x) v = xdist(rng);
+    }
+    DevBuf<float> d_x(h_x.size());
+    d_x.upload(h_x);
+
+    const int max_pairs = max_T * K;
+    const size_t scr_b = mxfp8_expert_grouped_scratch_bytes(max_T, max_pairs, H, F);
+    DevBuf<uint8_t> d_scr(scr_b);
+    DevBuf<float> d_y(static_cast<size_t>(max_pairs) * H);
+
+    auto run_T = [&](int T) {
+        std::vector<unsigned long long> g_ptr;
+        std::vector<int32_t> g_start{0}, e_dst, e_tok;
+        for (int e = 0; e < E; ++e) {
+            int added = 0;
+            for (int t = 0; t < T; ++t) {
+                for (int k = 0; k < K; ++k) {
+                    if (((t + k) % E) == e) {
+                        e_dst.push_back(t * K + k);
+                        e_tok.push_back(t);
+                        ++added;
+                    }
+                }
+            }
+            if (added > 0) {
+                g_ptr.push_back(e == 3 ? 0ull : reinterpret_cast<unsigned long long>(d_blobs.ptr + static_cast<size_t>(e) * blob_b));
+                g_start.push_back(static_cast<int32_t>(e_dst.size()));
+            }
+        }
+        const int ng = static_cast<int>(g_ptr.size());
+        DevBuf<unsigned long long> d_gp(g_ptr.size()); d_gp.upload(g_ptr);
+        DevBuf<int32_t> d_gs(g_start.size()); d_gs.upload(g_start);
+        DevBuf<int32_t> d_ng(1); d_ng.upload({ng});
+        DevBuf<int32_t> d_ed(e_dst.size()); d_ed.upload(e_dst);
+        DevBuf<int32_t> d_et(e_tok.size()); d_et.upload(e_tok);
+        CUDA_OK(cudaMemset(d_y.ptr, 0, static_cast<size_t>(max_pairs) * H * sizeof(float)));
+        mxfp8_expert_grouped(d_gp.ptr, d_gs.ptr, d_ng.ptr, d_ed.ptr, d_et.ptr,
+                             T, ng, T * K, H, F, gcap, ucap, d_x.ptr, d_scr.ptr, d_y.ptr, nullptr);
+        CUDA_OK(cudaDeviceSynchronize());
+        return d_y.download();
+    };
+
+    const auto y16 = run_T(16);
+    for (int T : {1, 2, 4, 8}) {
+        const auto yT = run_T(T);
+        for (int p = 0; p < T * K; ++p) {
+            const bool eq = std::memcmp(yT.data() + static_cast<size_t>(p) * H,
+                                        y16.data() + static_cast<size_t>(p) * H,
+                                        static_cast<size_t>(H) * sizeof(float)) == 0;
+            CHECK(eq, "mxfp8_expert_grouped width invariance T=%d vs T=16 pair=%d", T, p);
+        }
+    }
+
+    const auto x0_q = host_mxfp8_quant_dequant(h_x.data(), H);
+    for (int k = 0; k < K; ++k) {
+        const int e = k;
+        std::vector<float> h_ref(static_cast<size_t>(F), 0.0f);
+        for (int r = 0; r < F; ++r) {
+            const auto wg = deq_row(e, 0, r, H);
+            const auto wu = deq_row(e, gu_b, r, H);
+            double sg = 0.0, su = 0.0;
+            for (int i = 0; i < H; ++i) {
+                sg += wg[i] * static_cast<double>(x0_q[i]);
+                su += wu[i] * static_cast<double>(x0_q[i]);
+            }
+            const double gc = gcap * std::tanh(sg / gcap);
+            const double uc = ucap * std::tanh(su / ucap);
+            const double sig = 1.0 / (1.0 + std::exp(-sg));
+            h_ref[r] = static_cast<float>(gc * sig * uc);
+        }
+        const auto h_q = host_mxfp8_quant_dequant(h_ref.data(), F);
+        std::vector<float> y_ref(static_cast<size_t>(H), 0.0f);
+        for (int r = 0; r < H; ++r) {
+            const auto wd = deq_row(e, 2ull * gu_b, r, F);
+            double sd = 0.0;
+            for (int i = 0; i < F; ++i) sd += wd[i] * static_cast<double>(h_q[i]);
+            y_ref[r] = static_cast<float>(sd);
+        }
+        std::vector<float> got(y16.begin() + static_cast<size_t>(k) * H,
+                               y16.begin() + static_cast<size_t>(k + 1) * H);
+        const float err = max_abs_diff(got, y_ref);
+        CHECK(err < 1e-2f, "mxfp8_expert_grouped fp64 ref k=%d max_abs=%g", k, err);
+    }
+    float max_spilled = 0.0f;
+    for (int i = 0; i < H; ++i) max_spilled = std::max(max_spilled, std::fabs(y16[static_cast<size_t>(2 * K + 1) * H + i]));
+    CHECK(max_spilled == 0.0f, "mxfp8_expert_grouped null-blob skip max=%g", max_spilled);
+}
+
 }  // namespace
 
 int main() {
@@ -580,6 +791,7 @@ int main() {
     test_attention_decode_prefill_and_width_invariance(rng);
     test_moe_combine_and_softcap(rng);
     test_bf16_f32_gemv_batch(rng);
+    test_mxfp8_expert_grouped(rng);
     if (g_failures > 0) {
         std::fprintf(stderr, "inkling2_kernels_parity: %d FAILURES\n", g_failures);
         return 1;

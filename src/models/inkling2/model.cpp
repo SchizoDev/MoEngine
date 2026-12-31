@@ -659,9 +659,6 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         cpu_nvfp4_fmt_.up_softcap = meta_.mlp_up_softcap;
     }
     if (meta_.n_mxfp8_layers > 0) {
-        gpu_mxfp8_layout_ = kernels::native_expert_layout(46, 46, H, meta_.intermediate_size);
-        gpu_mxfp8_layout_.gate_softcap = meta_.mlp_gate_softcap;
-        gpu_mxfp8_layout_.up_softcap = meta_.mlp_up_softcap;
         if (!kernels::cpu::native_fmt(46, 46, H, meta_.intermediate_size, cpu_mxfp8_fmt_, err)) {
             return {model::Status::Error, "inkling2: CPU MXFP8 fmt failed: " + err};
         }

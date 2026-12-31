@@ -12,7 +12,7 @@
 #include "moengine/core/loader.hpp"
 #include "moengine/kernels/cpu/native_expert.hpp"
 #include "moengine/kernels/cpu/pool.hpp"
-#include "moengine/kernels/iq_kernels.hpp"
+#include "moengine/kernels/native_expert_grouped.hpp"
 #include "moengine/model/adapter.hpp"
 #include "moengine/model/batch_driver.hpp"
 #include "moengine/models/inkling2/direct_checkpoint.hpp"
@@ -122,7 +122,6 @@ public:
     uint64_t mxfp8_layer_bytes() const { return mxfp8_layer_bytes_; }
 
     const kernels::NativeExpertLayout& gpu_nvfp4_layout() const { return gpu_nvfp4_layout_; }
-    const kernels::NativeExpertLayout& gpu_mxfp8_layout() const { return gpu_mxfp8_layout_; }
     const kernels::cpu::NativeFmt& cpu_nvfp4_fmt() const { return cpu_nvfp4_fmt_; }
     const kernels::cpu::NativeFmt& cpu_mxfp8_fmt() const { return cpu_mxfp8_fmt_; }
 
@@ -195,7 +194,6 @@ private:
 
     // Expert kernel layouts
     kernels::NativeExpertLayout gpu_nvfp4_layout_;
-    kernels::NativeExpertLayout gpu_mxfp8_layout_;
     kernels::cpu::NativeFmt cpu_nvfp4_fmt_;
     kernels::cpu::NativeFmt cpu_mxfp8_fmt_;
 

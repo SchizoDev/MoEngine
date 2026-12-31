@@ -1,8 +1,7 @@
-// include/moengine/kernels/mx_screen.hpp - the argmax of an MXFP8 head (block_mxfp8 rows, row r = token r) over one q8_1
-// activation, screened by a 2-bit copy of every row (head_proxy.cuh, as q80_screen.hpp screens a Q8_0 head): the
-// approximate pass over the copy, the rows near its best scored exactly (native_mxfp8_mmvq_rows: the bits of the head's
-// own logits), the exact best is the pick.  A draft head: the pick is the full head's whenever its best row is among the
-// rescored ones.
+// include/moengine/kernels/mx_screen.hpp - the argmax of an MXFP8 or verbatim BF16 head over one FP32
+// activation, screened by a 2-bit copy of every row (head_proxy.cuh): the approximate pass scores every row
+// directly against FP32 activations (zero q8_1/dp4a), then the rows near its best are rescored exactly against
+// the full head weights. A Speculative-only draft head: every drafted token is verified exactly by the target.
 #pragma once
 
 #include <cstddef>
@@ -22,16 +21,15 @@ void mx_screen_pack_bf16(const void* head_bf16, int n_in, int64_t n_rows, void* 
 /// Repacks rows row0 .. row0 + n of a copy of `n_rows` rows (a head's rows rewritten in place). Capturable.
 void mx_screen_pack_rows(const void* head_mxfp8, int n_in, int64_t n_rows, int64_t row0, int64_t n, void* screen,
                          void* stream);
-/// out_id = the head's argmax over x_q8_1 (n_in values as q8_1 blocks), the lowest row on a tie; `map` (device, may be
-/// null): a subset head's rows' tokens, out_id the pick's token.  out_prob / out_logprob, when given: the pick's softmax
-/// probability over the head's rows (its log), the copy's approximate terms with the rescored rows' exact ones.
-/// Capturable.
-void mx_screen_top1(const void* screen, const void* head_mxfp8, const void* x_q8_1, int n_in, int64_t n_rows,
+/// out_id = the MXFP8 head's argmax over x_f32 (n_in FP32 values), the lowest row on a tie; `map` (device, may be
+/// null): a subset head's rows' tokens, out_id the pick's token. out_prob / out_logprob, when given: the pick's
+/// softmax probability over the head's rows (its log), the copy's approximate terms with the rescored rows' exact
+/// ones. Capturable.
+void mx_screen_top1(const void* screen, const void* head_mxfp8, const float* x_f32, int n_in, int64_t n_rows,
                     const int32_t* map, void* scratch, int32_t* out_id, float* out_prob, float* out_logprob, void* stream);
-/// As mx_screen_top1, for a verbatim BF16 head: the approximate pass uses `x_q8_1` (the q8_1 quantization of
-/// `x_f32`), and the exact rescoring uses the head's BF16 rows against the BF16-rounded `x_f32` (the head's own
-/// dense_linear contract at one token), so the pick's logit is the head's for every rescored row.
-void mx_screen_top1_bf16(const void* screen, const void* head_bf16, const void* x_q8_1, const float* x_f32, int n_in,
+/// As mx_screen_top1, for a verbatim BF16 head: both the approximate pass and exact rescoring consume `x_f32`
+/// directly (exact rescoring uses BF16-rounded `x_f32` matching the head's dense_linear contract at T=1).
+void mx_screen_top1_bf16(const void* screen, const void* head_bf16, const float* x_f32, int n_in,
                          int64_t n_rows, const int32_t* map, void* scratch, int32_t* out_id, float* out_prob,
                          float* out_logprob, void* stream);
 
