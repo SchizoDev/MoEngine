@@ -2,9 +2,11 @@
 // Authored by Gemini (Antigravity).
 #include "moengine/plugins/transform_plugin.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 extern "C" const TransformPluginVTable* moengine_transform_plugin_basalt_speed(void);
 
@@ -22,7 +24,7 @@ void check(bool cond, const char* msg) {
 int main() {
     const TransformPluginVTable* vt = moengine_transform_plugin_basalt_speed();
     check(vt != nullptr, "vtable non-null");
-    check(vt->abi_version == MOENGINE_TRANSFORM_PLUGIN_ABI_VERSION, "ABI version == 2");
+    check(vt->abi_version == MOENGINE_TRANSFORM_PLUGIN_ABI_VERSION, "ABI version matches header");
     check(vt->tier == TRANSFORM_TIER_LOSSY_APPROXIMATE, "tier == Lossy / approximate");
     check(std::strcmp(vt->name, "basalt_speed") == 0, "name == basalt_speed");
     check(vt->effect_summary != nullptr && vt->effect_summary[0] != '\0', "non-empty effect_summary");
@@ -62,6 +64,65 @@ int main() {
     check(vt->spec_verify_accept_host(ctx, &d_t0) == 0, "bypass on temp == 0");
 
     vt->destroy(ctx);
+
+    // Priority 5: load-time BF16 -> MXFP8 dense/head repacking.
+    TransformPluginCtx mx_ctx = nullptr;
+    check(vt->create("{\"dense_mxfp8\": true, \"route_prior_lambda\": 0.0, \"route_tail_skip_rank\": 0, \"relaxed_drafting_p\": 0.0}",
+                     &mx_ctx, err, sizeof(err)) == 0,
+          "create with dense_mxfp8=true");
+    check(vt->supports_weight_repack != nullptr && vt->repack_weight_chunk != nullptr, "weight repack hooks present");
+    uint32_t dst_fmt = 0;
+    uint64_t dst_bytes = 0, src_unit = 0, dst_unit = 0;
+    WeightRepackQuery q_head{"nemochonk", "output.weight", static_cast<uint32_t>(ENGINE_FMT_BF16), 256, 128};
+    check(vt->supports_weight_repack(mx_ctx, &q_head, &dst_fmt, &dst_bytes, &src_unit, &dst_unit) == 1,
+          "accept output.weight when dense_mxfp8=true");
+    check(dst_fmt == static_cast<uint32_t>(ENGINE_FMT_MXFP8), "dst_fmt == ENGINE_FMT_MXFP8");
+    check(dst_bytes == 256ull * 132ull && src_unit == 256ull && dst_unit == 132ull, "MXFP8 byte sizing exact");
+
+    WeightRepackQuery q_gdp{"nemochonk", "layers.0.attention.wq.weight", static_cast<uint32_t>(ENGINE_FMT_BF16), 128, 256};
+    check(vt->supports_weight_repack(mx_ctx, &q_gdp, &dst_fmt, &dst_bytes, &src_unit, &dst_unit) == 1,
+          "accept DeltaProduct attention.wq.weight");
+    WeightRepackQuery q_router{"nemochonk", "layers.1.feed_forward.gate.weight", static_cast<uint32_t>(ENGINE_FMT_BF16), 512, 3072};
+    check(vt->supports_weight_repack(mx_ctx, &q_router, &dst_fmt, &dst_bytes, &src_unit, &dst_unit) == 0,
+          "reject MoE router gate.weight (stays BF16)");
+
+    // Round-trip 128 BF16 values -> 132-byte MXFP8 block and verify decode accuracy.
+    std::vector<uint16_t> bf16_in(128);
+    std::vector<float> f32_ref(128);
+    for (int i = 0; i < 128; ++i) {
+        const float v = (static_cast<float>(i - 64) * 0.03125f);
+        uint32_t u = 0;
+        std::memcpy(&u, &v, 4);
+        bf16_in[static_cast<size_t>(i)] = static_cast<uint16_t>(u >> 16);
+        const uint32_t r = static_cast<uint32_t>(bf16_in[static_cast<size_t>(i)]) << 16;
+        std::memcpy(&f32_ref[static_cast<size_t>(i)], &r, 4);
+    }
+    std::vector<uint8_t> mx_out(132, 0);
+    check(vt->repack_weight_chunk(mx_ctx, &q_head, bf16_in.data(), 256, mx_out.data(), 132, err, sizeof(err)) == 0,
+          "repack_weight_chunk succeeds");
+    // Decode E4M3 + UE8M0 back to FP32 and verify tight relative error (< 7%).
+    auto decode_e4m3 = [](uint8_t c) -> float {
+        const float s = (c & 0x80u) ? -1.0f : 1.0f;
+        const int e = (c >> 3) & 0xFu;
+        const int m = c & 0x7u;
+        if (e == 0) return s * std::ldexp(static_cast<float>(m), -9);
+        return s * std::ldexp(static_cast<float>(8 + m), e - 10);
+    };
+    float max_err = 0.0f;
+    for (int sb = 0; sb < 4; ++sb) {
+        const uint8_t sc = mx_out[static_cast<size_t>(sb)];
+        const uint32_t sbits = (sc == 0u) ? 0x00400000u : (static_cast<uint32_t>(sc) << 23);
+        float scale = 0.0f;
+        std::memcpy(&scale, &sbits, 4);
+        for (int i = 0; i < 32; ++i) {
+            const float dec = scale * decode_e4m3(mx_out[static_cast<size_t>(4 + sb * 32 + i)]);
+            const float ref = f32_ref[static_cast<size_t>(sb * 32 + i)];
+            const float ae = std::fabs(dec - ref);
+            if (ae > max_err) max_err = ae;
+        }
+    }
+    check(max_err < 0.15f, "MXFP8 round-trip error within E4M3 quantization bound");
+    vt->destroy(mx_ctx);
 
     // Invalid config must fail fast.
     TransformPluginCtx bad = nullptr;

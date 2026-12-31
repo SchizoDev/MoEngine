@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define MOENGINE_TRANSFORM_PLUGIN_ABI_VERSION 2
+#define MOENGINE_TRANSFORM_PLUGIN_ABI_VERSION 3
 
 typedef void* TransformPluginCtx;
 
@@ -27,6 +27,7 @@ enum TransformKindFlags : uint32_t {
     TRANSFORM_KIND_LINEAR_OVERRIDE = 1u << 2,  // Opt-in compute-bound dense linear override (probed at init)
     TRANSFORM_KIND_MOE_ROUTE       = 1u << 3,  // Opt-in MoE router score bias / post-topk residency hook
     TRANSFORM_KIND_SPEC_VERIFY     = 1u << 4,  // Opt-in host-side speculative verification rule
+    TRANSFORM_KIND_WEIGHT_REPACK   = 1u << 5,  // Opt-in load-time weight repacking (CPU host-chunk converter)
 };
 
 enum TransformTier : uint32_t {
@@ -83,6 +84,14 @@ struct SpecVerifyHostDesc {
     uint32_t     flags;                 // SpecVerifyFlags
 };
 
+struct WeightRepackQuery {
+    const char* arch;         // model architecture id
+    const char* tensor_name;  // checkpoint tensor name, e.g., "output.weight"
+    uint32_t    src_fmt;      // EngineQuantFmt of the checkpoint tensor (e.g., ENGINE_FMT_BF16)
+    int32_t     rows;
+    int32_t     cols;
+};
+
 struct TransformPluginVTable {
     const char* name;            // e.g., "basalt_speed", "kv_q4_demo"
     const char* effect_summary;  // Human-readable accuracy impact recorded in CommonOptions::lossy & INFO effect_summary=
@@ -130,6 +139,19 @@ struct TransformPluginVTable {
     // Host-side speculative verify hook (MANDATORY when kind_flags & TRANSFORM_KIND_SPEC_VERIFY)
     // Returns 1 to accept draft token, 0 to fall back to standard rejection sampling.
     int (*spec_verify_accept_host)(TransformPluginCtx ctx, const SpecVerifyHostDesc* desc);
+
+    // 6. v3 Load-Time Weight Repack Hooks (MANDATORY when kind_flags & TRANSFORM_KIND_WEIGHT_REPACK)
+    // `supports_weight_repack` returns 1 if the plugin wants to repack this tensor at load time,
+    // populating destination format, total destination bytes, and chunk input/output granularities.
+    // `repack_weight_chunk` must be thread-safe (invoked concurrently across loader worker threads)
+    // and returns 0 on success, non-zero on error.
+    int (*supports_weight_repack)(TransformPluginCtx ctx, const WeightRepackQuery* query,
+                                  uint32_t* out_dst_fmt, uint64_t* out_dst_bytes,
+                                  uint64_t* out_src_chunk_bytes, uint64_t* out_dst_chunk_bytes);
+    int (*repack_weight_chunk)(TransformPluginCtx ctx, const WeightRepackQuery* query,
+                               const void* src_host, uint64_t src_bytes,
+                               void* dst_host, uint64_t dst_bytes,
+                               char* err, size_t err_len);
 };
 
 #ifdef __cplusplus

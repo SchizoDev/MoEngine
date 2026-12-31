@@ -28,6 +28,11 @@ struct PendingTensor {
     bool to_f32 = false;
     bool to_mxfp8 = false;
     bool mxfp8_scaled = false;
+    bool custom_repack = false;
+    int32_t rows = 0;
+    int32_t cols = 0;
+    uint64_t custom_src_unit = 0;
+    uint64_t custom_dst_unit = 0;
     int qscale_file = -1;
     uint64_t qscale_off = 0;
     uint64_t off = 0;
@@ -563,7 +568,8 @@ model::Result NemochonkModel::plan(const model::LoadRequest& req, core::LoadPlan
     for (const auto& [tname, tcfg] : req.transforms) {
         const TransformPluginVTable* vt = plugins::PluginRegistry::instance().find_transform(tname);
         if (vt == nullptr) continue;
-        if ((vt->kind_flags & (TRANSFORM_KIND_LINEAR_OVERRIDE | TRANSFORM_KIND_MOE_ROUTE | TRANSFORM_KIND_SPEC_VERIFY)) == 0u) {
+        if ((vt->kind_flags & (TRANSFORM_KIND_LINEAR_OVERRIDE | TRANSFORM_KIND_MOE_ROUTE |
+                               TRANSFORM_KIND_SPEC_VERIFY | TRANSFORM_KIND_WEIGHT_REPACK)) == 0u) {
             continue;
         }
         auto exec = std::make_unique<plugins::TransformGpuExecutor>();
@@ -640,7 +646,7 @@ model::Result NemochonkModel::plan(const model::LoadRequest& req, core::LoadPlan
         return true;
     };
 
-    int mxfp8_matrices = 0, mxfp8_scaled_matrices = 0, bf16_matrices = 0;
+    int mxfp8_matrices = 0, mxfp8_scaled_matrices = 0, mxfp8_repacked_matrices = 0, bf16_matrices = 0;
     auto add_bf16_dense = [&](const std::string& name, DenseMatrix* dst, std::string& err) -> bool {
         const safetensors::TensorEntry* te = idx.find(name);
         if (!te) {
@@ -698,6 +704,41 @@ model::Result NemochonkModel::plan(const model::LoadRequest& req, core::LoadPlan
         std::string qshard;
         const safetensors::TensorEntry* qs = idx.find(qname, &qshard);
         if (!qs) {
+            if (xform_ != nullptr && xform_->has_weight_repack()) {
+                WeightRepackQuery wq{};
+                wq.arch = "nemochonk";
+                wq.tensor_name = name.c_str();
+                wq.src_fmt = static_cast<uint32_t>(ENGINE_FMT_BF16);
+                wq.rows = rows;
+                wq.cols = cols;
+                uint32_t dst_fmt = 0;
+                uint64_t dst_bytes = 0, src_unit = 0, dst_unit = 0;
+                const uint64_t expect_mx8 = static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols / 128) * 132ull;
+                if (xform_->supports_weight_repack(wq, dst_fmt, dst_bytes, src_unit, dst_unit) &&
+                    dst_fmt == static_cast<uint32_t>(ENGINE_FMT_MXFP8) && dst_bytes == expect_mx8 &&
+                    src_unit > 0 && dst_unit > 0) {
+                    total_dev = align_up(total_dev, 256);
+                    const uint64_t off = total_dev;
+                    PendingTensor pt;
+                    pt.name = name;
+                    pt.custom_repack = true;
+                    pt.rows = rows;
+                    pt.cols = cols;
+                    pt.custom_src_unit = src_unit;
+                    pt.custom_dst_unit = dst_unit;
+                    pt.off = off;
+                    pt.out_bytes = dst_bytes;
+                    pt.dst_ptr = reinterpret_cast<void**>(&dst->planes);
+                    pending.push_back(std::move(pt));
+                    total_dev += dst_bytes;
+                    dst->rows = rows;
+                    dst->cols = cols;
+                    dst->bf16 = false;
+                    ++mxfp8_matrices;
+                    ++mxfp8_repacked_matrices;
+                    return true;
+                }
+            }
             return add_bf16_dense(name, dst, err);
         }
         int qscale_file = -1;
@@ -943,7 +984,26 @@ model::Result NemochonkModel::plan(const model::LoadRequest& req, core::LoadPlan
         item.bytes = te->nbytes();
         item.dev = base + pt.off;
         item.device = dev;
-        if (pt.to_mxfp8) {
+        if (pt.custom_repack) {
+            item.conv = core::Conv::Custom;
+            item.custom_src_unit = pt.custom_src_unit;
+            item.custom_dst_unit = pt.custom_dst_unit;
+            auto* xf = xform_.get();
+            std::string tname = pt.name;
+            const int32_t trows = pt.rows;
+            const int32_t tcols = pt.cols;
+            item.custom_conv = [xf, tname = std::move(tname), trows, tcols](
+                                   const uint8_t* src, uint64_t sb, uint8_t* dst, uint64_t db,
+                                   std::string& cerr) -> bool {
+                WeightRepackQuery wq{};
+                wq.arch = "nemochonk";
+                wq.tensor_name = tname.c_str();
+                wq.src_fmt = static_cast<uint32_t>(ENGINE_FMT_BF16);
+                wq.rows = trows;
+                wq.cols = tcols;
+                return xf->repack_weight_chunk(wq, src, sb, dst, db, cerr) == 0;
+            };
+        } else if (pt.to_mxfp8) {
             item.conv = core::Conv::Bf16ToMxfp8Scaled;
             item.scale_file = pt.qscale_file;
             item.scale_off = pt.qscale_off;
@@ -1006,9 +1066,9 @@ model::Result NemochonkModel::plan(const model::LoadRequest& req, core::LoadPlan
     }
 
     moengine::log::info("moengine nemochonk",
-                      "planned %.2f GiB dense weights in VRAM (MXFP8: %d, %d with release qscale_weight; BF16: %d)",
+                      "planned %.2f GiB dense weights in VRAM (MXFP8: %d, %d release qscale, %d plugin-repacked; BF16: %d)",
                       static_cast<double>(weight_bytes_) / (1024.0 * 1024.0 * 1024.0),
-                      mxfp8_matrices, mxfp8_scaled_matrices, bf16_matrices);
+                      mxfp8_matrices, mxfp8_scaled_matrices, mxfp8_repacked_matrices, bf16_matrices);
     return {};
 }
 

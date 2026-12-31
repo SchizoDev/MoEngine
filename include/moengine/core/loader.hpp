@@ -33,6 +33,7 @@ enum class Conv : uint8_t {
     WidenF16,           ///< fp16 -> f32, exact
     Bf16ToF32,          ///< bf16 -> f32, exact
     Bf16ToMxfp8Scaled,  ///< bf16 -> MXFP8 type 46 with official F32 power-of-two .qscale_weight scales
+    Custom,             ///< caller/plugin-supplied host-chunk conversion callback
 };
 
 /// The bytes a converted range of `in` file bytes takes at its destination.
@@ -58,6 +59,11 @@ struct LoadItem {
     /// scale per 256 bytes of BF16 source, i.e. one 4-float block per 128 values).
     int scale_file = -1;
     uint64_t scale_off = 0;
+    /// Conv::Custom chunk granularities and thread-safe host-buffer converter callback.
+    uint64_t custom_src_unit = 0;
+    uint64_t custom_dst_unit = 0;
+    std::function<bool(const uint8_t* src, uint64_t src_bytes,
+                       uint8_t* dst, uint64_t dst_bytes, std::string& err)> custom_conv;
 };
 
 /// An ordered list of items over a set of files.

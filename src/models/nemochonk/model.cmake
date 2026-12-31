@@ -25,7 +25,7 @@ add_library(model_nemochonk STATIC
   src/models/nemochonk/load/direct_checkpoint.cpp)
 target_include_directories(model_nemochonk PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
 target_link_libraries(model_nemochonk PUBLIC artifact model tokenizer engine_session nemochonk_kernels kernels kernels_cpu_native window_gemm prefill_fp4 prefill_mxfp8 core
-  spec_dflash2 spec_dflash2_host moengine_safetensors vision_core ${_gpu_runtime_target} ${_gpu_blas_target})
+  spec_dflash2 spec_dflash2_host moengine_safetensors moengine_plugins_gpu vision_core ${_gpu_runtime_target} ${_gpu_blas_target})
 
 if(BUILD_TESTING)
   add_executable(dsa_kernels_parity tests/models/nemochonk/dsa_kernels_parity.cpp)

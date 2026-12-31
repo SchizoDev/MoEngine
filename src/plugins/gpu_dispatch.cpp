@@ -317,4 +317,27 @@ int TransformGpuExecutor::spec_verify_accept_host(const SpecVerifyHostDesc& desc
     return vtable_->spec_verify_accept_host(ctx_, &desc);
 }
 
+bool TransformGpuExecutor::supports_weight_repack(const WeightRepackQuery& query, uint32_t& out_dst_fmt,
+                                                  uint64_t& out_dst_bytes, uint64_t& out_src_chunk_bytes,
+                                                  uint64_t& out_dst_chunk_bytes) const {
+    if (!has_weight_repack()) return false;
+    return vtable_->supports_weight_repack(ctx_, &query, &out_dst_fmt, &out_dst_bytes,
+                                           &out_src_chunk_bytes, &out_dst_chunk_bytes) != 0;
+}
+
+int TransformGpuExecutor::repack_weight_chunk(const WeightRepackQuery& query, const void* src_host, uint64_t src_bytes,
+                                              void* dst_host, uint64_t dst_bytes, std::string& err) const {
+    if (!has_weight_repack()) {
+        err = "transform plugin does not support weight repacking";
+        return -1;
+    }
+    char buf[256] = {};
+    const int rc = vtable_->repack_weight_chunk(ctx_, &query, src_host, src_bytes, dst_host, dst_bytes,
+                                                buf, sizeof(buf));
+    if (rc != 0) {
+        err = buf[0] != '\0' ? std::string(buf) : "transform plugin weight repack chunk failed";
+    }
+    return rc;
+}
+
 }  // namespace moengine::plugins

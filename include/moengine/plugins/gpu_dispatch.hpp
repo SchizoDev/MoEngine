@@ -118,6 +118,10 @@ public:
         return bound() && (vtable_->kind_flags & TRANSFORM_KIND_SPEC_VERIFY) != 0u &&
                vtable_->spec_verify_accept_host != nullptr;
     }
+    bool has_weight_repack() const {
+        return bound() && (vtable_->kind_flags & TRANSFORM_KIND_WEIGHT_REPACK) != 0u &&
+               vtable_->supports_weight_repack != nullptr && vtable_->repack_weight_chunk != nullptr;
+    }
 
     bool warmup(cudaStream_t stream, std::string& err);
     uint64_t state_epoch() const;
@@ -129,6 +133,10 @@ public:
     int moe_route_score_bias(const MoERouteViewDev& view, StreamSlot slot, cudaStream_t stream) const;
     int moe_route_post_topk(const MoERouteViewDev& view, StreamSlot slot, cudaStream_t stream) const;
     int spec_verify_accept_host(const SpecVerifyHostDesc& desc) const;
+    bool supports_weight_repack(const WeightRepackQuery& query, uint32_t& out_dst_fmt, uint64_t& out_dst_bytes,
+                                uint64_t& out_src_chunk_bytes, uint64_t& out_dst_chunk_bytes) const;
+    int repack_weight_chunk(const WeightRepackQuery& query, const void* src_host, uint64_t src_bytes,
+                            void* dst_host, uint64_t dst_bytes, std::string& err) const;
 
 private:
     const TransformPluginVTable* vtable_ = nullptr;

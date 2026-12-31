@@ -143,6 +143,13 @@ bool validate_transform_plugin_vtable(const TransformPluginVTable* vtable, std::
         err = "transform plugin '" + std::string(vtable->name) + "': spec verify kind missing hook spec_verify_accept_host";
         return false;
     }
+    if ((vtable->kind_flags & TRANSFORM_KIND_WEIGHT_REPACK) != 0u) {
+        if (vtable->supports_weight_repack == nullptr || vtable->repack_weight_chunk == nullptr) {
+            err = "transform plugin '" + std::string(vtable->name) +
+                  "': weight repack kind missing supports_weight_repack or repack_weight_chunk";
+            return false;
+        }
+    }
     return true;
 }
 
