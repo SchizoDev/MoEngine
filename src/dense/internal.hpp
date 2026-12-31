@@ -8,7 +8,6 @@
 #include "moengine/kernels/window_gemm.hpp"
 #include "moengine/model/batch_driver.hpp"
 #include "moengine/plugins/gpu_dispatch.hpp"
-#include "moengine/prefill/moe_mmq.hpp"
 
 #include <cuda_runtime.h>
 
@@ -40,7 +39,6 @@ constexpr int kAttnSplits = 3;    // key splits the prompt attention may use: th
 constexpr int kTypePluginOpaque = 0;  // ENGINE_FMT_OPAQUE projections dispatched via PluginGpuExecutor::linear_group
 constexpr int kTypeF8 = 44;       // F8_E4M3 projections (Linear::type)
 constexpr int kTypeBf16 = 30;     // BF16 projections (Linear::type, window_gemm Format::Bf16)
-constexpr int kTypeQ8P = 108;     // Q8_0 in planes (window_gemm Format::Q8), made at load for the decode window
 constexpr int kTypeNvfp4Planes = 45;   // NVFP4_PLANES matrices (Linear::type, nvfp4_planes.hpp)
 constexpr int kTypeNvfp4PlanesW4A16 = 46;  // NVFP4 planes run with BF16 activations (W4A16)
 
@@ -110,7 +108,6 @@ struct WindowScratch {
     const float* x_last = nullptr;               // last FP32 activation vector passed to wact()/wnorm() for LoRA overlay
     void* xq = nullptr;                          // the window gemm's activations (bf16 rows)
     void* hq = nullptr;                          // the down product's (SwiGLU's bf16 rows)
-    void* x8 = nullptr;                          // MMQ's (q8_1 rows)
     kernels::wgemm::Workspace w8;                // the window gemm's split-K sums
     float* dacc = nullptr;                       // a batch window's block drafter features, packed
     float *z = nullptr;
@@ -121,7 +118,6 @@ struct WindowScratch {
     float* cat = nullptr;                        // the drafter's [embedding | hidden] rows
     float *lp = nullptr, *lp_scratch = nullptr;  // the drafter's picks (row_logprobs rows) and their scratch
     float *y = nullptr, *hl = nullptr;           // the GDN output rows; the drafter's head rows
-    int32_t *iota = nullptr, *bounds = nullptr;  // the products' row map and the window's rows
     int32_t* pos0 = nullptr;                     // the window's first cell (device), read by its attention
     // a batch window's: the packed GDN rows of the layer in hand (before they go to each session), its table
     float* rq = nullptr;
@@ -180,7 +176,7 @@ struct ChunkScratch {
     float* wpart = nullptr;                       // its window-gemm split-K workspace
     int32_t* wtick = nullptr;
     size_t wpart_n = 0, wtick_n = 0;
-    int32_t *tok = nullptr, *pos = nullptr, *iota = nullptr, *bounds = nullptr;
+    int32_t *tok = nullptr, *pos = nullptr;
     const float* x_plugin = nullptr;              // FP32 activations pointer for ENGINE_FMT_OPAQUE / mixed prefill projections
 };
 
@@ -207,7 +203,7 @@ class Model {
 public:
     Geometry g;
     Weights w;
-    Weights wd;   // the weights decode windows read: w, with a routed-expert model's dense Q8_0 matrices as Q8 planes (copies)
+    Weights wd;   // the weights decode windows read (native FP8/BF16/NVFP4 planes)
     Options o;
     Arena dec_arena, pre_arena, moe_arena, wmoe_arena;
     MoeScratch moe;                              // a prompt chunk's routed experts (kMoeTile rows)
@@ -246,8 +242,6 @@ public:
     int sessions_made = 0;                       // with the KV pool only the first session keeps the one-row windows' second
                                                  // GDN buffer (batch windows commit instead), so a slot costs less
     uint64_t last_fixed = 0;                     // with the KV pool: what a running slot takes from it at least
-    std::unique_ptr<prefill::mmq::Context> mmq;        // the decode windows' MMQ products
-    std::unique_ptr<prefill::mmq::Context> mmq_chunk;  // the prompt chunks' (their stream-k scratch apart from the windows')
     std::unique_ptr<plugins::PluginGpuExecutor> plugin_exec;   // optional Tier-2 format plugin executor (NULL on native .safetensors)
     // a prompt chunk runs on pre_stream, at the greatest priority: decode windows of other sessions (at the lowest) run
     // beside it in what it leaves

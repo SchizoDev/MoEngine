@@ -38,8 +38,6 @@ enum class Conv : uint8_t {
 /// The bytes a converted range of `in` file bytes takes at its destination.
 uint64_t conv_out_bytes(Conv conv, uint64_t in);
 
-/// `n` bf16 values (a multiple of 32) -> ggml's block_q8_0 (speculative-only DFlash2 drafter / parity tests).
-void quantize_bf16_q8_0(const uint16_t* bf16, uint64_t n, uint8_t* blocks);
 /// `n` bf16 values (a multiple of 128) -> MXFP8 type 46 blocks using official explicit F32 power-of-two per-32 `scales`.
 bool quantize_bf16_mxfp8_scaled(const uint16_t* bf16, const float* scales, uint64_t n, uint8_t* blocks, std::string& err);
 

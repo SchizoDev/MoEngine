@@ -40,6 +40,10 @@ core_libs=(
   libmodel_nemochonk.a
   libinkling2_kernels.a
   libmodel_inkling2.a
+  libdense_core.a
+  libspec_dflash2.a
+  libtiers.a
+  libexpert_tier.a
 )
 
 checked=0

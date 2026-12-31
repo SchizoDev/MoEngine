@@ -430,7 +430,7 @@ int ExpertTier::peer_take(int layer, const std::vector<int64_t>& ram_rows, int64
     const prefill::ShareRates& r = rates_[(size_t) layer];
     const double lead = r.sm_hz0 > 0 ? (double) tokens * pre_route_cycles / r.sm_hz0 : 0;
     return prefill::peer_take(r, ram_rows, main_rows, main_bytes, peer_rows, (double) s_.layers[(size_t) layer].blob_bytes,
-                              (double) (q8_1_bytes(2, s_.n_embd) - q8_1_bytes(1, s_.n_embd)),
+                              4.0 * (double) s_.n_embd,
                               4.0 * (double) s_.n_embd, lead);
 }
 
@@ -443,7 +443,7 @@ bool ExpertTier::open_share(size_t card, std::string& err) {
     d.n_embd = s_.n_embd;
     d.n_ff = s_.n_ff;
     d.group_bytes = (size_t) s_.share_stride * (size_t) d.launch_experts;
-    d.act_bytes = q8_1_bytes(s_.share_max_tokens, s_.n_embd);
+    d.act_bytes = (size_t) s_.share_max_tokens * (size_t) s_.n_embd * sizeof(float);
     d.max_tokens = s_.share_max_tokens;
     d.max_rows = (int64_t) s_.share_max_tokens * s_.top_k;
     d.n_expert = n_expert_;

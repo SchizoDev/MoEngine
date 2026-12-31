@@ -521,8 +521,25 @@ void parity_row_scales(int64_t rows, int64_t K) {
     cudaFree(d_w); cudaFree(d_x); cudaFree(d_rs); cudaFree(d_sc); cudaFree(d_rs1); cudaFree(act); cudaFree(d_y); cudaFree(d_y2);
 }
 
-// BF16 weights (rows x K) rounded as the block drafter rounds them at load: Q8_0 (quantize_bf16_q8_0) as Q8 planes, and those
-// Q8_0 blocks on to NVFP4 planes (from_q8).  Each product against the double product of (a) the BF16 weights, the rounding's
+static void test_quantize_bf16_q8_0(const uint16_t* bf16, uint64_t n, uint8_t* blocks) {
+    for (uint64_t b = 0; b < n / 32; ++b) {
+        float x[32], amax = 0.0f;
+        for (int i = 0; i < 32; ++i) {
+            const uint32_t u = (uint32_t) bf16[b * 32 + (uint64_t) i] << 16;
+            std::memcpy(&x[i], &u, 4);
+            amax = std::max(amax, std::fabs(x[i]));
+        }
+        const float d = amax / 127.0f;
+        const float id = d != 0.0f ? 1.0f / d : 0.0f;
+        uint8_t* o = blocks + b * 34;
+        const uint16_t dh = moengine::kernels::f16_from_f32(d);
+        std::memcpy(o, &dh, 2);
+        for (int i = 0; i < 32; ++i) o[2 + i] = (uint8_t) (int8_t) std::round(x[i] * id);
+    }
+}
+
+// BF16 weights (rows x K) rounded as the block drafter rounds them at load: legacy Q8_0 as Q8 planes, and direct
+// BF16 -> NVFP4 planes (from_bf16).  Each product against the double product of (a) the BF16 weights, the rounding's
 // cost, and (b) the rounded weights' own values (Q8: within the kernel's bf16 rounding of code x scale); rows bitwise
 // across T, past kRows too.
 void parity_drafter_rounding(int64_t rows, int64_t K, const char* name) {
@@ -530,15 +547,17 @@ void parity_drafter_rounding(int64_t rows, int64_t K, const char* name) {
     std::vector<uint16_t> w16((size_t) rows * K);
     for (size_t i = 0; i < w16.size(); ++i) w16[i] = bf16_of(0.02f * nd(rng) * (i % 97 == 0 ? 8.0f : 1.0f));   // a few outliers
     std::vector<uint8_t> blk((size_t) rows * (K / 32) * 34);
-    moengine::core::quantize_bf16_q8_0(w16.data(), w16.size(), blk.data());
+    test_quantize_bf16_q8_0(w16.data(), w16.size(), blk.data());
     uint8_t* d_blk = up(blk);
+    uint16_t* d_w16_src = up(w16);
     uint8_t *d_q8, *d_fp4;
     float* d_sc;
     cudaMalloc(&d_q8, blk.size());
     cudaMalloc(&d_fp4, np::bytes(rows, K));
     cudaMalloc(&d_sc, 16);
     wg::q8_planes(d_blk, rows, K, d_q8, nullptr);
-    np::from_q8(d_blk, rows, K, d_fp4, d_sc, nullptr);
+    np::from_bf16(d_w16_src, rows, K, d_fp4, d_sc, nullptr);
+    cudaFree(d_w16_src);
     Mat fp4{wg::Format::Nvfp4, rows, K, down((const uint8_t*) d_fp4, np::bytes(rows, K))};
     const float gs = down(d_sc, 1)[0];
     const int TT = 3 * R + 5;   // a commit's rows: several groups
@@ -637,16 +656,14 @@ void parity_drafter_ffn(int64_t N, int64_t ff) {
     auto rounded = [&](int64_t rows, int64_t K) {
         std::vector<uint16_t> w16((size_t) rows * K);
         for (auto& v : w16) v = bf16_of(0.03f * nd(rng));
-        std::vector<uint8_t> blk((size_t) rows * (K / 32) * 34);
-        moengine::core::quantize_bf16_q8_0(w16.data(), w16.size(), blk.data());
-        uint8_t* d_blk = up(blk);
+        uint16_t* d_w16 = up(w16);
         Rounded o;
         cudaMalloc(&o.d, np::bytes(rows, K));
         cudaMalloc(&o.sc, 16);
-        np::from_q8(d_blk, rows, K, o.d, o.sc, nullptr);
+        np::from_bf16(d_w16, rows, K, o.d, o.sc, nullptr);
         o.m = Mat{wg::Format::Nvfp4, rows, K, down((const uint8_t*) o.d, np::bytes(rows, K))};
         o.gs = down(o.sc, 1)[0];
-        cudaFree(d_blk);
+        cudaFree(d_w16);
         return o;
     };
     const Rounded g = rounded(ff, N), u = rounded(ff, N), dn = rounded(N, ff);

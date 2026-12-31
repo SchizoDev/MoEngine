@@ -100,11 +100,10 @@ int64_t widest_input(const Geometry& g) {
     const size_t AQ = (size_t) g.n_head * g.head_dim;
     return (int64_t) std::max<size_t>({(size_t) g.n_embd, (size_t) g.n_ff, (size_t) g.value_width(), AQ, 2 * (size_t) g.n_embd});
 }
-// a window's activation buffers for the widest input: the window gemm's bf16 rows, MMQ's q8_1 rows
+// a window's activation buffers for the widest input: the window gemm's bf16 rows
 size_t act_slot(const Geometry& g) {
     return (kernels::wgemm::act_bytes(widest_input(g)) * (kBatch / kernels::wgemm::kRows) + 255) / 256 * 256;
 }
-size_t q8_slot(const Geometry& g) { return (prefill::mmq::q8_bytes(kBatch, widest_input(g)) + 255) / 256 * 256; }
 
 // The window gemm's split-K workspace for every call a window makes (forward.cpp): the groups and each matrix alone, in
 // either format (a superset is harmless).
@@ -165,7 +164,7 @@ size_t window_bytes(const Geometry& g, const BlockDrafter& bd, int64_t max_conte
     f += block_scratch_floats(g, bd);
     size_t wp, wt;
     wgemm_need(g, wp, wt);
-    return f * 4 + 2 * act_slot(g) + q8_slot(g) + (wp + wt + 1) * 4 + W * 4 * 6 + 76 * 256;
+    return f * 4 + 2 * act_slot(g) + (wp + wt + 1) * 4 + W * 4 * 6 + 76 * 256;
 }
 
 size_t chunk_bytes(const Geometry& g, size_t T = kChunk, int64_t max_context = 0) {
@@ -178,7 +177,7 @@ size_t chunk_bytes(const Geometry& g, size_t T = kChunk, int64_t max_context = 0
                             std::max<size_t>(wp, 1) * sizeof(float) +
                             std::max<size_t>(wt, 1) * sizeof(int32_t) + 3 * 256;
     const size_t keep = 6 * T * H * 4 + H * 4 +
-                        std::max(prefill::mmq::q8_bytes(T, (int64_t) widest), prefill::fp8::act_bytes(T, (int64_t) widest)) +
+                        prefill::fp8::act_bytes(T, (int64_t) widest) +
                         prefill::fp4_dense::act_bytes((int64_t) T, (int64_t) widest) + wgemm_ws + 2 * T * 4 + 5 * 256;
     const size_t gdn = g.gdn_layers() ? (2 * T * C + 3 * T * VD + 4 * T * HV) * 4 + kernels::gdn_work_bytes(T, HV) : 0;
     const size_t attn_qk = (size_t) std::max<int64_t>(kernels::gqa_prompt_split_floats((int64_t) T, g.n_head, kAttnSplits),
@@ -199,111 +198,17 @@ bool decode_drafter(Model& m, std::string& err) {
     m.bd_dec = m.w.dflash;
     BlockDrafter& bd = m.bd_dec;
     if (!bd.present || m.o.drafter != Drafter::Block) return true;
-    // the memory and the new forms now (later sizing sees them); the kernels that make them once the weights have landed
-    // (attach_drafter), in this order, through one scratch buffer of the largest matrix
-    std::vector<std::function<bool(void*)>>& steps = m.drafter_steps;
-    size_t& tmp_bytes = m.drafter_tmp;
-    auto q8 = [](const Linear& l) { return l.type == 8 && l.cols % 256 == 0 && l.rows > 0; };
-    auto bytes = [](const Linear& l) { return (size_t) l.rows * (size_t) l.cols / 32 * 34; };
-    auto in_place = [&](Linear& l) -> bool {
-        if (!q8(l)) return true;
-        const size_t n = bytes(l);
-        tmp_bytes = std::max(tmp_bytes, n);
-        void* w = const_cast<void*>(l.w);
-        const int rows = l.rows, cols = l.cols;
-        steps.push_back([=](void* tmp) {
-            if (moengine::core::device_copy(tmp, w, n, cudaMemcpyDeviceToDevice) != cudaSuccess) return false;
-            kernels::wgemm::q8_planes(tmp, rows, cols, w, nullptr);
-            return cudaDeviceSynchronize() == cudaSuccess;  // sync-ok: model load
-        });
-        l.type = kTypeQ8P;
-        return true;
-    };
-    auto copy = [&](Linear& l) -> bool {
-        if (!q8(l)) return true;
-        void* p = nullptr;
-        if (cudaMalloc(&p, bytes(l)) != cudaSuccess) return false;
-        m.owned.push_back(p);
-        const void* w = l.w;
-        const int rows = l.rows, cols = l.cols;
-        steps.push_back([=](void*) {
-            kernels::wgemm::q8_planes(w, rows, cols, p, nullptr);
-            return true;
-        });
-        l.w = p;
-        l.type = kTypeQ8P;
-        return true;
-    };
-    // The drafter's big products (gate, up, down, q, o) in NVFP4 planes, rounded from its Q8_0 at load: the drafts' precision
-    // only (every draft is verified exactly, so the output does not change); about half the bytes a pass reads.
-    auto to_fp4 = [&](Linear& l) -> bool {
-        if (!q8(l) || !kernels::nvfp4p::fits(l.rows, l.cols)) return in_place(l);
-        const size_t n = bytes(l);
-        tmp_bytes = std::max(tmp_bytes, n);
-        void* sc = nullptr;
-        if (cudaMalloc(&sc, 16) != cudaSuccess) return false;
-        m.owned.push_back(sc);
-        void* w = const_cast<void*>(l.w);
-        const int rows = l.rows, cols = l.cols;
-        steps.push_back([=](void* tmp) {
-            if (moengine::core::device_copy(tmp, w, n, cudaMemcpyDeviceToDevice) != cudaSuccess) return false;
-            kernels::nvfp4p::from_q8(tmp, rows, cols, w, (float*) sc, nullptr);
-            return cudaDeviceSynchronize() == cudaSuccess;  // sync-ok: model load
-        });
-        l.scale = (const float*) sc;
-        l.type = kTypeNvfp4Planes;
-        return true;
-    };
-    bool ok = true;
-    for (BlockDrafter::Layer& D : bd.layers) {
-        for (Linear* l : {&D.gate, &D.up, &D.down, &D.q, &D.o}) ok = ok && to_fp4(*l);
-        for (Linear* l : {&D.conv_a, &D.conv_f}) ok = ok && in_place(*l);
-        if (kernels::nvfp4p::fits(D.k.rows, D.k.cols) && kernels::nvfp4p::fits(D.v.rows, D.v.cols)) {
-            // k and v as NVFP4 copies (prompt chunks read their blocks), so q, k and v stay one call
-            for (Linear* l : {&D.k, &D.v}) {
-                if (!q8(*l)) continue;   // already in a window-gemm form (prequantized NVFP4 planes / BF16)
-                void* p = nullptr;
-                void* sc = nullptr;
-                if (cudaMalloc(&p, kernels::nvfp4p::bytes(l->rows, l->cols)) != cudaSuccess ||
-                    cudaMalloc(&sc, 16) != cudaSuccess) {
-                    ok = false;
-                    break;
-                }
-                m.owned.push_back(p);
-                m.owned.push_back(sc);
-                const void* w = l->w;
-                const int rows = l->rows, cols = l->cols;
-                steps.push_back([=](void*) {
-                    kernels::nvfp4p::from_q8(w, rows, cols, p, (float*) sc, nullptr);
-                    return true;
-                });
-                l->w = p;
-                l->scale = (const float*) sc;
-                l->type = kTypeNvfp4Planes;
-            }
-        } else {
-            ok = ok && copy(D.k) && copy(D.v);
-        }
-    }
-    for (Linear& l : bd.fc) ok = ok && copy(l);
-    if (!ok) {
-        err = m.o.arch + ": laying out the block drafter for decode windows failed";
-        return false;
-    }
-    // the workspace for the drafter's calls (each matrix, q + k + v, k + v)
+    // the workspace for the drafter's native window-gemm calls (each matrix, q + k + v, k + v)
     namespace wg = kernels::wgemm;
     size_t need_p = m.ws.w8.partial_floats, need_t = m.ws.w8.tickets_n;
     auto need = [&](std::initializer_list<const Linear*> ls) {
         wg::Call c;
-        c.fmt = wg::Format::Q8;
+        c.fmt = wg::Format::Bf16;
         c.n = 0;
         for (const Linear* l : ls) {
-            if (l->type != kTypeQ8P && l->type != kTypeNvfp4Planes && l->type != kTypeNvfp4PlanesW4A16 &&
-                l->type != kTypeBf16)
+            if (l->type != kTypeNvfp4Planes && l->type != kTypeNvfp4PlanesW4A16 && l->type != kTypeBf16)
                 return;
-            c.fmt = l->type == kTypeQ8P ? wg::Format::Q8
-                    : l->type == kTypeBf16 ? wg::Format::Bf16
-                                           : wg::Format::Nvfp4;
+            c.fmt = l->type == kTypeBf16 ? wg::Format::Bf16 : wg::Format::Nvfp4;
             c.K = l->cols;
             c.m[c.n++].rows = l->rows;
         }
@@ -534,31 +439,7 @@ bool decode_planes(Model& m, std::string& err) {
     namespace wg = kernels::wgemm;
     std::vector<std::function<bool(void*)>>& steps = m.drafter_steps;
     bool ok = true;
-    auto conv = [&](Linear& l) {
-        if (!l.w || l.type != 8 || l.cols % 256 != 0 || l.rows <= 0) return;
-        const size_t n = (size_t) l.rows * (size_t) l.cols / 32 * 34;
-        void* p = nullptr;
-        if (cudaMalloc(&p, n) != cudaSuccess) {
-            ok = false;
-            return;
-        }
-        m.owned.push_back(p);
-        const void* w = l.w;
-        const int rows = l.rows, cols = l.cols;
-        steps.push_back([=](void*) {
-            kernels::wgemm::q8_planes(w, rows, cols, p, nullptr);
-            return true;
-        });
-        l.w = p;
-        l.type = kTypeQ8P;
-    };
-    auto layer = [&](Layer& L) {
-        for (Linear* l : {&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down}) conv(*l);
-    };
-    for (Layer& L : m.wd.layers) layer(L);
     if (m.o.drafter == Drafter::Mtp) {
-        conv(m.wd.mtp.fc);
-        layer(m.wd.mtp.layer);
         // the drafter's head rows from the F8 head as NVFP4 planes: the drafts' precision only (every draft is verified
         // exactly, so the output does not change); a bit over half the bytes each draft step's head reads
         const Linear& hd = m.w.head;
@@ -587,33 +468,8 @@ bool decode_planes(Model& m, std::string& err) {
             m.mtp_head.row_scales = nullptr;
         }
     }
-    // the window gemm's workspace for these calls (each matrix alone and the groups a layer runs together)
+    // the window gemm's workspace for the MTP drafter head
     size_t need_p = m.ws.w8.partial_floats, need_t = m.ws.w8.tickets_n;
-    auto need = [&](std::initializer_list<const Linear*> ls) {
-        wg::Call c;
-        c.fmt = wg::Format::Q8;
-        c.n = 0;
-        for (const Linear* l : ls) {
-            if (l->type != kTypeQ8P) return;
-            c.K = l->cols;
-            c.m[c.n++].rows = l->rows;
-        }
-        size_t p, t;
-        wg::workspace_need(c, p, t);
-        need_p = std::max(need_p, p);
-        need_t = std::max(need_t, t);
-    };
-    auto needs = [&](const Layer& L) {
-        for (const Linear* l : {&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down}) need({l});
-        need({&L.qkv, &L.z});
-        need({&L.q, &L.k, &L.v});
-        need({&L.gate, &L.up});
-    };
-    for (const Layer& L : m.wd.layers) needs(L);
-    if (m.o.drafter == Drafter::Mtp) {
-        need({&m.wd.mtp.fc});
-        needs(m.wd.mtp.layer);
-    }
     if (m.mtp_head.w) {
         wg::Call c;
         c.fmt = wg::Format::Nvfp4;
@@ -644,8 +500,6 @@ bool decode_planes(Model& m, std::string& err) {
 }  // namespace
 
 bool Model::ready_products(std::string& err) {
-    mmq = std::make_unique<prefill::mmq::Context>();
-    mmq_chunk = std::make_unique<prefill::mmq::Context>();
     int lo = 0, hi = 0;
     cudaDeviceGetStreamPriorityRange(&lo, &hi);
     if (cudaStreamCreateWithPriority(&pre_stream, cudaStreamNonBlocking, hi) != cudaSuccess ||
@@ -681,13 +535,10 @@ bool Model::ready_products(std::string& err) {
             continue;   // Tier-2 plugin linear_group, not MMQ
         }
         if (l->type == kTypeF8 || l->type == kTypeNvfp4Planes || l->type == kTypeNvfp4PlanesW4A16 ||
-            l->type == kTypeBf16 || l->type == kTypeQ8P)
-            continue;   // the window gemm's, not MMQ's
-        if (!prefill::mmq::fits(l->type, l->rows)) {
-            err = o.arch + ": the products have no tile for a " + std::to_string(l->rows) + "-row matrix";
-            return false;
-        }
-        prefill::mmq::load(l->type, l->rows);
+            l->type == kTypeBf16)
+            continue;   // native window_gemm / FP8 / FP4 tensor-core product
+        err = o.arch + ": unsupported legacy projection type " + std::to_string(l->type) + " in dense_core";
+        return false;
     }
     if (has_plugin_opaque && (!plugin_exec || !plugin_exec->has_linear_group())) {
         err = o.arch + ": opaque plugin projection requires a bound FormatPluginVTable with linear_group";
@@ -728,11 +579,9 @@ bool Model::ensure_chunk(std::string& err) {
     b.x = pre_arena.take<float>(T * H);
     b.xn = pre_arena.take<float>(T * H);
     b.tmp = pre_arena.take<float>(T * H);
-    b.xq = pre_arena.take_bytes(std::max(prefill::mmq::q8_bytes(T, (int64_t) widest), prefill::fp8::act_bytes(T, (int64_t) widest)));
+    b.xq = pre_arena.take_bytes(prefill::fp8::act_bytes(T, (int64_t) widest));
     b.tok = pre_arena.take<int32_t>(T);
     b.pos = pre_arena.take<int32_t>(3 * T);
-    b.iota = pre_arena.take<int32_t>(T);
-    b.bounds = pre_arena.take<int32_t>(2);
     if (o.drafter == Drafter::Mtp) {
         b.cat = pre_arena.take<float>(T * H);
         b.hn = pre_arena.take<float>((T + 1) * H);
@@ -784,7 +633,6 @@ bool Model::ensure_chunk(std::string& err) {
         err = o.arch + ": the prompt workspaces do not fit their arena";
         return false;
     }
-    prefill::mmq::iota(b.iota, (int64_t) T, nullptr);
     if (b.wtick) cudaMemset(b.wtick, 0, b.wtick_n * sizeof(int32_t));
     if (cudaDeviceSynchronize() != cudaSuccess) {  // sync-ok: model load
         err = o.arch + ": preparing the prompt kernels failed";
@@ -1290,7 +1138,6 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     b.dacc = a.take<float>(W * H);
     b.xq = a.take_bytes(act_slot(g));
     b.hq = a.take_bytes(act_slot(g));
-    b.x8 = a.take_bytes(q8_slot(g));
     wgemm_need(g, b.w8.partial_floats, b.w8.tickets_n);
     b.w8.partial = a.take<float>(std::max<size_t>(b.w8.partial_floats, 1));
     b.w8.tickets = a.take<int32_t>(std::max<size_t>(b.w8.tickets_n, 1));   // zero: the arena is cleared below
@@ -1327,8 +1174,6 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     }
     b.y = a.take<float>(W * g.value_width());
     b.hl = a.take<float>(W * (size_t) head_rows_of(g));
-    b.iota = a.take<int32_t>(W);
-    b.bounds = a.take<int32_t>(2);
     b.pos0 = a.take<int32_t>(2);
     if (g.gdn_layers() > 0) {
         b.rq = a.take<float>(W * (size_t) g.conv_channels());
@@ -1353,7 +1198,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         return nullptr;
     }
     b.btab = a.take<BatchTable>(1);
-    if (!b.bounds) {
+    if (!b.btab) {
         err = o.arch + ": the decode scratch does not fit its arena";
         return nullptr;
     }
@@ -1362,7 +1207,6 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         err = o.arch + ": clearing the decode scratch failed";
         return nullptr;
     }
-    prefill::mmq::iota(b.iota, kBatch, nullptr);
     if (const int64_t kept = resident_cells(o.max_context, o.kv_resident); !o.kv_pool && kept < o.max_context && g.attn_layers() > 0) {
         if (kv_is_quantized_format(o.kv_format()) && !o.kv_int8) {
             err = o.arch + ": streamed far KV without --kv-pool only supports FP16/BF16 or INT8 KV";

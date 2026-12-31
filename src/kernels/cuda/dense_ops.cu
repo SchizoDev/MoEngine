@@ -1638,6 +1638,31 @@ void nvfp4_embed_rows(const uint8_t* codes, const uint8_t* scales, const float* 
     check("nvfp4_embed_rows");
 }
 
+__global__ void bf16_embed_rows_kernel(const uint8_t* __restrict__ table, size_t row_bytes,
+                                       const int32_t* __restrict__ tok, int64_t T, int64_t cols,
+                                       float* __restrict__ out) {
+    const int64_t t = blockIdx.x;
+    if (t >= T) return;
+    const int64_t row = tok[t];
+    float* dst = out + t * cols;
+    if (row < 0) {
+        for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) dst[c] = 0.0f;
+        return;
+    }
+    const uint16_t* src = reinterpret_cast<const uint16_t*>(table + (size_t) row * row_bytes);
+    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) {
+        dst[c] = __uint_as_float((uint32_t) src[c] << 16);
+    }
+}
+
+void bf16_embed_rows(const uint16_t* table, size_t row_bytes, const int32_t* tok, int64_t T, int64_t cols,
+                     float* out, void* stream) {
+    if (T <= 0 || cols <= 0) return;
+    bf16_embed_rows_kernel<<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+        reinterpret_cast<const uint8_t*>(table), row_bytes, tok, T, cols, out);
+    check("bf16_embed_rows");
+}
+
 __global__ void logits_finish_kernel(const float* __restrict__ src, float* __restrict__ dst, int64_t rows,
                                      int64_t src_ld, int64_t n_vocab, float scale, float softcap) {
     const int64_t r = blockIdx.y;
