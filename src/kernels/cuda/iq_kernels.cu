@@ -2339,7 +2339,7 @@ __global__ void swiglu_entries_kernel(const float* __restrict__ gate, const floa
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const float g = gate[i];
-    h[i] = (g / (1.0f + __expf(-g))) * up[i];  // ptx-ok: verified bitwise by dec_moe_parity_kq
+    h[i] = (g / (1.0f + expf(-g))) * up[i];
 }
 
 template<int TD>
@@ -2741,7 +2741,7 @@ __global__ void __launch_bounds__(256) swiglu_q8_1_entries_kernel(const float* _
     for (long long i = lo + (long long) blockIdx.x * blockDim.x + threadIdx.x; i < hi;
          i += (long long) gridDim.x * blockDim.x) {
         const float g = gate[i];
-        const float h = __fmul_rn(g / (1.0f + __expf(-g)), up[i]);  // ptx-ok: verified bitwise by dec_moe_parity_kq
+        const float h = __fmul_rn(g / (1.0f + expf(-g)), up[i]);
         q8_1_store(h, hq, i);
     }
 }

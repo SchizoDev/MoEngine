@@ -39,16 +39,11 @@ All five built-in models start with `CommonOptions::lossy` empty on default dire
 - Removed blanket `* src/models/qwen4exp/` wildcard from `tools/pillar_baseline.allow` (replaced with `no-library-exit-abort src/models/qwen4exp/` only, so fast-math, inline `*.approx.ftz` PTX, and silent on-load PTQ rules actively enforce `qwen4exp`).
 - Deleted dead `encode_q6_k` and `q6_k_block` from `src/models/qwen4exp/load/direct_dense.cpp` and `include/moengine/models/qwen4exp/load/direct_dense.hpp`.
 - Unlinked unused `prefill_q8` and `mmq` from `src/models/nemochonk/model.cmake` and removed dead `mmq_ctx_` / `d_mmq_iota_` allocations from `src/models/nemochonk/session_init.cpp`.
-- Replaced default-path `__expf`, `__fdividef`, and inline `div/ex2/rcp.approx.ftz` PTX with standard IEEE math (`expf`, `exp2f`, `/`) across `include/moengine/kernels/gdn_commit.cuh`, `src/kernels/cuda/dense_ops.cu`, `gdn_prompt.cu`, `gdn_window.cu`, and `src/models/qwen4exp/{kernels,prefill}/`, removing `gdn_commit.cuh`, `dense_ops.cu`, `gdn_prompt.cu`, and `gdn_window.cu` from `tools/fast_math.allow`.
+- Replaced all remaining `__expf`, `__fdividef`, and inline `div/ex2/rcp.approx.ftz` PTX with standard IEEE math (`expf`, `exp2f`, `/`) across `include/moengine/kernels/gdn_commit.cuh`, `src/kernels/cuda/{dense_ops,gdn_prompt,gdn_window,iq_kernels,native_mmvq}.cu`, `src/kernels/cuda/gu2.cuh`, and `src/models/qwen4exp/{kernels,prefill}/`, reducing `tools/fast_math.allow` to **zero entries**.
 
-### Remaining Entries in `tools/fast_math.allow` (4 files — zero default-path reachability)
+### Remaining Entries in `tools/fast_math.allow` (0 files)
 
-| File | Exact Call-Path Proof of Default-Path Unreachability |
-| --- | --- |
-| `src/kernels/cuda/gu2.cuh` | Included only by `iq_kernels.cu` for GGML i-quant / `Q2_0` / `IQ4_XS` expert blobs (plugin-only GGUF packs; unreachable on direct `.safetensors` BF16/FP8/MXFP8/MXFP4/NVFP4). |
-| `src/kernels/cuda/iq_kernels.cu` | Plugin-only GGUF i-quant / legacy `dp4a` MoE kernels; unreachable on direct `.safetensors` serving. |
-| `src/kernels/cuda/native_mmvq.cu` | Plugin-only GGUF / `q8_1` `dp4a` MMVQ; unreachable on direct `.safetensors` serving. |
-| `src/models/qwen4exp/prefill/moe_fused_iq.cu` | Dispatched only for GGML i-quant expert blobs in plugin packs; unreachable on direct `.safetensors` serving. |
+`tools/fast_math.allow` is **empty**: every CUDA kernel in the tree passes `no-unconditional-fast-math-extended` with standard IEEE math.
 
 ### Remaining Entries in `tools/pillar_baseline.allow` (zero precision shortcuts)
 

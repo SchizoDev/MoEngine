@@ -168,7 +168,7 @@ __global__ void native_swiglu_quantize_q8_1_kernel(const float* __restrict__ gat
     const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
     if (i >= n_in) return; // n_in is a multiple of 32: only whole warps return.
     const float gi = gate[i];
-    const float xi = __fmul_rn(__fdividef(gi, __fadd_rn(1.0f, __expf(-gi))), up[i]);  // ptx-ok: verified bitwise by dec_moe_parity_kq
+    const float xi = __fmul_rn((gi / __fadd_rn(1.0f, expf(-gi))), up[i]);
     const float amax = warp_max(fabsf(xi));
     const float sum = warp_sum(xi);
     const float d = q8_1_finite(amax / 127.0f);   // q8_1_finite.hpp - the same bits for every finite block

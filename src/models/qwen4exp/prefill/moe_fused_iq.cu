@@ -542,7 +542,7 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
 #pragma unroll
                     for (int i = 0; i < 4; ++i) {
                         const float gt = acc[i][n][c], up = acc[i][n][2 + c];
-                        h[i] = gt / (1.0f + __expf(-gt)) * up;
+                        h[i] = gt / (1.0f + expf(-gt)) * up;
                         am = fmaxf(am, fabsf(h[i]));
                     }
 #pragma unroll
@@ -808,7 +808,7 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
 #pragma unroll
                     for (int i = 0; i < 2; ++i) {
                         const float gt = acc[i][n][cc], up = acc[i][n][2 + cc];
-                        const float h = gt / (1.0f + __expf(-gt)) * up;
+                        const float h = gt / (1.0f + expf(-gt)) * up;
                         acc[i][n][cc] = h;
                         am = fmaxf(am, fabsf(h));
                     }
