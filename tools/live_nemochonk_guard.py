@@ -10,10 +10,16 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import subprocess
 import sys
 import time
 import urllib.request
+from pathlib import Path
+
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+import _live_harness as _lh  # noqa: E402
 
 DEFAULT_PROMPT = "Count from 1 to 30, separated by commas. Output only the numbers."
 
@@ -22,31 +28,15 @@ class GuardError(RuntimeError):
     pass
 
 
-def parse_gpu_rows(text: str) -> list[tuple[int, str]]:
-    rows: list[tuple[int, str]] = []
-    for line in text.splitlines():
-        parts = [p.strip() for p in line.split(",")]
-        if len(parts) >= 2 and parts[0].isdigit():
-            rows.append((int(parts[0]), parts[1]))
-    return rows
+parse_gpu_rows = _lh.parse_gpu_rows
+foreign_gpu_processes = _lh.foreign_gpu_processes
 
 
 def gpu_compute_processes(nvidia_smi: str = "nvidia-smi") -> list[tuple[int, str]]:
     try:
-        out = subprocess.run(
-            [nvidia_smi, "--query-compute-apps=pid,process_name", "--format=csv,noheader"],
-            capture_output=True, text=True, timeout=15, check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as e:
-        raise GuardError(f"cannot query GPU compute processes: {e}") from None
-    if out.returncode != 0:
-        raise GuardError(f"GPU query failed: {out.stderr.strip()[:200]}")
-    return parse_gpu_rows(out.stdout)
-
-
-def foreign_gpu_processes(rows: list[tuple[int, str]], allowed: tuple[str, ...]) -> list[tuple[int, str]]:
-    lower = tuple(a.lower() for a in allowed if a)
-    return [(pid, name) for pid, name in rows if not any(a in name.lower() for a in lower)]
+        return _lh.gpu_compute_processes(nvidia_smi=nvidia_smi)
+    except _lh.HarnessError as e:
+        raise GuardError(str(e)) from None
 
 
 def chat(base_url: str, api_key: str, model: str, prompt: str, max_tokens: int, temperature: float,
@@ -95,7 +85,8 @@ def checked_rate(payload: dict, elapsed: float, min_tps: float) -> tuple[str, fl
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--base-url", default="http://127.0.0.1:8080/v1")
-    ap.add_argument("--api-key", default=os.environ.get("MOENGINE_API_KEY", ""))
+    ap.add_argument("--api-key", default="")
+    ap.add_argument("--api-key-file", default="")
     ap.add_argument("--model", default="nemochonk-nano-95b")
     ap.add_argument("--prompt", default=DEFAULT_PROMPT)
     ap.add_argument("--max-tokens", type=int, default=128)
@@ -105,8 +96,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--allow-gpu-process", action="append", default=["moengine"])
     ap.add_argument("--skip-gpu-check", action="store_true")
     a = ap.parse_args(argv)
-    if not a.api_key:
-        print("live guard: --api-key or MOENGINE_API_KEY is required", file=sys.stderr)
+    api_key = _lh.read_api_key(a)
+    if not api_key:
+        print("live guard: --api-key, --api-key-file, or MOENGINE_API_KEY is required", file=sys.stderr)
         return 2
     try:
         if not a.skip_gpu_check:
@@ -115,7 +107,7 @@ def main(argv: list[str] | None = None) -> int:
             if foreign:
                 names = ", ".join(f"{pid}:{name}" for pid, name in foreign)
                 raise GuardError(f"foreign GPU compute process active ({names}); stop build/ctest jobs before measuring")
-        payload, elapsed = chat(a.base_url, a.api_key, a.model, a.prompt, a.max_tokens, a.temperature, a.timeout)
+        payload, elapsed = chat(a.base_url, api_key, a.model, a.prompt, a.max_tokens, a.temperature, a.timeout)
         text, rate = checked_rate(payload, elapsed, a.min_tps)
     except GuardError as e:
         print(f"live guard FAIL: {e}", file=sys.stderr)

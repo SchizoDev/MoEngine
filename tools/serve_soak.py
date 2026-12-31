@@ -8,6 +8,13 @@ random OpenAI streaming traffic with cancels, near-limit and over-long prompts a
 Both print a time series of the total tokens/s and the failures; `soak` also samples /slots, GPU memory and the
 resident memory of the server's process group, and flags requests that stop producing."""
 import argparse, base64, http.client, json, os, random, struct, subprocess, sys, threading, time, urllib.parse, urllib.request, zlib
+from pathlib import Path
+
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+import _live_harness as _lh  # noqa: E402
 
 TOPICS = {
     "code": ["Write a complete Python module that implements an LRU cache, a rate limiter and a retry decorator, with docstrings and unit tests.",
@@ -27,12 +34,8 @@ FILLER = ("The committee reviewed the quarterly figures and noted that several r
 
 
 def _api_headers(api_key=None):
-    key = api_key if api_key is not None else os.environ.get("MOENGINE_API_KEY", "k")
-    headers = {"Content-Type": "application/json"}
-    if key:
-        headers["x-api-key"] = key
-        headers["Authorization"] = f"Bearer {key}"
-    return headers
+    key = api_key if api_key is not None else os.environ.get("MOENGINE_API_KEY", "")
+    return _lh.auth_headers(key or None)
 
 
 def http_json(base, path, body=None, timeout=30, api_key=None):

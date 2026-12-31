@@ -18,7 +18,14 @@ import sys
 import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any
+
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+import _live_harness as _lh  # noqa: E402
 
 LEAKED_TOKENS = ("[INST]", "[/INST]", "<|im_start|>", "<|im_end|>", "[MODEL_SETTINGS]")
 
@@ -181,6 +188,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--url", required=True, help="MoEngine OpenAI base URL")
     ap.add_argument("--model", required=True, help="Served model name")
     ap.add_argument("--api-key", default="")
+    ap.add_argument("--api-key-file", default="")
     ap.add_argument("--efforts", default="high,max", help="Comma-separated reasoning_effort values to test")
     ap.add_argument("--prompt-words", type=int, default=12000, help="Approx prompt word count (~16K+ tokens)")
     ap.add_argument("--max-tokens", type=int, default=2048)
@@ -188,6 +196,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--trials", type=int, default=2, help="Trials per reasoning_effort level")
     ap.add_argument("--report-json", default="")
     args = ap.parse_args(argv)
+    api_key = _lh.read_api_key(args)
 
     results = []
     all_passed = True
@@ -201,7 +210,7 @@ def main(argv: list[str] | None = None) -> int:
                 "max_tokens": args.max_tokens,
                 "reasoning_effort": effort,
             }
-            st, body = _post_chat(args.url, payload, api_key=args.api_key)
+            st, body, _ = _lh.http_json(f"{args.url.rstrip('/')}/v1/chat/completions", payload, timeout=300.0, api_key=api_key)
             if st != 200:
                 finding = DegenerationFinding(passed=False, reason=f"http_{st}")
             else:

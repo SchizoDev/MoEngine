@@ -309,6 +309,51 @@ class TestPackageReleaseSkipDirs(unittest.TestCase):
             self.assertNotIn("docs/img/shot.png", rels)
             self.assertNotIn("docs/assets/banner.png", rels)
 
+    def test_release_allowlist_excludes_internal_live_harness(self):
+        import package_release as pr
+        for entry in pr.TOOLS:
+            self.assertNotIn("_live_harness.py", entry)
+            self.assertNotIn("session_stress_suite.py", entry)
+            text = (ROOT / entry).read_text(encoding="utf-8")
+            self.assertNotIn("_live_harness", text, f"packaged tool {entry} must not import _live_harness")
+        for tree in pr.TREES:
+            self.assertNotEqual(tree.strip("/"), "tools")
+
+
+class TestLiveHarness(unittest.TestCase):
+    def test_read_api_key_precedence_and_fail_closed(self):
+        import _live_harness as lh
+        with tempfile.TemporaryDirectory() as td:
+            kf = Path(td) / "key.txt"
+            kf.write_text("  from-file-key \n", encoding="utf-8")
+            args = argparse.Namespace(api_key_file=str(kf), api_key="from-cli")
+            with mock.patch.dict("os.environ", {"MOENGINE_API_KEY": "from-env"}):
+                self.assertEqual(lh.read_api_key(args), "from-file-key")
+            args_cli = argparse.Namespace(api_key_file="", api_key="from-cli")
+            with mock.patch.dict("os.environ", {"MOENGINE_API_KEY": "from-env"}):
+                self.assertEqual(lh.read_api_key(args_cli), "from-cli")
+            args_env = argparse.Namespace(api_key_file="", api_key="")
+            with mock.patch.dict("os.environ", {"MOENGINE_API_KEY": "from-env"}):
+                self.assertEqual(lh.read_api_key(args_env), "from-env")
+            with mock.patch.dict("os.environ", {}, clear=True):
+                self.assertEqual(lh.read_api_key(args_env), "")
+            empty_kf = Path(td) / "empty.txt"
+            empty_kf.write_text("   \n", encoding="utf-8")
+            with self.assertRaises(SystemExit) as cm:
+                lh.read_api_key(argparse.Namespace(api_key_file=str(empty_kf), api_key=""))
+            self.assertEqual(cm.exception.code, 2)
+            with self.assertRaises(SystemExit) as cm2:
+                lh.read_api_key(argparse.Namespace(api_key_file=str(Path(td) / "missing.txt"), api_key=""))
+            self.assertEqual(cm2.exception.code, 2)
+
+    def test_mutually_exclusive_flags_rejected(self):
+        import _live_harness as lh
+        with self.assertRaises(lh.HarnessError):
+            lh.validate_no_mutually_exclusive_flags(["--gpu-memory-utilization", "0.9", "--vram-reserve-mib", "1024"])
+        with self.assertRaises(lh.HarnessError):
+            lh.validate_no_mutually_exclusive_flags(["--ram-utilization", "0.9", "--ram-reserve-mib", "2048"])
+        lh.validate_no_mutually_exclusive_flags(["--gpu-memory-utilization", "0.9", "--ram-utilization", "0.9"])
+
 
 if __name__ == "__main__":
     unittest.main()

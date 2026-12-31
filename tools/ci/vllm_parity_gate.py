@@ -27,7 +27,15 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any
+
+_TOOLS_DIR = str(Path(__file__).resolve().parents[1])
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+import _live_harness as _lh  # noqa: E402
+import degeneration_gate as _dg  # noqa: E402
 
 
 @dataclass
@@ -66,37 +74,19 @@ def kl_divergence_from_top_logprobs(
 
 
 def detect_repetition_loop(text: str, ngram_words: int = 8, max_repeats: int = 4) -> tuple[bool, str]:
-    """Detects degenerate n-gram looping in generated text."""
-    words = text.split()
-    if len(words) < ngram_words * max_repeats:
-        return False, ""
-    counts: dict[tuple[str, ...], int] = {}
-    for i in range(len(words) - ngram_words + 1):
-        gram = tuple(words[i : i + ngram_words])
-        c = counts.get(gram, 0) + 1
-        counts[gram] = c
-        if c >= max_repeats:
-            return True, " ".join(gram)
-    return False, ""
+    """Detects degenerate n-gram looping via degeneration_gate.check_response_quality()."""
+    finding = _dg.check_response_quality(
+        text,
+        require_non_empty_content=False,
+        ngram_words=ngram_words,
+        max_repeats=max_repeats,
+    )
+    return finding.loop_in_content, finding.loop_gram
 
 
 def _http_json(url: str, payload: dict[str, Any], timeout: float = 120.0, api_key: str = "") -> tuple[int, dict[str, Any]]:
-    data = json.dumps(payload).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = resp.read().decode("utf-8")
-            return resp.status, json.loads(body)
-    except urllib.error.HTTPError as e:
-        raw = e.read().decode("utf-8", errors="replace")
-        try:
-            parsed = json.loads(raw)
-        except Exception:
-            parsed = {"raw": raw}
-        return e.code, parsed
+    st, body, _ = _lh.http_json(url, payload, timeout=timeout, api_key=api_key)
+    return st, body if isinstance(body, dict) else {"raw": body}
 
 
 def _stream_sse_chat_core(

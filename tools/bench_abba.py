@@ -19,6 +19,16 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+import _live_harness as _lh  # noqa: E402
+
+GpuHardwareInfo = _lh.GpuHardwareInfo
+parse_gpu_compute_rows = _lh.parse_gpu_rows
+foreign_gpu_processes = _lh.foreign_gpu_processes
+
 DEFAULT_TEXT_PROMPTS = (
     "Explain the difference between virtual memory reservations and physical page commitment in four concise bullet points.",
     "Write a short Python function that merges two sorted lists without using sorted() or heapq.",
@@ -27,22 +37,6 @@ DEFAULT_TEXT_PROMPTS = (
 
 class BenchError(RuntimeError):
     pass
-
-
-@dataclass(frozen=True)
-class GpuHardwareInfo:
-    name: str = "unknown"
-    enforced_power_limit: str = "unknown"
-    pcie_gen: str = "?"
-    pcie_width: str = "?"
-    memory_total: str = "unknown"
-
-    def summary(self) -> str:
-        return (
-            f"{self.name} | VRAM {self.memory_total} | "
-            f"enforced power limit {self.enforced_power_limit} | "
-            f"PCIe Gen{self.pcie_gen} x{self.pcie_width}"
-        )
 
 
 @dataclass(frozen=True)
@@ -184,45 +178,11 @@ def parse_done_line(line: str) -> DoneStats:
     )
 
 
-def parse_gpu_compute_rows(text: str) -> list[tuple[int, str]]:
-    rows: list[tuple[int, str]] = []
-    for line in text.splitlines():
-        parts = [p.strip() for p in line.split(",")]
-        if len(parts) >= 2 and parts[0].isdigit():
-            rows.append((int(parts[0]), parts[1]))
-    return rows
-
-
-def foreign_gpu_processes(rows: list[tuple[int, str]], allowed: tuple[str, ...] = ()) -> list[tuple[int, str]]:
-    lower = tuple(a.lower() for a in allowed if a)
-    return [(pid, name) for pid, name in rows if not any(a in name.lower() for a in lower)]
-
-
 def query_gpu_hardware(gpu_index: int = 0, nvidia_smi: str = "nvidia-smi") -> GpuHardwareInfo:
     try:
-        out = subprocess.run(
-            [
-                nvidia_smi,
-                f"--id={gpu_index}",
-                "--query-gpu=name,enforced.power.limit,pcie.link.gen.current,pcie.link.width.current,memory.total",
-                "--format=csv,noheader",
-            ],
-            capture_output=True, text=True, timeout=15, check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as e:
-        raise BenchError(f"cannot query GPU metadata via {nvidia_smi}: {e}") from None
-    if out.returncode != 0 or not out.stdout.strip():
-        raise BenchError(f"GPU metadata query failed: {out.stderr.strip()[:200]}")
-    cols = [c.strip() for c in out.stdout.strip().splitlines()[0].split(",")]
-    if len(cols) < 5:
-        raise BenchError(f"unexpected nvidia-smi output: {out.stdout.strip()!r}")
-    return GpuHardwareInfo(
-        name=cols[0],
-        enforced_power_limit=cols[1],
-        pcie_gen=cols[2],
-        pcie_width=cols[3],
-        memory_total=cols[4],
-    )
+        return _lh.query_gpu_hardware(gpu_index=gpu_index, nvidia_smi=nvidia_smi)
+    except _lh.HarnessError as e:
+        raise BenchError(str(e)) from None
 
 
 def check_gpu_idle(gpu_index: int = 0, allowed: tuple[str, ...] = (), nvidia_smi: str = "nvidia-smi") -> None:
