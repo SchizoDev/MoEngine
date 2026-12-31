@@ -201,6 +201,51 @@ class TestCheckPillarsCLI(unittest.TestCase):
             data = json.loads(receipt.read_text(encoding="utf-8"))
             self.assertEqual(data["status"], "FAIL")
             self.assertTrue(any(not c["passed"] for c in data["checks"]))
+            # Verify frozen receipt schema keys
+            for key in (
+                "status", "coverage", "target_mode", "head_sha", "dirty", "timestamp_utc",
+                "binary_sha256", "session_suite_mode", "model", "candidate_url",
+                "max_context_tested", "gpu_hardware", "foreign_gpu_procs", "watchdogs",
+                "spec_acc_pct", "checks", "skipped",
+            ):
+                self.assertIn(key, data, f"missing frozen receipt key: {key}")
+            self.assertIsInstance(data["foreign_gpu_procs"], list)
+            self.assertTrue(data["timestamp_utc"].endswith("Z"))
+
+    def test_quality_gate_fail_closed_for_managed_and_external_missing_args(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        gate = repo_root / "tools/run_quality_gate.py"
+        with tempfile.TemporaryDirectory() as td:
+            r1 = Path(td) / "r1.json"
+            p1 = subprocess.run(
+                [sys.executable, str(gate), "--session-suite", "fast", "--target-mode", "managed", "--receipt", str(r1)],
+                cwd=str(repo_root), capture_output=True, text=True,
+            )
+            self.assertEqual(p1.returncode, 2)
+            d1 = json.loads(r1.read_text(encoding="utf-8"))
+            self.assertEqual(d1["status"], "FAIL")
+            self.assertEqual(d1["coverage"], "session-fast")
+
+            r2 = Path(td) / "r2.json"
+            p2 = subprocess.run(
+                [sys.executable, str(gate), "--target-mode", "external-remote", "--receipt", str(r2)],
+                cwd=str(repo_root), capture_output=True, text=True,
+            )
+            self.assertEqual(p2.returncode, 2)
+            d2 = json.loads(r2.read_text(encoding="utf-8"))
+            self.assertEqual(d2["status"], "FAIL")
+            self.assertIsNone(d2["binary_sha256"])
+
+    def test_run_timeout_terminates_process_group(self):
+        import run_quality_gate as rqg
+        rec = rqg._run(
+            "sleep_timeout",
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            timeout=1,
+        )
+        self.assertFalse(rec["passed"])
+        self.assertEqual(rec["returncode"], 124)
+        self.assertIn("timeout", rec.get("error", ""))
 
 
 if __name__ == "__main__":
