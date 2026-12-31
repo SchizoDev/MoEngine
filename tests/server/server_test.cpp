@@ -117,9 +117,17 @@ void test_security() {
           "build_security_policy: %s", err.c_str());
     CHECK(host_allowed("localhost:8080", pol), "localhost allowed");
     CHECK(host_allowed("api.internal.lan:8080", pol), "wildcard suffix host allowed");
+    CHECK(!host_allowed("192.168.1.25:8080", pol), "non-loopback IP rejected on loopback bind");
     CHECK(!host_allowed("evil.example.com", pol), "unknown host rejected");
     CHECK(origin_allowed("https://ui.example.com", "localhost:8080", pol), "listed CORS origin allowed");
     CHECK(!origin_allowed("https://evil.example.com", "localhost:8080", pol), "foreign origin rejected");
+
+    SecurityPolicy lan_pol;
+    CHECK(build_security_policy("0.0.0.0", "secret", {}, {}, lan_pol, err), "build lan policy: %s", err.c_str());
+    CHECK(host_allowed("192.168.1.25:8080", lan_pol), "LAN IPv4 allowed on 0.0.0.0 bind");
+    CHECK(host_allowed("[fe80::1]:8080", lan_pol), "LAN IPv6 allowed on 0.0.0.0 bind");
+    CHECK(!host_allowed("evil.example.com:8080", lan_pol), "unknown hostname still rejected on 0.0.0.0 bind");
+    CHECK(!host_allowed("::::", lan_pol), "malformed IPv6 rejected on 0.0.0.0 bind");
     std::printf("serve_cpp security tests: PASS\n");
 }
 

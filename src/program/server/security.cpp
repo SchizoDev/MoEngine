@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include "moengine/platform/net.hpp"
 #include <fstream>
 
 namespace moengine::program::serve_cpp {
@@ -220,6 +219,8 @@ bool host_allowed(std::string_view host, const SecurityPolicy& policy) {
     const std::string name = host_name(trimmed);
     if (name.empty()) return false;
     if (is_loopback_name(name) || name == "localhost") return true;
+    // Direct IP literals cannot be DNS-rebound; allow them whenever bound to a non-loopback interface (e.g. 0.0.0.0).
+    if (!is_loopback_name(host_name(policy.bind_host)) && is_ip(name)) return true;
     const std::string_view suffix = ".localhost";
     if (name.size() > suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) {
         return true;
