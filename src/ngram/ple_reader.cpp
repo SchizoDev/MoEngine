@@ -891,19 +891,34 @@ void PleReader::close() {
         m.worker.join();
     }
     // Outstanding reads must finish before their buffers are released (caller-thread mode, or a worker that
-    // stopped on an error).
+    // stopped on an error). Bound the sharded drain loop so a closed/errored DirectFile cannot spin forever.
+    constexpr int kMaxShardedIdleMs = 5000;
+    int sharded_idle_ms = 0;
     while (m.max_inflight > 0 && m.free_slots.size() < m.max_inflight) {
         Completion c[64];
         int n = 0;
         if (!m.sharded()) {
             n = m.file.is_open() ? m.file.wait(c, 64, -1) : 0;
         } else {
+            bool any_open = false;
             for (auto& f : m.shard_files) {
                 if (!f->is_open() || n >= 64) continue;
+                any_open = true;
                 const int k = f->wait(c + n, 64 - n, 0);
                 if (k > 0) n += k;
             }
-            if (n == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if (!any_open) break;
+            if (n == 0) {
+                if (++sharded_idle_ms >= kMaxShardedIdleMs) {
+                    moengine::log::warn("moengine",
+                                        "PleReader::close: sharded drain timed out after %d ms with %zu reads in flight",
+                                        kMaxShardedIdleMs, (size_t) (m.max_inflight - m.free_slots.size()));
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            } else {
+                sharded_idle_ms = 0;
+            }
         }
         if (n == 0) {
             if (!m.sharded()) break;
@@ -1378,6 +1393,7 @@ void PleReader::set_injected_delay_us(double delay_us) {
     std::lock_guard<std::mutex> lk(impl_->mu);
     impl_->delay_us = delay_us < 0 ? 0 : delay_us;
 }
+// Not thread-safe while the I/O worker is active; concurrent callers must use snapshot(), which locks impl_->mu.
 const ReaderStats& PleReader::stats() const { return impl_->stats; }
 ReaderStats PleReader::snapshot() const {
     Impl& m = *impl_;

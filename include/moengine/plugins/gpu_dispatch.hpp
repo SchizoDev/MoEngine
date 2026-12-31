@@ -65,6 +65,9 @@ private:
     void* workspace_ = nullptr;
     size_t workspace_bytes_ = 0;
     uint64_t last_epoch_ = 0;
+    mutable void* last_stream_ = nullptr;
+    mutable bool have_stream_ = false;
+    mutable bool multi_stream_ = false;
 };
 
 /// Queries a named metadata value from `(vtable, repo)` via `FormatPluginVTable::read_metadata`.

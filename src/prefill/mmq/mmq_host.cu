@@ -103,13 +103,16 @@ struct CachingPool : ggml_cuda_pool {
         *actual_size = size;
         return p;
     }
-    void free(void * ptr, size_t) override {
+    void free(void * ptr, size_t size) override {
+        free_on(ptr, size, nullptr);
+    }
+    void free_on(void * ptr, size_t, cudaStream_t stream) override {
         std::lock_guard<std::mutex> lk(mu);
         const moengine::core::OnDevice od(device);
         for (auto & b : bufs) {
             if (b.p == ptr) {
                 if (b.ready != nullptr) {
-                    const cudaError_t r = cudaEventRecord(b.ready, nullptr);
+                    const cudaError_t r = cudaEventRecord(b.ready, stream);
                     if (r == cudaSuccess) {
                         b.pending = true;
                         b.used = false;
@@ -129,6 +132,7 @@ struct CachingPool : ggml_cuda_pool {
     ~CachingPool() override {
         const moengine::core::OnDevice od(device);
         for (auto & b : bufs) {
+            if (b.pending && b.ready != nullptr) (void) cudaEventSynchronize(b.ready);
             if (b.ready != nullptr) cudaEventDestroy(b.ready);
             cudaFree(b.p);
         }

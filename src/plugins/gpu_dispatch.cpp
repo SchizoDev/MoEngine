@@ -45,7 +45,11 @@ void PluginGpuExecutor::release() {
                 switched = true;
             }
         }
-        (void) cudaStreamSynchronize(nullptr);
+        if (multi_stream_) {
+            (void) cudaDeviceSynchronize();
+        } else if (have_stream_) {
+            (void) cudaStreamSynchronize(static_cast<cudaStream_t>(last_stream_));
+        }
         (void) cudaFree(workspace_);
         (void) cudaGetLastError();
         if (switched && have_prev) {
@@ -57,6 +61,9 @@ void PluginGpuExecutor::release() {
     vtable_ = nullptr;
     repo_ = nullptr;
     last_epoch_ = 0;
+    last_stream_ = nullptr;
+    have_stream_ = false;
+    multi_stream_ = false;
 }
 
 bool PluginGpuExecutor::warmup(cudaStream_t stream, std::string& err) {
@@ -64,6 +71,15 @@ bool PluginGpuExecutor::warmup(cudaStream_t stream, std::string& err) {
     if (!bound()) {
         err = "plugin GPU executor: not initialized";
         return false;
+    }
+    void* const s = static_cast<void*>(stream);
+    if (!multi_stream_) {
+        if (!have_stream_) {
+            last_stream_ = s;
+            have_stream_ = true;
+        } else if (last_stream_ != s) {
+            multi_stream_ = true;
+        }
     }
     if (vtable_->warmup != nullptr) {
         const int rc = vtable_->warmup(repo_, stream);
@@ -94,6 +110,15 @@ int PluginGpuExecutor::linear_group(const void* const* weight_ptrs, int32_t n_ma
                                     ActView& out_act, int32_t n_tokens, uint32_t epilogue, uint32_t pdl_flags,
                                     cudaStream_t stream) const {
     if (!has_linear_group()) return -1;
+    void* const s = static_cast<void*>(stream);
+    if (!multi_stream_) {
+        if (!have_stream_) {
+            last_stream_ = s;
+            have_stream_ = true;
+        } else if (last_stream_ != s) {
+            multi_stream_ = true;
+        }
+    }
     return vtable_->linear_group(repo_, weight_ptrs, n_mats, &in_act, &out_act, n_tokens, epilogue, workspace_,
                                  workspace_bytes_, pdl_flags, stream);
 }
@@ -101,6 +126,15 @@ int PluginGpuExecutor::linear_group(const void* const* weight_ptrs, int32_t n_ma
 int PluginGpuExecutor::moe_gpu(const MoEPlanDev& dev_plan, const ActView& in_act, ActView& out_act, uint32_t pdl_flags,
                                cudaStream_t stream) const {
     if (!has_moe_gpu()) return -1;
+    void* const s = static_cast<void*>(stream);
+    if (!multi_stream_) {
+        if (!have_stream_) {
+            last_stream_ = s;
+            have_stream_ = true;
+        } else if (last_stream_ != s) {
+            multi_stream_ = true;
+        }
+    }
     return vtable_->moe_gpu(repo_, &dev_plan, &in_act, &out_act, workspace_, workspace_bytes_, pdl_flags, stream);
 }
 
