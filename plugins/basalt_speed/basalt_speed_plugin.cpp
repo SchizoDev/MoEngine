@@ -169,11 +169,13 @@ int bs_supports_linear(TransformPluginCtx raw, const char* arch, const char* op_
     if (rows <= 0 || cols <= 0 || (cols % 16) != 0) return 0;
     // Explicitly never override NemoChonk projections (decode is bandwidth-bound MXFP8/BF16).
     if (std::strcmp(arch, "nemochonk") == 0) return 0;
-    if (std::strcmp(arch, "muse_glimmer") == 0 && weight_fmt == static_cast<uint32_t>(ENGINE_FMT_NVFP4) &&
+    if (std::strcmp(arch, "muse_glimmer") == 0 &&
+        (weight_fmt == static_cast<uint32_t>(ENGINE_FMT_NVFP4_BLK) || weight_fmt == static_cast<uint32_t>(ENGINE_FMT_NVFP4_PLANES)) &&
         std::strncmp(op_role, "attn_prefill", 12) == 0) {
         return 1;
     }
-    if (std::strcmp(arch, "inkling2") == 0 && weight_fmt == static_cast<uint32_t>(ENGINE_FMT_NVFP4) &&
+    if (std::strcmp(arch, "inkling2") == 0 &&
+        (weight_fmt == static_cast<uint32_t>(ENGINE_FMT_NVFP4_BLK) || weight_fmt == static_cast<uint32_t>(ENGINE_FMT_NVFP4_PLANES)) &&
         std::strncmp(op_role, "prefill", 7) == 0) {
         return 1;
     }

@@ -133,13 +133,44 @@ EngineStartOptions ModelRouter::build_start_opts(const ModelEntryConfig& m) cons
     o.fit_max_tokens = m.fit_max_tokens;
     o.extra_engine_args = m.engine_args;
     o.override_argv = m.override_argv;
+    // Cache defense-in-depth (strictly opt-in per no-default-disk-kv): only when disk KV is explicitly
+    // enabled, isolate per-served_name subdir if multiple entries share model_path with differing engine_args.
+    bool shared_path_diff_args = false;
+    for (const auto& e : entries_) {
+        if (&e.cfg != &m && e.cfg.model_path == m.model_path && e.cfg.engine_args != m.engine_args) {
+            shared_path_diff_args = true;
+            break;
+        }
+    }
+    if (shared_path_diff_args && !m.served_name.empty()) {
+        bool disk_kv_on = false;
+        size_t dir_val_idx = o.extra_engine_args.size();
+        for (size_t i = 0; i < o.extra_engine_args.size(); ++i) {
+            const std::string& a = o.extra_engine_args[i];
+            if (a == "--conversation-cache-disk-mib" && i + 1 < o.extra_engine_args.size()) {
+                disk_kv_on = std::strtoll(o.extra_engine_args[i + 1].c_str(), nullptr, 10) > 0;
+            } else if (a == "--conversation-cache-dir" && i + 1 < o.extra_engine_args.size()) {
+                dir_val_idx = i + 1;
+            }
+        }
+        if (disk_kv_on && dir_val_idx < o.extra_engine_args.size()) {
+            std::string safe = m.served_name;
+            for (char& ch : safe) {
+                if (!(std::isalnum(static_cast<unsigned char>(ch)) || ch == '-' || ch == '_' || ch == '.')) ch = '_';
+            }
+            o.extra_engine_args[dir_val_idx] += "/" + safe;
+        }
+    }
     return o;
 }
 
-int ModelRouter::find_index_locked(const std::string& name, ResolvedModifier* out_modifier) const {
+int ModelRouter::find_index_locked(const std::string& name, ResolvedModifier* out_modifier,
+                                   std::string* out_tag_err) const {
     if (out_modifier) *out_modifier = {};
+    if (out_tag_err) out_tag_err->clear();
     if (entries_.empty()) return -1;
     if (name.empty()) return active_idx_ >= 0 ? active_idx_ : 0;
+    // 1. Exact match first (100% backward-compatible with existing moengine_config.json).
     for (size_t i = 0; i < entries_.size(); ++i) {
         const auto& e = entries_[i];
         const std::string live_name = (e.ptr && !e.ptr->model_name().empty()) ? e.ptr->model_name() : e.cfg.served_name;
@@ -166,7 +197,86 @@ int ModelRouter::find_index_locked(const std::string& name, ResolvedModifier* ou
             }
         }
     }
-    return -1;
+    // 2. Composable tag resolution: longest-prefix match on tag_separator boundary.
+    int best_idx = -1;
+    size_t best_prefix_len = 0;
+    std::string best_sep;
+    for (size_t i = 0; i < entries_.size(); ++i) {
+        const auto& e = entries_[i];
+        if (!e.cfg.composable_tags || e.cfg.tag_separator.empty()) continue;
+        const std::string& sep = e.cfg.tag_separator;
+        auto try_prefix = [&](const std::string& base) {
+            if (base.empty() || name.size() <= base.size() + sep.size()) return;
+            if (name.compare(0, base.size(), base) == 0 &&
+                name.compare(base.size(), sep.size(), sep) == 0) {
+                if (base.size() > best_prefix_len) {
+                    best_prefix_len = base.size();
+                    best_idx = static_cast<int>(i);
+                    best_sep = sep;
+                }
+            }
+        };
+        try_prefix(e.cfg.served_name);
+        if (e.ptr && !e.ptr->model_name().empty()) try_prefix(e.ptr->model_name());
+        for (const auto& al : e.cfg.aliases) try_prefix(al);
+    }
+    if (best_idx < 0) return -1;
+
+    const auto& e = entries_[static_cast<size_t>(best_idx)];
+    const std::string suffix = name.substr(best_prefix_len + best_sep.size());
+    std::vector<std::string> tags;
+    for (size_t pos = 0; pos <= suffix.size();) {
+        const size_t next = suffix.find(best_sep, pos);
+        const std::string tok = (next == std::string::npos) ? suffix.substr(pos) : suffix.substr(pos, next - pos);
+        if (tok.empty()) {
+            if (out_tag_err) *out_tag_err = "invalid empty tag in model '" + name + "'";
+            return -2;
+        }
+        tags.push_back(tok);
+        if (next == std::string::npos) break;
+        pos = next + best_sep.size();
+    }
+    ResolvedModifier composed{};
+    bool has_steer = false;
+    bool has_lora = false;
+    for (const std::string& tag : tags) {
+        bool matched = false;
+        const std::string full_tag = e.cfg.served_name + best_sep + tag;
+        const std::string sep_tag = best_sep + tag;
+        for (const auto& sa : e.cfg.steering_aliases) {
+            if (sa.alias == full_tag || sa.alias == sep_tag || sa.alias == tag) {
+                if (has_steer) {
+                    if (out_tag_err) *out_tag_err = "conflicting/duplicate steering tag ':" + tag + "' in '" + name + "'";
+                    return -2;
+                }
+                composed.steering_profile = sa.profile;
+                composed.steering_alpha = sa.alpha;
+                has_steer = true;
+                matched = true;
+                break;
+            }
+        }
+        if (matched) continue;
+        for (const auto& la : e.cfg.lora_aliases) {
+            if (la.alias == full_tag || la.alias == sep_tag || la.alias == tag) {
+                if (has_lora) {
+                    if (out_tag_err) *out_tag_err = "conflicting/duplicate lora tag ':" + tag + "' in '" + name + "'";
+                    return -2;
+                }
+                composed.lora_adapter = la.adapter;
+                composed.lora_scale = la.scale;
+                has_lora = true;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            if (out_tag_err) *out_tag_err = "unknown variant tag '" + tag + "' for model '" + e.cfg.served_name + "'";
+            return -2;
+        }
+    }
+    if (out_modifier) *out_modifier = composed;
+    return best_idx;
 }
 
 size_t ModelRouter::reap_dead_parked_locked() {
@@ -491,10 +601,11 @@ bool ModelRouter::park_or_unload_swap_locked(int idx, std::string& out_err) {
 
 bool ModelRouter::activate_or_acquire(const std::string& requested_model, bool take_lease, ModelLease* out_lease,
                                       EngineClient*& out_engine, std::string& out_err,
-                                      ResolvedModifier* out_modifier) {
+                                      ResolvedModifier* out_modifier, AcquireStatus* out_status) {
     out_engine = nullptr;
     if (out_modifier) *out_modifier = {};
     if (out_lease) out_lease->release();
+    if (out_status) *out_status = AcquireStatus::Unavailable;
 
     if (external_mode_) {
         if (take_lease && out_lease) {
@@ -505,6 +616,7 @@ bool ModelRouter::activate_or_acquire(const std::string& requested_model, bool t
             *out_lease = ModelLease(this, 0, entries_[0].ptr, {});
         }
         out_engine = entries_[0].ptr;
+        if (out_status) *out_status = AcquireStatus::Ok;
         return true;
     }
 
@@ -513,9 +625,16 @@ bool ModelRouter::activate_or_acquire(const std::string& requested_model, bool t
         std::unique_lock<std::mutex> lk(mu_);
         lease_cv_.wait(lk, [&] { return !swapping_; });
         ResolvedModifier mod;
-        const int idx = find_index_locked(requested_model, &mod);
+        std::string tag_err;
+        const int idx = find_index_locked(requested_model, &mod, &tag_err);
+        if (idx == -2) {
+            out_err = tag_err;
+            if (out_status) *out_status = AcquireStatus::InvalidTag;
+            return false;
+        }
         if (idx < 0) {
             out_err = "model '" + requested_model + "' not found";
+            if (out_status) *out_status = AcquireStatus::NotFound;
             return false;
         }
         auto& target = entries_[static_cast<size_t>(idx)];
@@ -528,6 +647,7 @@ bool ModelRouter::activate_or_acquire(const std::string& requested_model, bool t
             }
             if (out_modifier) *out_modifier = mod;
             out_engine = target.ptr;
+            if (out_status) *out_status = AcquireStatus::Ok;
             return true;
         }
     }
@@ -544,9 +664,16 @@ bool ModelRouter::activate_or_acquire(const std::string& requested_model, bool t
     {
         std::unique_lock<std::mutex> lk(mu_);
         reap_dead_parked_locked();
-        idx = find_index_locked(requested_model, &mod);
+        std::string tag_err;
+        idx = find_index_locked(requested_model, &mod, &tag_err);
+        if (idx == -2) {
+            out_err = tag_err;
+            if (out_status) *out_status = AcquireStatus::InvalidTag;
+            return false;
+        }
         if (idx < 0) {
             out_err = "model '" + requested_model + "' not found";
+            if (out_status) *out_status = AcquireStatus::NotFound;
             return false;
         }
         auto& target = entries_[static_cast<size_t>(idx)];
@@ -559,6 +686,7 @@ bool ModelRouter::activate_or_acquire(const std::string& requested_model, bool t
             }
             if (out_modifier) *out_modifier = mod;
             out_engine = target.ptr;
+            if (out_status) *out_status = AcquireStatus::Ok;
             return true;
         }
         // Enter swap barrier: new fast-path requests wait until swap finishes or aborts.
@@ -797,17 +925,23 @@ bool ModelRouter::activate_or_acquire(const std::string& requested_model, bool t
     }
     if (out_modifier) *out_modifier = mod;
     out_engine = target.ptr;
+    if (out_status) *out_status = AcquireStatus::Ok;
     return true;
 }
 
-bool ModelRouter::acquire_model(const std::string& requested_model, ModelLease& out_lease, std::string& out_err) {
+bool ModelRouter::acquire_model(const std::string& requested_model, ModelLease& out_lease, std::string& out_err,
+                                AcquireStatus* out_status) {
     EngineClient* eng = nullptr;
-    return activate_or_acquire(requested_model, /*take_lease=*/true, &out_lease, eng, out_err, nullptr);
+    const bool ok = activate_or_acquire(requested_model, /*take_lease=*/true, &out_lease, eng, out_err, nullptr, out_status);
+    if (!ok && out_status && *out_status == AcquireStatus::Unavailable && out_err.find("is busy") != std::string::npos) {
+        *out_status = AcquireStatus::Busy;
+    }
+    return ok;
 }
 
 bool ModelRouter::activate_model(const std::string& requested_model, EngineClient*& out_engine, std::string& out_err,
                                  ResolvedModifier* out_modifier) {
-    return activate_or_acquire(requested_model, /*take_lease=*/false, nullptr, out_engine, out_err, out_modifier);
+    return activate_or_acquire(requested_model, /*take_lease=*/false, nullptr, out_engine, out_err, out_modifier, nullptr);
 }
 
 EngineClient* ModelRouter::find_engine(const std::string& requested_model) const {
@@ -974,37 +1108,97 @@ bool ModelRouter::wake_model(const std::string& name, std::map<std::string, std:
     return true;
 }
 
+ModelStatusRow ModelRouter::build_status_row_locked(size_t i, const std::string& variant_id,
+                                                    const ResolvedModifier* mod) const {
+    const auto& e = entries_[i];
+    ModelStatusRow r;
+    const std::string canonical = (e.ptr && !e.ptr->model_name().empty()) ? e.ptr->model_name() : e.cfg.served_name;
+    r.id = variant_id.empty() ? canonical : variant_id;
+    r.base_model = e.cfg.served_name.empty() ? canonical : e.cfg.served_name;
+    r.model_path = e.cfg.model_path;
+    r.aliases = e.cfg.aliases;
+    for (const auto& sa : e.cfg.steering_aliases) {
+        if (sa.alias.rfind(e.cfg.tag_separator, 0) == 0 && e.cfg.composable_tags) {
+            r.aliases.push_back(r.base_model + sa.alias);
+        } else {
+            r.aliases.push_back(sa.alias);
+        }
+    }
+    for (const auto& la : e.cfg.lora_aliases) {
+        if (la.alias.rfind(e.cfg.tag_separator, 0) == 0 && e.cfg.composable_tags) {
+            r.aliases.push_back(r.base_model + la.alias);
+        } else {
+            r.aliases.push_back(la.alias);
+        }
+    }
+    if (mod) {
+        if (!mod->steering_profile.empty()) r.modifiers.push_back("steer:" + mod->steering_profile);
+        if (!mod->lora_adapter.empty()) r.modifiers.push_back("lora:" + mod->lora_adapter);
+    }
+    r.active = (static_cast<int>(i) == active_idx_);
+    r.loaded = e.ptr && e.ptr->alive() && e.ptr->ready();
+    r.asleep = e.ptr && e.ptr->asleep();
+    r.park_enabled = e.cfg.park;
+    r.parked_mib = e.parked_mib;
+
+    if (r.loaded && e.ptr) {
+        const auto info = e.ptr->info();
+        e.cached_lossy = info.lossy;
+        e.cached_effect_summary = info.effect_summary;
+        r.lossy = info.lossy;
+        r.effect_summary = info.effect_summary;
+    } else if (e.cached_lossy.has_value()) {
+        r.lossy = e.cached_lossy;
+        r.effect_summary = e.cached_effect_summary;
+    } else if (e.cfg.lossy.has_value()) {
+        r.lossy = e.cfg.lossy;
+        r.effect_summary = e.cfg.effect_summary;
+    } else {
+        bool has_xform_or_plugin = false;
+        for (const auto& a : e.cfg.engine_args) {
+            if (a == "--transform" || a.rfind("--transform=", 0) == 0 ||
+                a == "--plugin" || a.rfind("--plugin=", 0) == 0) {
+                has_xform_or_plugin = true;
+                break;
+            }
+        }
+        // Never silently report lossy:false for an unloaded --transform/--plugin variant without static metadata.
+        r.lossy = has_xform_or_plugin ? std::nullopt : std::optional<bool>(false);
+        r.effect_summary = e.cfg.effect_summary;
+    }
+
+    int64_t cfg_ctx = 0;
+    for (size_t j = 0; j < e.cfg.engine_args.size(); ++j) {
+        const std::string& a = e.cfg.engine_args[j];
+        if ((a == "--max-model-len" || a == "--context" || a == "-c") && j + 1 < e.cfg.engine_args.size()) {
+            cfg_ctx = std::strtoll(e.cfg.engine_args[j + 1].c_str(), nullptr, 10);
+        } else if (a.rfind("--max-model-len=", 0) == 0) {
+            cfg_ctx = std::strtoll(a.c_str() + 16, nullptr, 10);
+        }
+    }
+    r.context = (r.loaded && e.ptr) ? e.ptr->info().context : (cfg_ctx > 0 ? cfg_ctx : (e.ptr ? e.ptr->info().context : 0));
+    r.batch_slots = e.ptr ? e.ptr->batch_slots() : 1;
+    r.active_slots = e.ptr ? e.ptr->active_slots() : 0;
+    r.dialect = e.ptr ? dialect_name(e.ptr->dialect()) : "chatml";
+    return r;
+}
+
+bool ModelRouter::resolve_variant_row(const std::string& requested_model, ModelStatusRow& out_row) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    ResolvedModifier mod{};
+    std::string tag_err;
+    const int idx = find_index_locked(requested_model, &mod, &tag_err);
+    if (idx < 0) return false;
+    out_row = build_status_row_locked(static_cast<size_t>(idx), requested_model, &mod);
+    return true;
+}
+
 std::vector<ModelStatusRow> ModelRouter::list_models() const {
     std::lock_guard<std::mutex> lk(mu_);
     std::vector<ModelStatusRow> rows;
     rows.reserve(entries_.size());
     for (size_t i = 0; i < entries_.size(); ++i) {
-        const auto& e = entries_[i];
-        ModelStatusRow r;
-        r.id = (e.ptr && !e.ptr->model_name().empty()) ? e.ptr->model_name() : e.cfg.served_name;
-        r.model_path = e.cfg.model_path;
-        r.aliases = e.cfg.aliases;
-        for (const auto& sa : e.cfg.steering_aliases) r.aliases.push_back(sa.alias);
-        for (const auto& la : e.cfg.lora_aliases) r.aliases.push_back(la.alias);
-        r.active = (static_cast<int>(i) == active_idx_);
-        r.loaded = e.ptr && e.ptr->alive() && e.ptr->ready();
-        r.asleep = e.ptr && e.ptr->asleep();
-        r.park_enabled = e.cfg.park;
-        r.parked_mib = e.parked_mib;
-        int64_t cfg_ctx = 0;
-        for (size_t j = 0; j < e.cfg.engine_args.size(); ++j) {
-            const std::string& a = e.cfg.engine_args[j];
-            if ((a == "--max-model-len" || a == "--context" || a == "-c") && j + 1 < e.cfg.engine_args.size()) {
-                cfg_ctx = std::strtoll(e.cfg.engine_args[j + 1].c_str(), nullptr, 10);
-            } else if (a.rfind("--max-model-len=", 0) == 0) {
-                cfg_ctx = std::strtoll(a.c_str() + 16, nullptr, 10);
-            }
-        }
-        r.context = (r.loaded && e.ptr) ? e.ptr->info().context : (cfg_ctx > 0 ? cfg_ctx : (e.ptr ? e.ptr->info().context : 0));
-        r.batch_slots = e.ptr ? e.ptr->batch_slots() : 1;
-        r.active_slots = e.ptr ? e.ptr->active_slots() : 0;
-        r.dialect = e.ptr ? dialect_name(e.ptr->dialect()) : "chatml";
-        rows.push_back(std::move(r));
+        rows.push_back(build_status_row_locked(i, "", nullptr));
     }
     return rows;
 }

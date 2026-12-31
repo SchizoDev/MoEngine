@@ -37,9 +37,9 @@ int main() {
     // Priority 3: NemoChonk decode must NOT be overridden; Glimmer 1.5 / Inkling 2 prefill accepted.
     check(vt->supports_linear(ctx, "nemochonk", "dense_linear", ENGINE_FMT_BF16, 4096, 4096) == 0,
           "nemochonk linear override must be 0");
-    check(vt->supports_linear(ctx, "muse_glimmer", "attn_prefill_qkv", ENGINE_FMT_NVFP4, 4096, 4096) == 1,
+    check(vt->supports_linear(ctx, "muse_glimmer", "attn_prefill_qkv", ENGINE_FMT_NVFP4_BLK, 4096, 4096) == 1,
           "muse_glimmer attn_prefill must be 1");
-    check(vt->supports_linear(ctx, "inkling2", "prefill_mlp", ENGINE_FMT_NVFP4, 4096, 4096) == 1,
+    check(vt->supports_linear(ctx, "inkling2", "prefill_mlp", ENGINE_FMT_NVFP4_PLANES, 4096, 4096) == 1,
           "inkling2 prefill must be 1");
 
     // Priority 4: KV row bytes for nvfp4 (128/16 * 10 = 80 bytes).

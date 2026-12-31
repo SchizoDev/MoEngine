@@ -122,6 +122,9 @@ struct EngineInfo {
     bool grammar = true;
     bool vision = false;
     bool vision_in_engine = false;
+    bool lossy = false;
+    std::vector<std::string> lossy_flags;
+    std::string effect_summary;
     std::string kv_dtype;
     int64_t spill_total = 0;
     int64_t expert_slots = 0;

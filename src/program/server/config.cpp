@@ -166,6 +166,7 @@ bool is_server_meta_key(const std::string& raw_k) {
         "version", "server", "engine", "models",
         "model", "name", "alias", "served-model-name", "park", "park-ram-mib",
         "max-queued", "max-queue", "queue-timeout", "args", "steering-alias", "lora-alias",
+        "composable-tags", "tag-separator", "lossy", "effect-summary",
         "fit-max-tokens", "idle-sleep", "idle-unload", "min-free-vram-mib",
         "reasoning-effort", "reasoning-budget-tokens", "thinking-loop-tokens", "answer-room",
         "temperature", "top-p", "top-k", "min-p", "presence-penalty", "frequency-penalty",
@@ -418,6 +419,18 @@ bool parse_serve_config_json(const std::string& json_text, const std::string& ba
             if (!parse_modifier_alias_spec(s, la.alias, la.adapter, la.scale, 0.0, 4.0, err)) return false;
             m.lora_aliases.push_back(std::move(la));
         }
+        if (const moengine::Json* ct = mobj.get("composable-tags"); ct && ct->is_bool()) {
+            m.composable_tags = ct->b;
+        }
+        if (const moengine::Json* ts = mobj.get("tag-separator"); ts && ts->is_string() && !ts->s.empty()) {
+            m.tag_separator = ts->s;
+        }
+        if (const moengine::Json* lv = mobj.get("lossy"); lv && lv->is_bool()) {
+            m.lossy = lv->b;
+        }
+        if (const moengine::Json* es = mobj.get("effect-summary"); es && es->is_string()) {
+            m.effect_summary = es->s;
+        }
 
         // Merge shared engine keys with per-model overrides (model entry wins over shared engine).
         std::vector<std::pair<std::string, moengine::Json>> merged_kv = shared_engine_kv;
@@ -486,6 +499,30 @@ bool parse_serve_config_json(const std::string& json_text, const std::string& ba
     } else {
         err = "config must contain 'models' (v2) or 'model' (v1)";
         return false;
+    }
+
+    // Reject duplicate served_name and colliding aliases across models[] while allowing shared model_path.
+    std::vector<std::string> seen_names;
+    auto claim_name = [&](const std::string& nm, const char* kind) -> bool {
+        if (nm.empty()) return true;
+        if (std::find(seen_names.begin(), seen_names.end(), nm) != seen_names.end()) {
+            err = std::string("config: duplicate ") + kind + " '" + nm + "' across models[] entries";
+            return false;
+        }
+        seen_names.push_back(nm);
+        return true;
+    };
+    for (const auto& m : out.models) {
+        if (!claim_name(m.served_name, "served-model-name")) return false;
+        for (const auto& al : m.aliases) {
+            if (al != m.served_name && !claim_name(al, "alias")) return false;
+        }
+        for (const auto& sa : m.steering_aliases) {
+            if (sa.alias.rfind(m.tag_separator, 0) != 0 && !claim_name(sa.alias, "steering-alias")) return false;
+        }
+        for (const auto& la : m.lora_aliases) {
+            if (la.alias.rfind(m.tag_separator, 0) != 0 && !claim_name(la.alias, "lora-alias")) return false;
+        }
     }
 
     return true;

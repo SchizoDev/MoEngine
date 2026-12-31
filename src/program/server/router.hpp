@@ -11,11 +11,20 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
 
 namespace moengine::program::serve_cpp {
+
+enum class AcquireStatus {
+    Ok,
+    NotFound,
+    InvalidTag,
+    Busy,
+    Unavailable,
+};
 
 struct ResolvedModifier {
     std::string steering_profile;
@@ -26,8 +35,12 @@ struct ResolvedModifier {
 
 struct ModelStatusRow {
     std::string id;
+    std::string base_model;
     std::string model_path;
     std::vector<std::string> aliases;
+    std::vector<std::string> modifiers;
+    std::optional<bool> lossy;
+    std::string effect_summary;
     bool active = false;
     bool loaded = false;
     bool asleep = false;
@@ -106,7 +119,10 @@ public:
 
     /// Acquires an RAII `ModelLease` for `requested_model` (empty = active or default model), performing a bounded-drain
     /// model swap if needed and pinning the engine against concurrent swaps until the lease is destroyed.
-    bool acquire_model(const std::string& requested_model, ModelLease& out_lease, std::string& out_err);
+    bool acquire_model(const std::string& requested_model, ModelLease& out_lease, std::string& out_err,
+                       AcquireStatus* out_status = nullptr);
+    /// Resolves any configured model, alias, or composable variant tag into a status row (for `/v1/models/{id}`).
+    bool resolve_variant_row(const std::string& requested_model, ModelStatusRow& out_row) const;
 
     /// Activates `requested_model` (empty = active or default model), parking/unloading any outgoing active model
     /// and waking/loading the incoming model. Sets `*out_engine` (and optional `*out_modifier` for steering/LoRA aliases).
@@ -148,13 +164,19 @@ private:
         uint64_t last_used_seq = 0;
         double last_used_ts = 0.0;
         int in_flight_leases = 0;
+        mutable std::optional<bool> cached_lossy;
+        mutable std::string cached_effect_summary;
     };
 
     void release_lease(int idx);
-    int find_index_locked(const std::string& name, ResolvedModifier* out_modifier = nullptr) const;
+    int find_index_locked(const std::string& name, ResolvedModifier* out_modifier = nullptr,
+                          std::string* out_tag_err = nullptr) const;
+    ModelStatusRow build_status_row_locked(size_t idx, const std::string& variant_id,
+                                           const ResolvedModifier* mod = nullptr) const;
     int64_t query_avail_ram_mib() const;
     bool activate_or_acquire(const std::string& requested_model, bool take_lease, ModelLease* out_lease,
-                             EngineClient*& out_engine, std::string& out_err, ResolvedModifier* out_modifier);
+                             EngineClient*& out_engine, std::string& out_err, ResolvedModifier* out_modifier,
+                             AcquireStatus* out_status = nullptr);
     bool park_or_unload_swap_locked(int idx, std::string& out_err);
     void evict_lru_parked_swap_locked(int64_t needed_free_mib, int64_t budget_cap_mib, int exclude_idx);
     bool recompute_active_cache_budget_swap_locked();

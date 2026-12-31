@@ -22,25 +22,26 @@
 namespace moengine::program::serve_cpp {
 
 void HttpServer::handle_one_model(int fd, const HttpRequest&, const std::string& cors, const std::string& model_id) {
-    for (const auto& r : router_->list_models()) {
-        bool match = (r.id == model_id);
-        for (const auto& al : r.aliases) {
-            if (al == model_id) match = true;
-        }
-        if (match) {
-            moengine::Json item = moengine::Json::make_object({
-                {"id", moengine::Json::make_string(r.id)},
-                {"object", moengine::Json::make_string("model")},
-                {"created", moengine::Json::make_int(unix_now_s())},
-                {"owned_by", moengine::Json::make_string("moengine")},
-                {"status", moengine::Json::make_object({{"value", moengine::Json::make_string(r.asleep ? "asleep" : (r.loaded ? "loaded" : "unloaded"))}})},
-                {"asleep", moengine::Json::make_bool(r.asleep)},
-                {"loaded", moengine::Json::make_bool(r.loaded)},
-                {"parked_mib", r.parked_mib > 0 ? moengine::Json::make_int(r.parked_mib) : moengine::Json::make_null()},
-            });
-            send_json(fd, 200, "OK", dump_json(item), cors);
-            return;
-        }
+    ModelStatusRow r;
+    if (router_->resolve_variant_row(model_id, r)) {
+        moengine::Json mods = moengine::Json::make_array();
+        for (const auto& m : r.modifiers) mods.items.push_back(moengine::Json::make_string(m));
+        moengine::Json item = moengine::Json::make_object({
+            {"id", moengine::Json::make_string(model_id)},
+            {"base_model", moengine::Json::make_string(r.base_model)},
+            {"modifiers", std::move(mods)},
+            {"lossy", r.lossy.has_value() ? moengine::Json::make_bool(*r.lossy) : moengine::Json::make_null()},
+            {"effect_summary", moengine::Json::make_string(r.effect_summary)},
+            {"object", moengine::Json::make_string("model")},
+            {"created", moengine::Json::make_int(unix_now_s())},
+            {"owned_by", moengine::Json::make_string("moengine")},
+            {"status", moengine::Json::make_object({{"value", moengine::Json::make_string(r.asleep ? "asleep" : (r.loaded ? "loaded" : "unloaded"))}})},
+            {"asleep", moengine::Json::make_bool(r.asleep)},
+            {"loaded", moengine::Json::make_bool(r.loaded)},
+            {"parked_mib", r.parked_mib > 0 ? moengine::Json::make_int(r.parked_mib) : moengine::Json::make_null()},
+        });
+        send_json(fd, 200, "OK", dump_json(item), cors);
+        return;
     }
     send_error(fd, 404, "Not Found", "not_found_error", "model '" + model_id + "' not found", cors);
 }
@@ -136,12 +137,13 @@ void HttpServer::handle_responses(int fd, const HttpRequest& req, const std::str
     if (const moengine::Json* mv = body.get("model"); mv && mv->is_string()) req_model = mv->s;
     ModelLease model_lease;
     std::string aerr;
-    if (!router_->acquire_model(req_model, model_lease, aerr) || !model_lease) {
-        const bool not_found = aerr.find("not found") != std::string::npos;
-        const bool busy = aerr.find("is busy") != std::string::npos;
-        if (not_found) {
+    AcquireStatus acq_st = AcquireStatus::Unavailable;
+    if (!router_->acquire_model(req_model, model_lease, aerr, &acq_st) || !model_lease) {
+        if (acq_st == AcquireStatus::NotFound) {
             send_error(fd, 404, "Not Found", "not_found_error", aerr, cors);
-        } else if (busy) {
+        } else if (acq_st == AcquireStatus::InvalidTag) {
+            send_error(fd, 400, "Bad Request", "invalid_request_error", aerr, cors);
+        } else if (acq_st == AcquireStatus::Busy) {
             send_error(fd, 409, "Conflict", "conflict", aerr, cors, "Retry-After: 2\r\n");
         } else {
             send_error(fd, 503, "Service Unavailable", "server_error", aerr, cors);
@@ -323,7 +325,7 @@ void HttpServer::handle_responses(int fd, const HttpRequest& req, const std::str
     const std::string rid = "resp_" + std::to_string(req_num);
     const std::string msg_id = "msg_" + std::to_string(req_num);
     const int64_t created = unix_now_s();
-    const std::string model = target_eng->model_name();
+    const std::string model = req_model.empty() ? target_eng->model_name() : req_model;
     samp.client_req_id = rid;
     samp.endpoint = "/v1/responses";
 
@@ -607,8 +609,14 @@ void HttpServer::handle_responses(int fd, const HttpRequest& req, const std::str
 void HttpServer::handle_models(int fd, const HttpRequest& req, const std::string& cors) {
     moengine::Json data = moengine::Json::make_array();
     auto push_entry = [&](const std::string& id, const ModelStatusRow& r) {
+        moengine::Json mods = moengine::Json::make_array();
+        for (const auto& m : r.modifiers) mods.items.push_back(moengine::Json::make_string(m));
         data.items.push_back(moengine::Json::make_object({
             {"id", moengine::Json::make_string(id)},
+            {"base_model", moengine::Json::make_string(r.base_model)},
+            {"modifiers", std::move(mods)},
+            {"lossy", r.lossy.has_value() ? moengine::Json::make_bool(*r.lossy) : moengine::Json::make_null()},
+            {"effect_summary", moengine::Json::make_string(r.effect_summary)},
             {"object", moengine::Json::make_string("model")},
             {"created", moengine::Json::make_int(unix_now_s())},
             {"owned_by", moengine::Json::make_string("moengine")},
@@ -620,7 +628,11 @@ void HttpServer::handle_models(int fd, const HttpRequest& req, const std::string
     for (const auto& r : router_->list_models()) {
         push_entry(r.id, r);
         for (const auto& al : r.aliases) {
-            if (!al.empty() && al != r.id) push_entry(al, r);
+            if (!al.empty() && al != r.id) {
+                ModelStatusRow vr;
+                if (router_->resolve_variant_row(al, vr)) push_entry(al, vr);
+                else push_entry(al, r);
+            }
         }
     }
     moengine::Json root = moengine::Json::make_object({
@@ -677,12 +689,13 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req, const std::s
     if (const moengine::Json* mv = body.get("model"); mv && mv->is_string()) req_model = mv->s;
     ModelLease model_lease;
     std::string aerr;
-    if (!router_->acquire_model(req_model, model_lease, aerr) || !model_lease) {
-        const bool not_found = aerr.find("not found") != std::string::npos;
-        const bool busy = aerr.find("is busy") != std::string::npos;
-        if (not_found) {
+    AcquireStatus acq_st = AcquireStatus::Unavailable;
+    if (!router_->acquire_model(req_model, model_lease, aerr, &acq_st) || !model_lease) {
+        if (acq_st == AcquireStatus::NotFound) {
             send_error(fd, 404, "Not Found", "not_found_error", aerr, cors);
-        } else if (busy) {
+        } else if (acq_st == AcquireStatus::InvalidTag) {
+            send_error(fd, 400, "Bad Request", "invalid_request_error", aerr, cors);
+        } else if (acq_st == AcquireStatus::Busy) {
             send_error(fd, 409, "Conflict", "conflict", aerr, cors, "Retry-After: 2\r\n");
         } else {
             send_error(fd, 503, "Service Unavailable", "server_error", aerr, cors);
@@ -995,7 +1008,7 @@ void HttpServer::handle_completions(int fd, const HttpRequest& req, const std::s
     const uint64_t start_answer_epoch = answer_now_epoch_.load();
     const std::string cid = (is_chat ? "chatcmpl-" : "cmpl-") + std::to_string(req_num);
     const int64_t created = unix_now_s();
-    const std::string model = target_eng->model_name();
+    const std::string model = req_model.empty() ? target_eng->model_name() : req_model;
     samp.client_req_id = cid;
     samp.endpoint = is_chat ? "/v1/chat/completions" : "/v1/completions";
 

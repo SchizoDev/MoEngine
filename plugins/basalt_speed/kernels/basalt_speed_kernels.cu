@@ -268,8 +268,8 @@ int launch_moe_route_tail_skip(const MoERouteViewDev& view, int32_t skip_rank, c
 
 int launch_prefill_linear_override(const LinearOverrideDesc& desc, void* /*workspace*/, size_t /*workspace_sz*/,
                                    cudaStream_t stream) {
-    if (desc.n_tokens <= 16 || desc.n_mats <= 0 || desc.n_mats > 3 || desc.x.data == nullptr) return -1;
-    const float* x_f32 = static_cast<const float*>(desc.x.data);
+    if (desc.n_tokens <= 16 || desc.n_mats <= 0 || desc.n_mats > 3 || desc.x.ptr == nullptr) return -1;
+    const float* x_f32 = static_cast<const float*>(desc.x.ptr);
     constexpr int kThreads = 128;
     for (int32_t i = 0; i < desc.n_mats; ++i) {
         const auto& m = desc.mats[i];

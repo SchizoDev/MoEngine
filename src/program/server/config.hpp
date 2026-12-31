@@ -4,6 +4,7 @@
 #include "moengine/json.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -27,6 +28,10 @@ struct ModelEntryConfig {
     std::vector<std::string> aliases;
     std::vector<SteeringAlias> steering_aliases;
     std::vector<LoraAlias> lora_aliases;
+    std::optional<bool> lossy;
+    std::string effect_summary;
+    bool composable_tags = true;
+    std::string tag_separator = ":";
     bool park = true;
     bool fit_max_tokens = false;
     int64_t park_ram_mib = -1;  // -1 = auto

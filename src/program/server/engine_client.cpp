@@ -1,5 +1,6 @@
 // src/program/server/engine_client.cpp - single-owner async engine supervisor with Stage 2 batch slot multiplexing.
 #include "engine_client.hpp"
+#include "moengine/program/info_encoding.hpp"
 
 #include "moengine/json.hpp"
 #include "moengine/log.hpp"
@@ -1387,6 +1388,18 @@ void EngineClient::handle_stdout_line(const std::string& line) {
             else if (k == "vision") info_.vision = (v == "1" || v == "true");
             else if (k == "vision_in_engine") info_.vision_in_engine = (v == "1" || v == "true");
             else if (k == "kv") info_.kv_dtype = v;
+            else if (k == "lossy") {
+                const std::string decoded = moengine::program::info_decode(v);
+                info_.lossy_flags.clear();
+                std::istringstream ls(decoded);
+                for (std::string item; std::getline(ls, item, ',');) {
+                    if (!item.empty()) info_.lossy_flags.push_back(item);
+                }
+                info_.lossy = !info_.lossy_flags.empty();
+            }
+            else if (k == "effect_summary") {
+                info_.effect_summary = moengine::program::info_decode(v);
+            }
             else if (k == "spill_total") info_.spill_total = std::strtoll(v.c_str(), nullptr, 10);
             else if (k == "expert_slots") info_.expert_slots = std::strtoll(v.c_str(), nullptr, 10);
             else if (k == "expert_cache_mib") info_.expert_cache_bytes = std::max<int64_t>(0, std::strtoll(v.c_str(), nullptr, 10)) << 20;

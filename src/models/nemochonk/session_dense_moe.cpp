@@ -107,7 +107,7 @@ void NemochonkSession::dense_linear_to(const float* x, const DenseMatrix& w, flo
             desc.arch = "nemochonk";
             desc.op_role = "dense_linear";
             desc.layer = -1;
-            desc.x = ActView{const_cast<float*>(x), nullptr, 0, static_cast<int32_t>(w.cols), 0};
+            desc.x = ActView{const_cast<float*>(x), static_cast<uint32_t>(ACT_F32), static_cast<int32_t>(w.cols)};
             desc.n_tokens = T;
             desc.pdl_flags = 0;
             desc.n_mats = 1;
