@@ -10,7 +10,6 @@
 #include "moengine/kernels/bf16_gemv.hpp"
 #include "moengine/kernels/elementwise.hpp"
 #include "moengine/kernels/mx_screen.hpp"
-#include "moengine/kernels/native_mmvq.hpp"
 #include "moengine/kernels/pdl.hpp"
 
 #include <cuda_runtime.h>
@@ -77,7 +76,6 @@ struct Bufs {
     cudaStream_t st = nullptr;
     float* x = nullptr;
     uint16_t* x_bf16 = nullptr;
-    uint8_t* x_q8 = nullptr;
     uint16_t* head = nullptr;
     void* screen = nullptr;
     void* scratch = nullptr;
@@ -92,7 +90,6 @@ Bufs alloc_bufs(int64_t rows) {
     ck(cudaStreamCreate(&b.st), "cudaStreamCreate");
     ck(cudaMalloc(reinterpret_cast<void**>(&b.x), (size_t) n_in * sizeof(float)), "cudaMalloc x");
     ck(cudaMalloc(reinterpret_cast<void**>(&b.x_bf16), (size_t) n_in * sizeof(uint16_t)), "cudaMalloc x_bf16");
-    ck(cudaMalloc(reinterpret_cast<void**>(&b.x_q8), k::native_q8_1_bytes(n_in, 1)), "cudaMalloc x_q8");
     ck(cudaMalloc(reinterpret_cast<void**>(&b.head), (size_t) rows * n_in * sizeof(uint16_t)), "cudaMalloc head");
     const size_t sb = k::mx_screen_bytes(n_in, rows);
     ck(cudaMalloc(reinterpret_cast<void**>(&b.screen), sb), "cudaMalloc screen");
@@ -108,7 +105,6 @@ void free_bufs(Bufs& b) {
     if (b.st) cudaStreamDestroy(b.st);
     cudaFree(b.x);
     cudaFree(b.x_bf16);
-    cudaFree(b.x_q8);
     cudaFree(b.head);
     cudaFree(b.screen);
     cudaFree(b.scratch);
@@ -137,8 +133,7 @@ void run_one(const Bufs& b, const Fixture& f, const std::vector<float>& x, Run& 
     for (float v : host) sum += std::exp((double) (v - host[(size_t) r.argmax]));
     r.logp_max = (float) (-std::log(sum));
 
-    k::native_quantize_q8_1(b.x, b.x_q8, n_in, 1, b.st);
-    k::mx_screen_top1_bf16(b.screen, b.head, b.x_q8, b.x, n_in, f.rows, nullptr, b.scratch, b.pick, nullptr, b.lp, b.st);
+    k::mx_screen_top1_bf16(b.screen, b.head, b.x, n_in, f.rows, nullptr, b.scratch, b.pick, nullptr, b.lp, b.st);
     ck(cudaStreamSynchronize(b.st), "sync screen");
     int32_t pick_host = -1;
     ck(cudaMemcpy(&pick_host, b.pick, sizeof(int32_t), cudaMemcpyDeviceToHost), "cmemcpy pick");
@@ -214,8 +209,7 @@ int main(int argc, char** argv) {
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t exec = nullptr;
         ck(cudaStreamBeginCapture(b.st, cudaStreamCaptureModeRelaxed), "graph begin");
-        k::native_quantize_q8_1(b.x, b.x_q8, n_in, 1, b.st);
-        k::mx_screen_top1_bf16(b.screen, b.head, b.x_q8, b.x, n_in, rows, nullptr, b.scratch, b.pick, nullptr, b.lp,
+            k::mx_screen_top1_bf16(b.screen, b.head, b.x, n_in, rows, nullptr, b.scratch, b.pick, nullptr, b.lp,
                                b.st);
         ck(cudaStreamEndCapture(b.st, &graph), "graph end");
         ck(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "graph instantiate");
@@ -304,8 +298,7 @@ int main(int argc, char** argv) {
         ck(cudaEventElapsedTime(&ms_full, e0, e1), "elapsed");
         ck(cudaEventRecord(e0, bb.st), "rec");
         for (int i = 0; i < iters; ++i) {
-            k::native_quantize_q8_1(bb.x, bb.x_q8, n_in, 1, bb.st);
-            k::mx_screen_top1_bf16(bb.screen, bb.head, bb.x_q8, bb.x, n_in, vb, nullptr, bb.scratch, bb.pick,
+            k::mx_screen_top1_bf16(bb.screen, bb.head, bb.x, n_in, vb, nullptr, bb.scratch, bb.pick,
                                    nullptr, bb.lp, bb.st);
         }
         ck(cudaEventRecord(e1, bb.st), "rec");

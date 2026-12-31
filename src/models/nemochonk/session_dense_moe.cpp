@@ -214,7 +214,7 @@ void NemochonkSession::dense_linear3(const float* x, const DenseMatrix& w0, floa
     dense_linear_emit_packed(w2, y2, ld2, T);
 }
 
-bool NemochonkSession::run_moe_mmq_batch(const void* const* d_w1_ptrs, const void* const* d_w2_ptrs,
+bool NemochonkSession::run_moe_mx8_batch(const void* const* d_w1_ptrs, const void* const* d_w2_ptrs,
                                          const int32_t* d_bounds, const int32_t* d_tokens, const int32_t* d_slots,
                                          int ng, int np, int max_rows, void* stream, std::string& err) {
     (void) max_rows;
@@ -226,24 +226,24 @@ bool NemochonkSession::run_moe_mmq_batch(const void* const* d_w1_ptrs, const voi
     if (moengine::prefill::mxfp8::built() && (ff_dim % 128 == 0) && (latent_dim % 128 == 0) && d_mxfp8_blk_ != nullptr) {
         namespace mx8 = moengine::prefill::mxfp8;
         mx8::plan_blocks(d_bounds, ng, d_mxfp8_blk_, stream);
-        mx8::quantize_rows(d_latent_in_, d_tokens, np, latent_dim, latent_dim, d_mmq_xq_, stream);
+        mx8::quantize_rows(d_latent_in_, d_tokens, np, latent_dim, latent_dim, d_mx8_grp_xq_, stream);
 
         mx8::Product w1;
         w1.blobs = reinterpret_cast<const unsigned long long*>(d_w1_ptrs);
         w1.w_rows = ff_dim;
         w1.w_cols = latent_dim;
         w1.n = ng;
-        w1.act = d_mmq_xq_;
+        w1.act = d_mx8_grp_xq_;
         w1.act_rows = np;
         w1.bounds = d_bounds;
         w1.blk_off = d_mxfp8_blk_;
         w1.blocks = mx8::max_blocks(np, ng);
-        w1.dst = d_mmq_h_;
+        w1.dst = d_mx8_grp_h_;
         w1.ld_dst = ff_dim;
         w1.w_mxfp4 = true;
         // Fused squared-ReLU epilogue writes the MXFP8 H planes straight from the W1 accumulator: no FP32 H round trip
         // or separate quantize_tokens launch (bitwise the same as clamped_relu2_inplace followed by quantize_tokens).
-        w1.relu2_act = d_mmq_hq_;
+        w1.relu2_act = d_mx8_grp_hq_;
         w1.relu2_rows = np;
         w1.relu2_cap = m.squared_relu_clamp;
         mx8::run(w1, stream);
@@ -252,16 +252,16 @@ bool NemochonkSession::run_moe_mmq_batch(const void* const* d_w1_ptrs, const voi
         w2.blobs = reinterpret_cast<const unsigned long long*>(d_w2_ptrs);
         w2.w_rows = latent_dim;
         w2.w_cols = ff_dim;
-        w2.act = d_mmq_hq_;
+        w2.act = d_mx8_grp_hq_;
         w2.act_rows = np;
         w2.relu2_act = nullptr;
         w2.relu2_rows = 0;
         w2.relu2_cap = 0.0f;
-        w2.dst = d_mmq_out_;
+        w2.dst = d_mx8_grp_out_;
         w2.ld_dst = latent_dim;
         mx8::run(w2, stream);
 
-        kernels::scatter_rows_to_slots(d_mmq_out_, d_slots, d_prefill_slots_, np, latent_dim, stream);
+        kernels::scatter_rows_to_slots(d_mx8_grp_out_, d_slots, d_prefill_slots_, np, latent_dim, stream);
         return true;
     }
 

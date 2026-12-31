@@ -9,7 +9,7 @@
 #include "moengine/kernels/bf16_gemv.hpp"
 #include "moengine/kernels/cpu/native_expert.hpp"
 #include "moengine/kernels/expert_plan.hpp"
-#include "moengine/kernels/iq_kernels.hpp"
+#include "moengine/kernels/native_expert_grouped.hpp"
 #include "moengine/kernels/logprobs.hpp"
 #include "moengine/kernels/router.hpp"
 #include "moengine/kernels/sampler.hpp"
@@ -47,7 +47,6 @@ struct InklingMoeScratch {
     int32_t* d_n_groups = nullptr;
     int32_t* d_ent_dst = nullptr;
     int32_t* d_ent_tok = nullptr;
-    void* d_x_q8_1 = nullptr;
     void* d_grouped_scratch = nullptr;
     float* d_expert_y = nullptr;          ///< [cap_pairs, hidden]
 
@@ -101,7 +100,6 @@ struct InklingMoeScratch {
         cf(d_n_groups);
         cf(d_ent_dst);
         cf(d_ent_tok);
-        cf(d_x_q8_1);
         cf(d_grouped_scratch);
         cf(d_expert_y);
         cf(d_sort_scratch);
@@ -158,9 +156,9 @@ struct InklingMoeScratch {
 
         const int decode_T = std::min(T, 16);
         const int decode_pairs = decode_T * K;
-        const size_t q8_1_row_b = static_cast<size_t>(H / 32) * 36ull;
         const size_t grp_scratch_b = std::max(
-            moengine::kernels::native_expert_scratch_bytes(decode_pairs, F),
+            std::max(moengine::kernels::native_expert_scratch_bytes(decode_pairs, F),
+                     kernels::mxfp8_expert_grouped_scratch_bytes(decode_T, decode_pairs, H, F)),
             size_t(64));
         const size_t sort_b = moengine::kernels::moe_sort_scratch(cap_pairs, E);
         const size_t fp4_a4x_b = moengine::prefill::fp4::token_bytes(T, 2 * H);
@@ -177,7 +175,6 @@ struct InklingMoeScratch {
             !alloc_d(d_n_groups, sizeof(int32_t), "n_groups") ||
             !alloc_d(d_ent_dst, static_cast<size_t>(decode_pairs) * sizeof(int32_t), "ent_dst") ||
             !alloc_d(d_ent_tok, static_cast<size_t>(decode_pairs) * sizeof(int32_t), "ent_tok") ||
-            !alloc_d(d_x_q8_1, static_cast<size_t>(decode_T) * q8_1_row_b, "x_q8_1") ||
             !alloc_d(d_grouped_scratch, grp_scratch_b, "grouped_scratch") ||
             !alloc_d(d_expert_y, static_cast<size_t>(cap_pairs) * H * sizeof(float), "expert_y") ||
             !alloc_d(d_sort_scratch, sort_b, "sort_scratch") ||

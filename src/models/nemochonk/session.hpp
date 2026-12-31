@@ -196,7 +196,7 @@ private:
                        int ld1, int T);
     void dense_linear3(const float* x, const DenseMatrix& w0, float* y0, int ld0, const DenseMatrix& w1, float* y1,
                        int ld1, const DenseMatrix& w2, float* y2, int ld2, int T);
-    bool run_moe_mmq_batch(const void* const* d_w1_ptrs, const void* const* d_w2_ptrs, const int32_t* d_bounds,
+    bool run_moe_mx8_batch(const void* const* d_w1_ptrs, const void* const* d_w2_ptrs, const int32_t* d_bounds,
                            const int32_t* d_tokens, const int32_t* d_slots, int ng, int np, int max_rows,
                            void* stream, std::string& err);
 
@@ -253,7 +253,7 @@ private:
     static constexpr int kMinChunk = 512;
     static constexpr int kSubChunk = 512;
     static constexpr int kGroupedMx8MaxChunk = 64;
-    static constexpr int kMmqMaxRows = 8192;
+    static constexpr int kMx8GrpMaxRows = 8192;
     int prefill_cap_ = kMaxChunk;           // runtime capacity of chunk-wide buffers
     uint16_t* d_emb_bf16_ = nullptr;       // [kSubChunk, dim]
     float* d_emb_f32_ = nullptr;           // [kSubChunk, dim] picture embedding rows
@@ -287,7 +287,6 @@ private:
     int32_t* d_topk_idx_ = nullptr;        // [kSubChunk, dsa_topk]
     int* d_topk_cnt_ = nullptr;            // [kSubChunk]
     uint8_t* d_mx_screen_scratch_ = nullptr;  // mx_screen_top1 scratch for MTP drafting (shared)
-    uint8_t* d_screen_q8_ = nullptr;          // q8_1 activation for the screen's approximate pass (shared)
     bool screen_fallback_warned_ = false;
     float* d_dense_h_ = nullptr;           // [kSubChunk, max_ff]
     float* d_router_logits_ = nullptr;     // [kSubChunk, num_experts]
@@ -311,14 +310,14 @@ private:
     float* d_prefill_slots_ = nullptr;              // [prefill_cap_ * topk, expert_latent_dim]
 
     // MXFP8 tensor-core prefill buffers (refuses silent Q8_1 MMQ fallback)
-    bool mmq_ok_ = false;
-    void* d_mmq_xq_ = nullptr;             // prefill::mxfp8::act_bytes(kMmqMaxRows, latent_dim)
-    float* d_mmq_h_ = nullptr;             // [kMmqMaxRows, expert_hidden_dim]
-    void* d_mmq_hq_ = nullptr;             // prefill::mxfp8::act_bytes(kMmqMaxRows, expert_hidden_dim)
-    float* d_mmq_out_ = nullptr;           // [kMmqMaxRows, latent_dim]
-    int32_t* d_mmq_bounds_ = nullptr;      // [num_experts + 1]
+    bool mx8_grp_ok_ = false;
+    void* d_mx8_grp_xq_ = nullptr;             // prefill::mxfp8::act_bytes(kMx8GrpMaxRows, latent_dim)
+    float* d_mx8_grp_h_ = nullptr;             // [kMx8GrpMaxRows, expert_hidden_dim]
+    void* d_mx8_grp_hq_ = nullptr;             // prefill::mxfp8::act_bytes(kMx8GrpMaxRows, expert_hidden_dim)
+    float* d_mx8_grp_out_ = nullptr;           // [kMx8GrpMaxRows, latent_dim]
+    int32_t* d_mx8_grp_bounds_ = nullptr;      // [num_experts + 1]
     int32_t* d_mxfp8_blk_ = nullptr;       // [num_experts + 64] W4A8 128-row GEMM block plan
-    int32_t* h_mmq_bounds_ = nullptr;      // pinned [num_experts + 1]
+    int32_t* h_mx8_grp_bounds_ = nullptr;      // pinned [num_experts + 1]
 
     // cuBLAS BF16 Tensor-Core GEMM for prefill (T >= 16) on BF16 sensitive projections
     void* cublas_ = nullptr;

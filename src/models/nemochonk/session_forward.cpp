@@ -95,8 +95,8 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
     const int gdp_ch = q_dim + k_dim + v_dim;
     const size_t w1_bytes = static_cast<size_t>(m.expert_w1_bytes());
     const uint64_t layer_bytes = model_.host_expert_layer_bytes();
-    const bool use_mmq = (T >= kGroupedMx8MaxChunk) && mmq_ok_;
-    if (!use_mmq && T > kGroupedMx8MaxChunk) {
+    const bool use_mx8_grp = (T >= kGroupedMx8MaxChunk) && mx8_grp_ok_;
+    if (!use_mx8_grp && T > kGroupedMx8MaxChunk) {
         return {model::Status::Error,
                 "nemochonk: chunk T=" + std::to_string(T) + " exceeds kGroupedMx8MaxChunk=" +
                     std::to_string(kGroupedMx8MaxChunk) + " without prefill::mxfp8"};
@@ -105,7 +105,7 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
     // was slower than the ring: it serialized host quantization of all T rows, full-T partial accumulation, and
     // wait-for-pool stalls per layer. Short prefill chunks (> kMaxSpecWindow) still use the CPU pool for misses, while
     // decode windows (T <= kMaxSpecWindow) populate the VRAM expert cache so the CUDA-graphed doorbell path engages.
-    const bool cpu_miss_offload = (T > kMaxSpecWindow) && !use_mmq;
+    const bool cpu_miss_offload = (T > kMaxSpecWindow) && !use_mx8_grp;
     // Ensure host-KV VRAM staging BEFORE the block loop so any lend_vram_for_kv() expert-cache shrink
     // happens before per-layer h_grp_blobs_ / d_expert_table_ pointers are gathered for the GPU.
     const kernels::DsaHostKvStage* host_stage = kv_on_host_ ? ensure_host_kv_staging() : nullptr;
@@ -123,12 +123,12 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
         int s0;
         int cnt;
     };
-    struct MmqSubBatch {
+    struct Mx8GrpSubBatch {
         int g0, ng, p0, np, max_rows, bounds_off;
     };
     std::vector<MissRef> miss_refs;
-    std::vector<MmqSubBatch> hit_batches;
-    std::vector<MmqSubBatch> ring_batches;
+    std::vector<Mx8GrpSubBatch> hit_batches;
+    std::vector<Mx8GrpSubBatch> ring_batches;
     cpu_groups.reserve(static_cast<size_t>(m.num_experts));
     cpu_tokens.reserve(static_cast<size_t>(T) * m.num_experts_per_tok);
     cpu_slots.reserve(static_cast<size_t>(T) * m.num_experts_per_tok);
@@ -174,7 +174,7 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
                                                   d_router_w_ + static_cast<size_t>(t0) * m.num_experts_per_tok, st,
                                                   m.num_experts, m.num_experts_per_tok, m.routed_scale, stream_);
             }
-            if (!use_mmq) {
+            if (!use_mx8_grp) {
                 moengine::kernels::native_quantize_mxfp8(d_latent_in_, d_x_mx8_, m.expert_latent_dim, T, stream_);
             }
 
@@ -183,7 +183,7 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
                             cudaMemcpyDeviceToHost, cu);
             cudaMemcpyAsync(h_router_w_, d_router_w_, static_cast<size_t>(n_pairs) * sizeof(float),
                             cudaMemcpyDeviceToHost, cu);
-            if (!use_mmq) {
+            if (!use_mx8_grp) {
                 cudaMemcpyAsync(h_latent_in_, d_latent_in_,
                                 static_cast<size_t>(T) * m.expert_latent_dim * sizeof(float), cudaMemcpyDeviceToHost,
                                 cu);
@@ -221,7 +221,7 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
                 active_exps.push_back({e, run, cnt});
                 run += cnt;
             }
-            if (use_mmq && active_exps.size() > 1) {
+            if (use_mx8_grp && active_exps.size() > 1) {
                 std::sort(active_exps.begin(), active_exps.end(), [](const MissRef& a, const MissRef& b) {
                     return a.cnt != b.cnt ? a.cnt > b.cnt : a.expert_id < b.expert_id;
                 });
@@ -233,7 +233,7 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
                 const void* vram_ptr = nullptr;
                 if (cpu_miss_offload) {
                     vram_ptr = model_.expert_cache().peek(bw.spec.moe_idx, e, /*count_stats=*/false);
-                } else if (use_mmq) {
+                } else if (use_mx8_grp) {
                     // MMQ prefill warms empty cache slots only and streams misses through the PCIe ring, so it never
                     // evicts live slots of the current layer (aliasing) or thrashes warm decode experts.
                     vram_ptr = model_.expert_cache().fetch(bw.spec.moe_idx, e, model_.host_expert_arena(), layer_bytes,
@@ -258,13 +258,13 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
                     total_miss_pairs += cnt;
                 }
             }
-            if (use_mmq && miss_refs.size() > 1) {
+            if (use_mx8_grp && miss_refs.size() > 1) {
                 std::sort(miss_refs.begin(), miss_refs.end(),
                           [](const MissRef& a, const MissRef& b) { return a.expert_id < b.expert_id; });
             }
 
             if (!miss_refs.empty()) {
-                if (use_mmq) {
+                if (use_mx8_grp) {
                     for (const auto& mr : miss_refs) {
                         const int start = static_cast<int>(stream_tokens.size());
                         for (int i = 0; i < mr.cnt; ++i) {
@@ -272,10 +272,10 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
                             stream_slots.push_back(sorted_slot_[mr.s0 + i]);
                             stream_weights.push_back(sorted_w_[mr.s0 + i]);
                         }
-                        // A single expert can own more than kMmqMaxRows pairs on long prompts; split its contiguous
-                        // token range so every ring/MMQ sub-batch stays inside the kMmqMaxRows-row workspaces.
-                        for (int off = 0; off < mr.cnt; off += kMmqMaxRows) {
-                            const int piece = std::min(kMmqMaxRows, mr.cnt - off);
+                        // A single expert can own more than kMx8GrpMaxRows pairs on long prompts; split its contiguous
+                        // token range so every ring/MMQ sub-batch stays inside the kMx8GrpMaxRows-row workspaces.
+                        for (int off = 0; off < mr.cnt; off += kMx8GrpMaxRows) {
+                            const int piece = std::min(kMx8GrpMaxRows, mr.cnt - off);
                             stream_groups.push_back({mr.expert_id, start + off, start + off + piece});
                         }
                     }
@@ -295,22 +295,22 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
             if (gpu_n_groups > 0) {
                 cudaMemcpyAsync(d_grp_blobs_, h_grp_blobs_, static_cast<size_t>(gpu_n_groups) * sizeof(void*),
                                 cudaMemcpyHostToDevice, copy_cu);
-                if (use_mmq) {
+                if (use_mx8_grp) {
                     cudaMemcpyAsync(d_grp_w2_blobs_, h_grp_w2_blobs_,
                                     static_cast<size_t>(gpu_n_groups) * sizeof(void*), cudaMemcpyHostToDevice, copy_cu);
-                    // Build MMQ hit sub-batches (each <= kMmqMaxRows pairs) with 0-based relative bounds. Long
-                    // prompts can route more than kMmqMaxRows pairs to one expert: split that group into chunks,
+                    // Build MMQ hit sub-batches (each <= kMx8GrpMaxRows pairs) with 0-based relative bounds. Long
+                    // prompts can route more than kMx8GrpMaxRows pairs to one expert: split that group into chunks,
                     // each one its own ng=1 batch reusing the expert's pointer entry.
                     int boff = 0;
                     int g = 0;
                     while (g < gpu_n_groups) {
                         const int cnt0 = h_grp_offsets_[g + 1] - h_grp_offsets_[g];
-                        if (cnt0 > kMmqMaxRows) {
+                        if (cnt0 > kMx8GrpMaxRows) {
                             const int p0 = h_grp_offsets_[g];
-                            for (int off = 0; off < cnt0; off += kMmqMaxRows) {
-                                const int piece = std::min(kMmqMaxRows, cnt0 - off);
-                                h_mmq_bounds_[boff] = 0;
-                                h_mmq_bounds_[boff + 1] = piece;
+                            for (int off = 0; off < cnt0; off += kMx8GrpMaxRows) {
+                                const int piece = std::min(kMx8GrpMaxRows, cnt0 - off);
+                                h_mx8_grp_bounds_[boff] = 0;
+                                h_mx8_grp_bounds_[boff + 1] = piece;
                                 hit_batches.push_back({g, 1, p0 + off, piece, piece, boff});
                                 boff += 2;
                             }
@@ -321,20 +321,20 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
                         const int p0 = h_grp_offsets_[g0];
                         int np = 0;
                         int maxr = 0;
-                        h_mmq_bounds_[boff] = 0;
+                        h_mx8_grp_bounds_[boff] = 0;
                         while (g < gpu_n_groups) {
                             const int cnt = h_grp_offsets_[g + 1] - h_grp_offsets_[g];
-                            if (cnt > kMmqMaxRows) break;
-                            if (np + cnt > kMmqMaxRows) break;
+                            if (cnt > kMx8GrpMaxRows) break;
+                            if (np + cnt > kMx8GrpMaxRows) break;
                             np += cnt;
                             maxr = std::max(maxr, cnt);
                             ++g;
-                            h_mmq_bounds_[boff + (g - g0)] = np;
+                            h_mx8_grp_bounds_[boff + (g - g0)] = np;
                         }
                         hit_batches.push_back({g0, g - g0, p0, np, maxr, boff});
                         boff += (g - g0) + 1;
                     }
-                    cudaMemcpyAsync(d_mmq_bounds_, h_mmq_bounds_, static_cast<size_t>(boff) * sizeof(int32_t),
+                    cudaMemcpyAsync(d_mx8_grp_bounds_, h_mx8_grp_bounds_, static_cast<size_t>(boff) * sizeof(int32_t),
                                     cudaMemcpyHostToDevice, copy_cu);
                 } else {
                     cudaMemcpyAsync(d_grp_offsets_, h_grp_offsets_,
@@ -367,7 +367,7 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
         const uint8_t* moe_layer_base =
             moe_block ? model_.host_expert_arena() + static_cast<uint64_t>(bw.spec.moe_idx) * layer_bytes : nullptr;
         const uint64_t moe_blob_bytes = m.expert_blob_bytes();
-        const bool concurrent_moe = moe_block && overlap_moe && use_mmq;
+        const bool concurrent_moe = moe_block && overlap_moe && use_mx8_grp;
         cudaStream_t mcu = concurrent_moe ? static_cast<cudaStream_t>(moe_stream_) : cu;
         if (moe_block && overlap_moe) {
             int g = 0;
@@ -378,7 +378,7 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
                 int maxr = 0;
                 while (g < n_sg && (g - g0) < kRingBatchSize) {
                     int cnt = stream_groups[g].p1 - stream_groups[g].p0;
-                    if (np > 0 && np + cnt > kMmqMaxRows) break;
+                    if (np > 0 && np + cnt > kMx8GrpMaxRows) break;
                     np += cnt;
                     maxr = std::max(maxr, cnt);
                     ++g;
@@ -392,7 +392,7 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
                 cudaEventSynchronize(static_cast<cudaEvent_t>(ring_copy_ev_[slot]));
                 cudaStreamWaitEvent(copy_cu, static_cast<cudaEvent_t>(ring_comp_ev_[slot]), 0);
             }
-            const MmqSubBatch& rb = ring_batches[bi];
+            const Mx8GrpSubBatch& rb = ring_batches[bi];
             int np = 0;
             h_ring_offsets_[slot][0] = 0;
             for (int k = 0; k < rb.ng;) {
@@ -444,7 +444,7 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
             if (gpu_n_groups > 0) {
                 std::string mmq_err;
                 for (const auto& hb : hit_batches) {
-                    if (!run_moe_mmq_batch(d_grp_blobs_ + hb.g0, d_grp_w2_blobs_ + hb.g0, d_mmq_bounds_ + hb.bounds_off,
+                    if (!run_moe_mx8_batch(d_grp_blobs_ + hb.g0, d_grp_w2_blobs_ + hb.g0, d_mx8_grp_bounds_ + hb.bounds_off,
                                            d_grp_tokens_ + hb.p0, d_grp_slots_ + hb.p0, hb.ng, hb.np, hb.max_rows,
                                            mcu, mmq_err)) {
                         if (!cpu_groups.empty() && cpu_pool_) cpu_pool_->wait(h_cpu_latent_);
@@ -616,7 +616,7 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
                     if (!moe_prestarted) {
                         cudaMemsetAsync(d_latent_out_, 0,
                                         static_cast<size_t>(T) * m.expert_latent_dim * sizeof(float), mcu);
-                        if (!use_mmq) {
+                        if (!use_mx8_grp) {
                             cudaMemsetAsync(d_prefill_slots_, 0,
                                             static_cast<size_t>(T) * m.num_experts_per_tok *
                                                 m.expert_latent_dim * sizeof(float),
@@ -626,11 +626,11 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
                         else cudaStreamWaitEvent(cu, copy_ev, 0);
                         if (!ring_batches.empty()) enqueue_ring_batch(0);
                         if (gpu_n_groups > 0) {
-                            if (use_mmq) {
+                            if (use_mx8_grp) {
                                 std::string mmq_err;
                                 for (const auto& hb : hit_batches) {
-                                    if (!run_moe_mmq_batch(d_grp_blobs_ + hb.g0, d_grp_w2_blobs_ + hb.g0,
-                                                           d_mmq_bounds_ + hb.bounds_off, d_grp_tokens_ + hb.p0,
+                                    if (!run_moe_mx8_batch(d_grp_blobs_ + hb.g0, d_grp_w2_blobs_ + hb.g0,
+                                                           d_mx8_grp_bounds_ + hb.bounds_off, d_grp_tokens_ + hb.p0,
                                                            d_grp_slots_ + hb.p0, hb.ng, hb.np, hb.max_rows, mcu,
                                                            mmq_err)) {
                                         if (!cpu_groups.empty() && cpu_pool_) cpu_pool_->wait(h_cpu_latent_);
@@ -656,10 +656,10 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
                     for (int bi = 0; bi < n_stream_batches; ++bi) {
                         if (bi + 1 < n_stream_batches) enqueue_ring_batch(bi + 1);
                         int slot = bi & 1;
-                        const MmqSubBatch& rb = ring_batches[bi];
+                        const Mx8GrpSubBatch& rb = ring_batches[bi];
                         cudaStreamWaitEvent(mcu, static_cast<cudaEvent_t>(ring_copy_ev_[slot]), 0);
                         std::string mmq_err;
-                        if (!run_moe_mmq_batch(d_ring_blobs_[slot], d_ring_w2_blobs_[slot], d_ring_offsets_[slot],
+                        if (!run_moe_mx8_batch(d_ring_blobs_[slot], d_ring_w2_blobs_[slot], d_ring_offsets_[slot],
                                                d_ring_tokens_[slot], d_ring_slots_[slot], rb.ng, rb.np, rb.max_rows,
                                                mcu, mmq_err)) {
                             if (!cpu_groups.empty() && cpu_pool_) cpu_pool_->wait(h_cpu_latent_);
@@ -673,7 +673,7 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
                 } else {
                     cudaMemsetAsync(d_latent_out_, 0, static_cast<size_t>(T) * m.expert_latent_dim * sizeof(float),
                                     cu);
-                    if (!use_mmq) {
+                    if (!use_mx8_grp) {
                         cudaMemsetAsync(d_prefill_slots_, 0,
                                         static_cast<size_t>(T) * m.num_experts_per_tok * m.expert_latent_dim *
                                             sizeof(float),
@@ -1246,7 +1246,7 @@ model::Result NemochonkSession::prefill_chunk(const model::PrefillRequest& r) {
     int done = 0;
     while (done < r.n_tokens) {
         const int max_chunk =
-            windows ? kMaxSpecWindow : (mmq_ok_ ? prefill_cap_ : std::min(prefill_cap_, kGroupedMx8MaxChunk));
+            windows ? kMaxSpecWindow : (mx8_grp_ok_ ? prefill_cap_ : std::min(prefill_cap_, kGroupedMx8MaxChunk));
         const int chunk = std::min(max_chunk, r.n_tokens - done);
         const int64_t chunk_pos = r.pos + done;
         model::Result res = run_tokens(r.tokens + done, chunk, chunk_pos, false, false, nullptr, 1);
@@ -1381,7 +1381,7 @@ model::Result NemochonkSession::prefill_embeddings(const float* rows, int n_rows
     int done = 0;
     while (done < n_rows) {
         const int max_chunk =
-            windows ? kMaxSpecWindow : (mmq_ok_ ? prefill_cap_ : std::min(prefill_cap_, kGroupedMx8MaxChunk));
+            windows ? kMaxSpecWindow : (mx8_grp_ok_ ? prefill_cap_ : std::min(prefill_cap_, kGroupedMx8MaxChunk));
         const int chunk = std::min(max_chunk, n_rows - done);
         const int64_t chunk_pos = pos + done;
         model::Result res = run_tokens(nullptr, chunk, chunk_pos, false, false,

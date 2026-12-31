@@ -37,7 +37,9 @@ core_libs=(
   libhy4flash_kernels.a
   libmodel_muse_glimmer.a
   libnemochonk_kernels.a
+  libmodel_nemochonk.a
   libinkling2_kernels.a
+  libmodel_inkling2.a
 )
 
 checked=0

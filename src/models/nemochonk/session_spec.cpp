@@ -92,22 +92,21 @@ void NemochonkSession::settle_dflash2_pending(int kept_n) {
 bool NemochonkSession::mtp_screen_head(const float* h_out, int32_t* out_id, float* out_lp) {
     const auto& m = model_.meta();
     const uint8_t* screen = model_.head_screen();
-    if (screen == nullptr || d_mx_screen_scratch_ == nullptr || d_screen_q8_ == nullptr) {
+    if (screen == nullptr || d_mx_screen_scratch_ == nullptr) {
         if (!screen_fallback_warned_) {
             screen_fallback_warned_ = true;
             moengine::log::warn("moengine nemochonk",
-                                "MTP draft head screen unavailable (screen=%d scratch=%d q8=%d); using the full head",
-                                screen != nullptr, d_mx_screen_scratch_ != nullptr, d_screen_q8_ != nullptr);
+                                "MTP draft head screen unavailable (screen=%d scratch=%d); using the full head",
+                                screen != nullptr, d_mx_screen_scratch_ != nullptr);
         }
         return false;
     }
-    moengine::kernels::native_quantize_q8_1(h_out, d_screen_q8_, m.dim, 1, stream_);
     if (model_.output_weight().bf16) {
-        moengine::kernels::mx_screen_top1_bf16(screen, model_.output_weight().bf16_weights(), d_screen_q8_, h_out,
+        moengine::kernels::mx_screen_top1_bf16(screen, model_.output_weight().bf16_weights(), h_out,
                                                m.dim, m.vocab_size, nullptr, d_mx_screen_scratch_, out_id, nullptr,
                                                out_lp, stream_);
     } else {
-        moengine::kernels::mx_screen_top1(screen, model_.output_weight().planes, d_screen_q8_, m.dim, m.vocab_size,
+        moengine::kernels::mx_screen_top1(screen, model_.output_weight().planes, h_out, m.dim, m.vocab_size,
                                           nullptr, d_mx_screen_scratch_, out_id, nullptr, out_lp, stream_);
     }
     return true;
@@ -703,8 +702,7 @@ model::Result NemochonkSession::draft_batch(ModelSession* const* peers, const in
                 moengine::kernels::rms_norm_rows(res_buf, mtp.norm, R, m.dim, m.norm_eps, d_normed_, stream_);
 
                 // Scatter normalized hidden state back to each active slot's index in h_out_all, then sample next draft.
-                const bool use_screen = (model_.head_screen() != nullptr && d_mx_screen_scratch_ != nullptr &&
-                                         d_screen_q8_ != nullptr);
+                const bool use_screen = (model_.head_screen() != nullptr && d_mx_screen_scratch_ != nullptr);
                 if (!use_screen) {
                     dense_linear(d_normed_, model_.output_weight(), d_batch_logits_, R);
                 }

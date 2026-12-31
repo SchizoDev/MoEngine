@@ -3,6 +3,8 @@
 #include "moengine/models/inkling2/kernels.hpp"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -909,6 +911,308 @@ void bf16_f32_gemv_batch(const float* x, const uint16_t* w, float* y,
         else if (nt <= 8) launch_bf16_f32_gemv_tn<8>(xt, w, yt, nv, n_out, nt, cu);
         else launch_bf16_f32_gemv_tn<16>(xt, w, yt, nv, n_out, nt, cu);
     }
+}
+
+// ---- Native Blackwell MXFP8 x MXFP8 grouped MoE decode (L20-23, width-invariant T=1..16) ----
+
+namespace {
+
+constexpr int kInkMxBlockBytes = 132;  // 4 UE8M0 scales + 128 E4M3 codes per 128 values
+
+__device__ __forceinline__ float ink_ue8m0_f32(uint8_t u) {
+    uint32_t bits = static_cast<uint32_t>(u) << 23;
+    bits = (u == 0u) ? 0x00400000u : bits;
+    bits = (u == 0xFFu) ? 0u : bits;
+    return __uint_as_float(bits);
+}
+
+__device__ __forceinline__ float4 ink_unpack_e4m3x4(uint32_t c4) {
+    const __half2_raw r0 = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(c4 & 0xFFFFu), __NV_E4M3);
+    const __half2_raw r1 = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(c4 >> 16), __NV_E4M3);
+    const __half2 h0 = *reinterpret_cast<const __half2*>(&r0);
+    const __half2 h1 = *reinterpret_cast<const __half2*>(&r1);
+    return make_float4(__low2float(h0), __high2float(h0), __low2float(h1), __high2float(h1));
+}
+
+// Quantize `n_rows` FP32 rows of width `n_in` (multiple of 128) into block_mxfp8 (E4M3 + UE8M0 per 32 elements,
+// round-up power-of-two scale matching Inkling-2-Mini hf_quant_config.json / vLLM mxfp8.py).
+// One warp per 128-element superblock (4 sub-blocks of 32; 8 lanes per sub-block, 4 elems per lane).
+__global__ void __launch_bounds__(256)
+ink_quantize_mxfp8_kernel(const float* __restrict__ x, uint8_t* __restrict__ out, int n_in, int n_rows) {
+    const int wp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int sb_idx = static_cast<int>(blockIdx.x) * 8 + wp;
+    const int n_sb_per_row = n_in >> 7;
+    if (sb_idx >= n_rows * n_sb_per_row) return;
+
+    const int row = sb_idx / n_sb_per_row;
+    const int sb = sb_idx - row * n_sb_per_row;
+    const int sub = lane >> 3;        // 0..3 (which 32-element scale block)
+    const int elem0 = (sb << 7) + (lane << 2);
+    const float4 v = *reinterpret_cast<const float4*>(x + static_cast<int64_t>(row) * n_in + elem0);
+
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    // Reduce amax across the 8 lanes belonging to this 32-element sub-block (lane & 7).
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+
+    uint8_t exp_u8 = 0u;
+    float inv_sc = 0.0f;
+    if (amax > 0.0f) {
+        const float raw = amax * (1.0f / 448.0f);
+        if (raw > 1.17549435e-38f) {
+            const uint32_t bits = __float_as_uint(raw);
+            uint32_t e = ((bits + 0x007FFFFFu) & 0x7F800000u) >> 23;
+            if (e > 254u) e = 254u;
+            exp_u8 = static_cast<uint8_t>(e);
+            inv_sc = 1.0f / __uint_as_float(e << 23);
+        } else {
+            exp_u8 = 0u;
+            inv_sc = __uint_as_float(0x7F000000u);  // 2^127
+        }
+    }
+
+    const auto cvt = [&](float a) -> uint8_t {
+        const float s = fminf(fmaxf(a * inv_sc, -448.0f), 448.0f);
+        return static_cast<uint8_t>(__nv_cvt_float_to_fp8(s, __NV_SATFINITE, __NV_E4M3));
+    };
+    const uint32_t packed = static_cast<uint32_t>(cvt(v.x)) |
+                            (static_cast<uint32_t>(cvt(v.y)) << 8) |
+                            (static_cast<uint32_t>(cvt(v.z)) << 16) |
+                            (static_cast<uint32_t>(cvt(v.w)) << 24);
+
+    uint8_t* dst_sb = out + static_cast<int64_t>(sb_idx) * kInkMxBlockBytes;
+    if ((lane & 7) == 0) {
+        dst_sb[sub] = exp_u8;
+    }
+    *reinterpret_cast<uint32_t*>(dst_sb + 4 + (lane << 2)) = packed;
+}
+
+// Stage 1: grouped MXFP8 gate+up + softcapped SiTU -> h_f32 [ent_dst, F].
+// Grid: (ceil(F / 8), cap_groups), Block: 256 (8 warps = 1 warp per output row).
+// Width-invariant across T=1..16: each (token, row) sums superblocks in identical fixed order.
+__global__ void __launch_bounds__(256)
+ink_mxfp8_w1_situ_grouped_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                 const int32_t* __restrict__ grp_start,
+                                 const int32_t* __restrict__ n_groups,
+                                 const int32_t* __restrict__ ent_dst,
+                                 const int32_t* __restrict__ ent_tok,
+                                 const uint8_t* __restrict__ x_mx8,
+                                 float* __restrict__ h_f32,
+                                 int H, int F, float gate_softcap, float up_softcap) {
+    const int g_idx = static_cast<int>(blockIdx.y);
+    if (g_idx >= *n_groups) return;
+    const unsigned long long blob_u = grp_ptr[g_idx];
+    if (blob_u == 0ull) return;  // CPU-spilled expert
+
+    const int wp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = static_cast<int>(blockIdx.x) * 8 + wp;
+    if (row >= F) return;
+
+    const int s0 = grp_start[g_idx];
+    const int s1 = grp_start[g_idx + 1];
+    const int cnt = s1 - s0;
+    if (cnt <= 0) return;
+
+    const int n_sb = H >> 7;
+    const int64_t row_b = static_cast<int64_t>(n_sb) * kInkMxBlockBytes;
+    const uint8_t* blob = reinterpret_cast<const uint8_t*>(blob_u);
+    const uint8_t* w_gate = blob + static_cast<int64_t>(row) * row_b;
+    const uint8_t* w_up = blob + static_cast<int64_t>(F + row) * row_b;
+
+    const int sub = lane >> 3;
+    const int sub_shift = sub << 3;
+    const int code_off = 4 + (lane << 2);
+    const float inv_gc = gate_softcap > 0.0f ? (1.0f / gate_softcap) : 0.0f;
+    const float inv_uc = up_softcap > 0.0f ? (1.0f / up_softcap) : 0.0f;
+
+    constexpr int kTile = 8;
+    for (int c0 = 0; c0 < cnt; c0 += kTile) {
+        const int nc = (cnt - c0 < kTile) ? (cnt - c0) : kTile;
+        int toks[kTile];
+        int dsts[kTile];
+#pragma unroll
+        for (int c = 0; c < kTile; ++c) {
+            if (c < nc) {
+                toks[c] = ent_tok[s0 + c0 + c];
+                dsts[c] = ent_dst[s0 + c0 + c];
+            } else {
+                toks[c] = 0;
+                dsts[c] = 0;
+            }
+        }
+        float acc_g[kTile];
+        float acc_u[kTile];
+#pragma unroll
+        for (int c = 0; c < kTile; ++c) {
+            acc_g[c] = 0.0f;
+            acc_u[c] = 0.0f;
+        }
+        for (int sb = 0; sb < n_sb; ++sb) {
+            const uint8_t* wg_sb = w_gate + static_cast<int64_t>(sb) * kInkMxBlockBytes;
+            const uint8_t* wu_sb = w_up + static_cast<int64_t>(sb) * kInkMxBlockBytes;
+            const uint32_t wg_sc4 = __ldg(reinterpret_cast<const uint32_t*>(wg_sb));
+            const uint32_t wu_sc4 = __ldg(reinterpret_cast<const uint32_t*>(wu_sb));
+            const float swg = ink_ue8m0_f32(static_cast<uint8_t>((wg_sc4 >> sub_shift) & 0xFFu));
+            const float swu = ink_ue8m0_f32(static_cast<uint8_t>((wu_sc4 >> sub_shift) & 0xFFu));
+            const float4 wgf = ink_unpack_e4m3x4(__ldg(reinterpret_cast<const uint32_t*>(wg_sb + code_off)));
+            const float4 wuf = ink_unpack_e4m3x4(__ldg(reinterpret_cast<const uint32_t*>(wu_sb + code_off)));
+
+#pragma unroll
+            for (int c = 0; c < kTile; ++c) {
+                if (c < nc) {
+                    const uint8_t* x_sb = x_mx8 + static_cast<int64_t>(toks[c]) * row_b +
+                                          static_cast<int64_t>(sb) * kInkMxBlockBytes;
+                    const uint32_t x_sc4 = __ldg(reinterpret_cast<const uint32_t*>(x_sb));
+                    const float sx = ink_ue8m0_f32(static_cast<uint8_t>((x_sc4 >> sub_shift) & 0xFFu));
+                    const float4 xf = ink_unpack_e4m3x4(__ldg(reinterpret_cast<const uint32_t*>(x_sb + code_off)));
+                    const float dg = fmaf(wgf.x, xf.x, fmaf(wgf.y, xf.y, fmaf(wgf.z, xf.z, wgf.w * xf.w)));
+                    const float du = fmaf(wuf.x, xf.x, fmaf(wuf.y, xf.y, fmaf(wuf.z, xf.z, wuf.w * xf.w)));
+                    acc_g[c] = fmaf(swg * sx, dg, acc_g[c]);
+                    acc_u[c] = fmaf(swu * sx, du, acc_u[c]);
+                }
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < kTile; ++c) {
+            if (c < nc) {
+                float gv = acc_g[c];
+                float uv = acc_u[c];
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    gv += __shfl_xor_sync(0xffffffffu, gv, off);
+                    uv += __shfl_xor_sync(0xffffffffu, uv, off);
+                }
+                if (lane == 0) {
+                    const float g_cap = gate_softcap > 0.0f ? (gate_softcap * tanhf(gv * inv_gc)) : gv;
+                    const float u_cap = up_softcap > 0.0f ? (up_softcap * tanhf(uv * inv_uc)) : uv;
+                    const float sig = 1.0f / (1.0f + expf(-gv));
+                    h_f32[static_cast<int64_t>(dsts[c]) * F + row] = g_cap * sig * u_cap;
+                }
+            }
+        }
+    }
+}
+
+// Stage 2: grouped MXFP8 down projection over quantized h_mx8 [ent_dst, F] -> y_out [ent_dst, H].
+__global__ void __launch_bounds__(256)
+ink_mxfp8_w2_grouped_kernel(const unsigned long long* __restrict__ grp_ptr,
+                            const int32_t* __restrict__ grp_start,
+                            const int32_t* __restrict__ n_groups,
+                            const int32_t* __restrict__ ent_dst,
+                            const uint8_t* __restrict__ h_mx8,
+                            float* __restrict__ y_out,
+                            int H, int F) {
+    const int g_idx = static_cast<int>(blockIdx.y);
+    if (g_idx >= *n_groups) return;
+    const unsigned long long blob_u = grp_ptr[g_idx];
+    if (blob_u == 0ull) return;  // CPU-spilled expert
+
+    const int wp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = static_cast<int>(blockIdx.x) * 8 + wp;
+    if (row >= H) return;
+
+    const int s0 = grp_start[g_idx];
+    const int s1 = grp_start[g_idx + 1];
+    const int cnt = s1 - s0;
+    if (cnt <= 0) return;
+
+    const int n_sb_h = H >> 7;
+    const int n_sb_f = F >> 7;
+    const int64_t gu_bytes = static_cast<int64_t>(F) * static_cast<int64_t>(n_sb_h) * kInkMxBlockBytes;
+    const int64_t d_row_b = static_cast<int64_t>(n_sb_f) * kInkMxBlockBytes;
+    const uint8_t* blob = reinterpret_cast<const uint8_t*>(blob_u);
+    const uint8_t* w_down = blob + 2 * gu_bytes + static_cast<int64_t>(row) * d_row_b;
+
+    const int sub = lane >> 3;
+    const int sub_shift = sub << 3;
+    const int code_off = 4 + (lane << 2);
+
+    constexpr int kTile = 8;
+    for (int c0 = 0; c0 < cnt; c0 += kTile) {
+        const int nc = (cnt - c0 < kTile) ? (cnt - c0) : kTile;
+        int dsts[kTile];
+#pragma unroll
+        for (int c = 0; c < kTile; ++c) {
+            dsts[c] = (c < nc) ? ent_dst[s0 + c0 + c] : 0;
+        }
+        float acc[kTile];
+#pragma unroll
+        for (int c = 0; c < kTile; ++c) acc[c] = 0.0f;
+
+        for (int sb = 0; sb < n_sb_f; ++sb) {
+            const uint8_t* wd_sb = w_down + static_cast<int64_t>(sb) * kInkMxBlockBytes;
+            const uint32_t wd_sc4 = __ldg(reinterpret_cast<const uint32_t*>(wd_sb));
+            const float swd = ink_ue8m0_f32(static_cast<uint8_t>((wd_sc4 >> sub_shift) & 0xFFu));
+            const float4 wdf = ink_unpack_e4m3x4(__ldg(reinterpret_cast<const uint32_t*>(wd_sb + code_off)));
+
+#pragma unroll
+            for (int c = 0; c < kTile; ++c) {
+                if (c < nc) {
+                    const uint8_t* h_sb = h_mx8 + static_cast<int64_t>(dsts[c]) * d_row_b +
+                                          static_cast<int64_t>(sb) * kInkMxBlockBytes;
+                    const uint32_t h_sc4 = __ldg(reinterpret_cast<const uint32_t*>(h_sb));
+                    const float sh = ink_ue8m0_f32(static_cast<uint8_t>((h_sc4 >> sub_shift) & 0xFFu));
+                    const float4 hf = ink_unpack_e4m3x4(__ldg(reinterpret_cast<const uint32_t*>(h_sb + code_off)));
+                    const float dd = fmaf(wdf.x, hf.x, fmaf(wdf.y, hf.y, fmaf(wdf.z, hf.z, wdf.w * hf.w)));
+                    acc[c] = fmaf(swd * sh, dd, acc[c]);
+                }
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < kTile; ++c) {
+            if (c < nc) {
+                float yv = acc[c];
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) yv += __shfl_xor_sync(0xffffffffu, yv, off);
+                if (lane == 0) {
+                    y_out[static_cast<int64_t>(dsts[c]) * H + row] = yv;
+                }
+            }
+        }
+    }
+}
+
+size_t ink_align256(size_t n) { return (n + 255ull) & ~255ull; }
+
+}  // namespace
+
+size_t mxfp8_expert_grouped_scratch_bytes(int max_T, int max_pairs, int H, int F) {
+    const size_t x_b = ink_align256(static_cast<size_t>(max_T) * static_cast<size_t>(H / 128) * kInkMxBlockBytes);
+    const size_t hf_b = ink_align256(static_cast<size_t>(max_pairs) * static_cast<size_t>(F) * sizeof(float));
+    const size_t hm_b = ink_align256(static_cast<size_t>(max_pairs) * static_cast<size_t>(F / 128) * kInkMxBlockBytes);
+    return x_b + hf_b + hm_b;
+}
+
+void mxfp8_expert_grouped(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+                          const int32_t* ent_dst, const int32_t* ent_tok, int T, int cap_groups, int cap_entries,
+                          int H, int F, float gate_softcap, float up_softcap, const float* x_f32, void* scratch,
+                          float* y_out, void* stream) {
+    if (T <= 0 || cap_groups <= 0 || cap_entries <= 0 || H <= 0 || F <= 0) return;
+    cudaStream_t cu = static_cast<cudaStream_t>(stream);
+    auto* base = static_cast<uint8_t*>(scratch);
+    const size_t x_b = ink_align256(static_cast<size_t>(T) * static_cast<size_t>(H / 128) * kInkMxBlockBytes);
+    const size_t hf_b = ink_align256(static_cast<size_t>(cap_entries) * static_cast<size_t>(F) * sizeof(float));
+    uint8_t* x_mx8 = base;
+    float* h_f32 = reinterpret_cast<float*>(base + x_b);
+    uint8_t* h_mx8 = base + x_b + hf_b;
+
+    const int x_sbs = T * (H >> 7);
+    ink_quantize_mxfp8_kernel<<<(x_sbs + 7) / 8, 256, 0, cu>>>(x_f32, x_mx8, H, T);
+
+    const dim3 g1(static_cast<unsigned>((F + 7) / 8), static_cast<unsigned>(cap_groups));
+    ink_mxfp8_w1_situ_grouped_kernel<<<g1, 256, 0, cu>>>(
+        grp_ptr, grp_start, n_groups, ent_dst, ent_tok, x_mx8, h_f32, H, F, gate_softcap, up_softcap);
+
+    const int h_sbs = cap_entries * (F >> 7);
+    ink_quantize_mxfp8_kernel<<<(h_sbs + 7) / 8, 256, 0, cu>>>(h_f32, h_mx8, F, cap_entries);
+
+    const dim3 g2(static_cast<unsigned>((H + 7) / 8), static_cast<unsigned>(cap_groups));
+    ink_mxfp8_w2_grouped_kernel<<<g2, 256, 0, cu>>>(
+        grp_ptr, grp_start, n_groups, ent_dst, h_mx8, y_out, H, F);
 }
 
 }  // namespace moengine::models::inkling2::kernels
