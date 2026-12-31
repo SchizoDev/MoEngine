@@ -20,8 +20,6 @@ namespace wg = moengine::kernels::wgemm;
 
 namespace {
 
-uint64_t q8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 32) * 34; }
-
 struct Shape { int64_t rows, K; };
 std::vector<Shape> layer_shapes(const Dflash2Config& c, int64_t N) {
     const int64_t AQ = (int64_t) c.n_head * c.head_dim;
@@ -33,7 +31,6 @@ constexpr size_t kBigMats = 7;
 
 uint64_t mat_bytes(wg::Format f, int64_t rows, int64_t K) {
     return f == wg::Format::Nvfp4 ? kernels::nvfp4p::bytes(rows, K)
-         : f == wg::Format::Q8    ? q8_bytes(rows, K)
                                   : (uint64_t) rows * (uint64_t) K * 2;
 }
 
@@ -110,7 +107,7 @@ void* Dflash2Drafter::dev(size_t bytes, bool& ok) {
 uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const Dflash2TargetGeom& geom, int sessions,
                                     uint64_t section_bytes, Dflash2WeightFormat wf, int64_t full_kv_cap) {
     if (wf == Dflash2WeightFormat::W4A16Nvfp4) {
-        const wg::Format big = wg::Format::Nvfp4, small = wg::Format::Q8;
+        const wg::Format big = wg::Format::Nvfp4, small = wg::Format::Bf16;
         const int64_t N = geom.n_embd, K = N * (int64_t) c.targets.size();
         uint64_t bf = (uint64_t) N * (uint64_t) K * 2, rounded = mat_bytes(small, N, K);
         const std::vector<Shape> sh = layer_shapes(c, N);
@@ -131,10 +128,12 @@ uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const Dflash2TargetG
         const int64_t N = geom.n_embd;
         size_t p0 = 0, t0 = 0, p1 = 0, t1 = 0;
         lane_workspace(c, N, wg::Format::Bf16, wg::Format::Bf16, p0, t0);
-        lane_workspace(c, N, wg::Format::Nvfp4, wg::Format::Q8, p1, t1);
+        lane_workspace(c, N, wg::Format::Nvfp4, wg::Format::Bf16, p1, t1);
         const uint64_t ws0 = (p0 + t0) * 4, ws1 = (p1 + t1) * 4;
-        uint64_t staging = q8_bytes(N, N * (int64_t) c.targets.size());
-        for (const Shape& sh : layer_shapes(c, N)) staging = std::max(staging, q8_bytes(sh.rows, sh.K));
+        uint64_t staging = 0;
+        const std::vector<Shape> sh = layer_shapes(c, N);
+        for (size_t i = 0; i < std::min(kBigMats, sh.size()); ++i)
+            staging = std::max(staging, (uint64_t) sh[i].rows * (uint64_t) sh[i].K * 2);
         rounded = 2 * (ws1 > ws0 ? ws1 - ws0 : 0) + wg::act_bytes(c.ff) + staging;
     }
     return section_bytes + rings + taps + rounded + (64ull << 20);
@@ -163,7 +162,7 @@ bool Dflash2Drafter::load(const core::FileRange& section, const core::Json& meta
     const int64_t conv_base_elems = 2LL * c_.conv_kernel * N;
 
     big_ = wf == Dflash2WeightFormat::W4A16Nvfp4 ? wg::Format::Nvfp4 : wg::Format::Bf16;
-    small_ = wf == Dflash2WeightFormat::W4A16Nvfp4 ? wg::Format::Q8 : wg::Format::Bf16;
+    small_ = wg::Format::Bf16;
 
     std::vector<uint8_t> host((size_t) section.bytes);
     if (!core::read_range_at(section, 0, host.data(), section.bytes, err)) return false;
@@ -193,12 +192,11 @@ bool Dflash2Drafter::load(const core::FileRange& section, const core::Json& meta
         }
         return (const uint16_t*) d;
     };
-    std::vector<uint8_t> q8h;
-    void* q8d = nullptr;
+    void* bfd = nullptr;
     struct Free {
         void*& p;
         ~Free() { if (p) cudaFree(p); }
-    } free_q8d{q8d};
+    } free_bfd{bfd};
     auto mat = [&](wg::Format f, const std::string& name, int64_t rows, int64_t K) -> Dflash2Matrix {
         Dflash2Matrix m;
         m.format = wf;
@@ -215,27 +213,26 @@ bool Dflash2Drafter::load(const core::FileRange& section, const core::Json& meta
             err = "dflash2: " + name + " has a shape --dflash2-weights cannot round; use bf16";
             return m;
         }
-        const uint64_t qb = q8_bytes(rows, K);
-        if (q8d == nullptr) {
-            uint64_t most = q8_bytes(N, N * NT);
-            for (const Shape& sh : layer_shapes(c_, N)) most = std::max(most, q8_bytes(sh.rows, sh.K));
-            if (cudaMalloc(&q8d, most) != cudaSuccess) {
-                q8d = nullptr;
+        const uint64_t bf_bytes = (uint64_t) rows * (uint64_t) K * 2;
+        if (bfd == nullptr) {
+            uint64_t most = bf_bytes;
+            const std::vector<Shape> sh = layer_shapes(c_, N);
+            for (size_t i = 0; i < std::min(kBigMats, sh.size()); ++i)
+                most = std::max(most, (uint64_t) sh[i].rows * (uint64_t) sh[i].K * 2);
+            if (cudaMalloc(&bfd, most) != cudaSuccess) {
+                bfd = nullptr;
                 (void) cudaGetLastError();
                 ok = false;
             }
         }
         void* d = dev(mat_bytes(f, rows, K), ok);
-        float* sc = f == wg::Format::Nvfp4 ? (float*) dev(16, ok) : nullptr;
+        float* sc = (float*) dev(16, ok);
         if (!ok) { err = "dflash2: the weights do not fit on the device"; return m; }
-        q8h.resize(qb);
-        core::quantize_bf16_q8_0((const uint16_t*) (host.data() + off), qb / 34 * 32, q8h.data());
-        if (cudaMemcpy(q8d, q8h.data(), qb, cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (cudaMemcpy(bfd, host.data() + off, bf_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
             err = "dflash2: rounding " + name + " failed on the device";
             return m;
         }
-        if (f == wg::Format::Q8) wg::q8_planes(q8d, rows, K, d, nullptr);
-        else kernels::nvfp4p::from_q8(q8d, rows, K, d, sc, nullptr);
+        kernels::nvfp4p::from_bf16(bfd, rows, K, d, sc, nullptr);
         // One-time load-time quantization: synchronize only the default stream before reusing staging buffer.
         if (cudaStreamSynchronize(nullptr) != cudaSuccess) {
             err = "dflash2: rounding " + name + " failed on the device";
@@ -296,9 +293,9 @@ bool Dflash2Drafter::load(const core::FileRange& section, const core::Json& meta
     if (!err.empty()) return false;
     host.clear();
     host.shrink_to_fit();
-    if (q8d != nullptr) {
-        cudaFree(q8d);
-        q8d = nullptr;
+    if (bfd != nullptr) {
+        cudaFree(bfd);
+        bfd = nullptr;
     }
 
     layer_cap_.resize((size_t) c_.layers);

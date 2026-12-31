@@ -96,6 +96,11 @@ target_link_libraries(core PUBLIC model_file platform warnings ${_gpu_runtime_ta
 # about arithmetic, and this one knows the ORDER the arithmetic happens in.
 # ---- tiers: the storage and transfer tier shared by the models (VRAM slots, RAM and file source, peer card) ----
 add_library(tiers STATIC src/core/expert_source.cpp src/core/expert_cache.cpp src/core/peer_experts.cpp src/core/conversation_store.cpp src/core/conversation_memory.cpp)
+foreach(_p IN LISTS MOENGINE_PLUGINS)
+  if(_p STREQUAL "gguf" OR _p STREQUAL "basalt")
+    target_compile_definitions(tiers PRIVATE MOENGINE_LEGACY_MMQ=1)
+  endif()
+endforeach()
 target_include_directories(tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(tiers PUBLIC core kernels kernels_cpu moengine_slot_modifiers ${_gpu_runtime_target})
 # the routed-expert tier: slots, per-layer LRU, RAM tier with CPU compute, file reads, second cards

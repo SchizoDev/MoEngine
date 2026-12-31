@@ -45,4 +45,6 @@ void native_expert_grouped_clamped(const NativeExpertLayout& L, float swiglu_lim
                                    const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_act,
                                    void* scratch, float* out, void* stream, int64_t grid_groups = 0);
 
+void native_grouped_set_mma_hint(bool on);
+
 }  // namespace moengine::kernels

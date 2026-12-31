@@ -298,7 +298,7 @@ bool Stage::open(Model& main, int d, int l, const Weights& w, bool split, std::s
         }
         o.draft = false;
         o.drafter = Drafter::None;
-        o.kv_pool = false;   // the stage's cells are its own (the main card's sessions back theirs from the main card's pool)
+        o.kv_pool = split && main.o.kv_pool;   // layer-split peers share the main card's KV-pool policy; prompt-only stages own their cells
         o.vision = false;
         o.mmproj = {};
         Weights lw = w;
@@ -623,7 +623,6 @@ bool prompt_split_read(Stage& L, Model& m, SessionState& st, const int32_t* toke
         float* kept = L.mtail.back();
         cudaMemcpyAsync(kept, m.cs.dacc, (size_t) tf * H * 4, cudaMemcpyDeviceToDevice, ms);
         cudaStreamWaitEvent(ms, L.taps_ready, 0);
-        cudaMemcpyAsync(m.cs.bounds, bnd, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, ms);   // whole chunks' rows
         for (size_t j = 0; j < tail_pos.size(); ++j) {
             cudaMemcpyAsync(m.cs.dacc, L.mtail[j], (size_t) T * H * 4, cudaMemcpyDeviceToDevice, ms);
             for (size_t q = 0; q < ltaps.size(); ++q) {
@@ -633,7 +632,6 @@ bool prompt_split_read(Stage& L, Model& m, SessionState& st, const int32_t* toke
             block_ctx_chunk(m, st, m.cs.dacc, T, tail_pos[j]);
         }
         cudaMemcpyAsync(m.cs.dacc, kept, (size_t) tf * H * 4, cudaMemcpyDeviceToDevice, ms);
-        cudaMemcpyAsync(m.cs.bounds, bf, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, ms);
     }
     if (!chunk_finish(m, st, tf, pf, err)) return false;
     // the stage's last chunks' reports, then the main card's whole chunks, one at a time: a stop is met between them
@@ -994,7 +992,6 @@ bool chain_read(Model& m, SessionState& st, const int32_t* tokens, int n, int64_
         // the ring's chunks' features in order: the main card's part, then each later card's rows projected on the main card
         for (size_t j = 0; j < tail_pos.size(); ++j) {
             const int t = tail_rows[j];
-            cudaMemcpyAsync(m.cs.bounds, t == T ? bnd : bnd + 2, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, ms);
             cudaMemcpyAsync(m.cs.dacc, L.mtail[j], (size_t) t * H * 4, cudaMemcpyDeviceToDevice, ms);
             for (const Hop& h : hops) {
                 const Stage& sg = *h.stage;
@@ -1159,7 +1156,6 @@ bool split_read(Model& m, SessionState& st, const int32_t* tokens, int n, int64_
         if (chunks > 0) cudaStreamWaitEvent(ms, L.l_done[(chunks - 1) % S], 0);
         for (size_t j = 0; j < tail_pos.size(); ++j) {
             const int t = tail_rows[j];
-            cudaMemcpyAsync(m.cs.bounds, t == T ? bnd : bnd + 2, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, ms);
             cudaMemcpyAsync(m.cs.dacc, L.mtail[j], (size_t) t * H * 4, cudaMemcpyDeviceToDevice, ms);
             for (size_t q = 0; q < h.taps.size(); ++q) {
                 cudaMemcpyAsync(m.cs.x, L.tap_rows[j * (size_t) L.n_taps + q], (size_t) t * H * 2, cudaMemcpyHostToDevice, ms);

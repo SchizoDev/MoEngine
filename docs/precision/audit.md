@@ -52,10 +52,9 @@ All five built-in models start with `CommonOptions::lossy` empty on default dire
 | `no-library-exit-abort` | `src/models/qwen4exp/` | Fatal kernel-shape/CUDA launch error guards only; fast-math and `*.approx.ftz` are actively enforced. |
 | `no-library-exit-abort` | `src/platform/process.cpp` | `std::set_terminate` crash handler (`install_crash_handler`) must terminate via `std::abort()`. |
 | `no-library-exit-abort` | `src/kernels/cpu/{native_expert,exl3_cpu,exl3_avx512,exl3_avx2,x86_absent,pool}.cpp` | Fatal unsupported-ISA / thread-pool invariant unreachable abort guards. |
-| `no-hardcoded-concurrency-cap-extended` | `src/dense/stage.cpp` | `PeerStage::init_session`: secondary peer-stage GPU owns its own KV cells; primary card sessions use the KV pool. |
 | `no-silent-onload-ptq` | `src/safetensors/quant_pack.cpp`, `src/models/qwen4exp/load/direct_dense.cpp` | `quant_pack.cpp` is offline-only; `qwen4exp/load/direct_dense.cpp` (`DirectForm::Q8_0`/`Q6_K`) is tracked for Zero-Q Phase 3 excision. |
 | `no-kernel-device-sync` | `src/kernels/cuda/{quantize_act,elementwise,bf16_gemv,sampler}.cu`, `src/models/qwen4exp/kernels/` | Legacy standalone null-stream synchronous wrappers and pre-existing `qwen4exp` kernel backlog; never called with `stream == nullptr` on async decode hot paths. |
-| `no-legacy-qquant-in-models` | `src/models/qwen4exp/`, `include/moengine/models/qwen4exp/`, `src/dense/` | Ratcheting baseline blocking all new `q8_1`/`dp4a`/`mmq` leaks (`nemochonk` and `inkling2` are now 100% clean) while tracked Zero-Q Phases 3–4 finish excision in `dense/` and `qwen4exp/`. |
+| `no-legacy-qquant-in-models` | `src/models/qwen4exp/`, `include/moengine/models/qwen4exp/` | Ratcheting baseline blocking all new `q8_1`/`dp4a`/`mmq` leaks (`nemochonk`, `inkling2`, `dense_core`, `spec_dflash2`, `tiers`, and `expert_tier` are now 100% clean) while tracked Zero-Q Phase 4 finishes excision in `qwen4exp/`. |
 
 ### Copy-Paste Verification Commands
 

@@ -8,7 +8,7 @@
 // pool thread launches them on the peer right after publishing the primary's plan, the CPU computes the rest at
 // the same time, and the peer's rows are written into the same mapped rows before the pool returns.
 //
-// The peer computes with the SAME kernels as the primary's hit path (q8_1 activations + native_expert_grouped),
+// The peer computes with the SAME kernels as the primary's hit path (FP32 activations + native_expert_grouped on native layouts),
 // from the same activation values, so an expert gives bit-identical rows on either card.
 //
 // The tier follows the conversation like the primary's: `adapt` swaps the most-routed experts that neither card
@@ -17,7 +17,7 @@
 
 #include "moengine/core/expert_cache.hpp"
 #include "moengine/core/expert_source.hpp"
-#include "moengine/kernels/iq_kernels.hpp"
+#include "moengine/kernels/native_expert_grouped.hpp"
 
 #include <cuda_runtime.h>
 

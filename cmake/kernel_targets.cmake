@@ -226,4 +226,4 @@ add_library(dense_core STATIC
   src/dense/lora.cpp
   src/dense/lora_kernels.cu)
 target_include_directories(dense_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(dense_core PUBLIC core model model_file artifact kernels kernels_cpu mmq window_gemm prefill_fp8 prefill_fp4 prefill_mxfp8 tiers vision_core vision_cuda moengine_plugins_gpu ${_gpu_runtime_target} ${_gpu_blas_target})
+target_link_libraries(dense_core PUBLIC core model model_file artifact kernels kernels_cpu window_gemm prefill_fp8 prefill_fp4 prefill_mxfp8 tiers vision_core vision_cuda moengine_plugins_gpu ${_gpu_runtime_target} ${_gpu_blas_target})

@@ -47,6 +47,10 @@ void from_blocks(const void* blocks, int64_t rows, int64_t K, void* planes, void
 /// gs) rounded to E2M1.  For a block drafter, whose products only shape drafts (every draft is verified exactly).
 void from_q8(const void* q8_blocks, int64_t rows, int64_t K, void* planes, float* scale, void* stream);
 
+/// The same directly from a BF16 matrix (row-major [rows][K] on device), for speculative block drafters whose
+/// products only shape drafts (every draft is verified exactly).
+void from_bf16(const void* bf16, int64_t rows, int64_t K, void* planes, float* scale, void* stream);
+
 /// The same from an E4M3 matrix (codes [rows][K]) with an FP32 scale per row (row_scales, device), for the MTP drafter's
 /// head, whose products only shape drafts.
 void from_f8(const void* codes, const float* row_scales, int64_t rows, int64_t K, void* planes, float* scale, void* stream);

@@ -6,9 +6,12 @@
 #include "moengine/core/quant_types.hpp"
 #include "moengine/kernels/cpu/expert_layout.hpp"
 #include "moengine/kernels/elementwise.hpp"
+#include "moengine/kernels/native_expert_grouped.hpp"
+#ifdef MOENGINE_LEGACY_MMQ
 #include "moengine/kernels/iq_kernels.hpp"
 #include "moengine/kernels/native_mmvq.hpp"
 #include "moengine/kernels/quantize_act.hpp"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -46,6 +49,12 @@ struct On {
     explicit On(int dev) { cudaGetDevice(&prev); if (prev != dev) cudaSetDevice(dev); }
     ~On() { int cur = 0; cudaGetDevice(&cur); if (cur != prev) cudaSetDevice(prev); }
 };
+
+bool is_native_fp32_layout(const moengine::kernels::NativeExpertLayout& L) {
+    return (L.gu_type == 40 && L.up_type == 40 && L.d_type == 40) ||
+           (L.gu_type == 47 && L.up_type == 47 && L.d_type == 47) ||
+           (L.gu_type == 30 && L.up_type == 30 && L.d_type == 30);
+}
 
 bool ck(cudaError_t e, const char* what, std::string& err) {
     if (e == cudaSuccess) return true;
@@ -209,7 +218,9 @@ bool PeerExperts::prepare(int device, ExpertSource& src, int64_t n_layers, int64
         ck(cudaMalloc((void**) &d_x_, (size_t) g_cap * n_embd * sizeof(float)), "input", err) &&
         ck(cudaMalloc((void**) &d_out_, (size_t) g_cap * n_embd * sizeof(float)), "result", err) &&
         ck(cudaMalloc(&d_meta_, sizeof(Meta)), "plan", err) &&
+#ifdef MOENGINE_LEGACY_MMQ
         ck(cudaMalloc((void**) &d_q8_, (size_t) g_cap * (n_embd / 32) * 36), "activations", err) &&
+#endif
         ck(cudaMalloc(&d_scratch_, scratch), "scratch", err);
     if (!alloc_ok) { close(); return false; }
     return true;
@@ -242,7 +253,9 @@ bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int
         ck(cudaMalloc(&d_meta_, sizeof(Meta)), "plan", err) &&
         ck(cudaMalloc((void**) &d_x_, row_bytes * g_cap), "input", err) &&
         ck(cudaMalloc((void**) &d_out_, row_bytes * g_cap), "rows", err) &&
+#ifdef MOENGINE_LEGACY_MMQ
         ck(cudaMalloc((void**) &d_q8_, (size_t) g_cap * (size_t) (n_embd / 32) * 36), "q8_1 rows", err) &&
+#endif
         ck(cudaMalloc(&d_scratch_, moengine::kernels::native_expert_scratch_bytes((int) g_cap, n_ff)), "scratch", err);
     if (!ok) {
         close();
@@ -448,21 +461,42 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
         if (!ck(cudaHostGetDevicePointer((void**) &x_map_, const_cast<float*>(x), 0), "mapped activations", err)) return false;
         x_host_ = x;
     }
+    const bool native_fp32 = is_native_fp32_layout(L);
+#ifndef MOENGINE_LEGACY_MMQ
+    if (!native_fp32) {
+        err = "peer experts: legacy quantized expert format requires MOENGINE_PLUGINS=gguf/basalt";
+        return false;
+    }
+#endif
     Meta* dm = (Meta*) d_meta_;
+    const void* act_buf = native_fp32 ? (const void*) d_x_ : (const void*) d_q8_;
     // a lazy module load of a kernel queued behind the word would wait for the card, and the card for the word: a
     // layout's kernels first run once over an empty plan (mapped words left 0)
     if (std::none_of(loaded_.begin(), loaded_.end(), [&](const kernels::NativeExpertLayout& o) { return same_kernels(o, L); })) {
         const int32_t* none = (const int32_t*) (go_map_ + 8);
-        moengine::kernels::quantize_q8_1_rows_copy(x_map_, 1, n_embd_, d_q8_, nullptr, nullptr, 0, s);
-        moengine::kernels::native_expert_grouped(L, dm->ptr, none, none, dm->dst, dm->tok, 1, 1, d_q8_, d_scratch_, d_out_, s, 1);
+        if (native_fp32) {
+            moengine::kernels::copy_from_mapped(d_x_, x_map_, n_embd_, s);
+        } else {
+#ifdef MOENGINE_LEGACY_MMQ
+            moengine::kernels::quantize_q8_1_rows_copy(x_map_, 1, n_embd_, d_q8_, nullptr, nullptr, 0, s);
+#endif
+        }
+        moengine::kernels::native_expert_grouped(L, dm->ptr, none, none, dm->dst, dm->tok, 1, 1, act_buf, d_scratch_, d_out_, s, 1);
         moengine::kernels::scatter_rows_f32(d_out_, rows_map_, dm->out_row, 1, n_embd_, s, none);
         loaded_.push_back(L);
     }
-    // x (pinned, portable, mapped) and the plan are read where they are by the quantize launch, so the share never
+    // x (pinned, portable, mapped) and the plan are read where they are on the compute stream, so the share never
     // waits behind a slot copy on the card's copy engines; the grouped kernels and the scatter read the counts
     moengine::kernels::wait_word(go_map_, ++go_seq_, s);
-    moengine::kernels::quantize_q8_1_rows_copy(x_map_, n_tok, n_embd_, d_q8_, meta_map_, d_meta_, (int) (sizeof(Meta) / 4), s);
-    moengine::kernels::native_expert_grouped(L, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, cap, cap, d_q8_, d_scratch_,
+    if (native_fp32) {
+        moengine::kernels::copy_from_mapped(d_x_, x_map_, n_tok * n_embd_, s);
+        moengine::kernels::copy_i32_from_mapped((int32_t*) d_meta_, (const int32_t*) meta_map_, (int64_t) (sizeof(Meta) / 4), s);
+    } else {
+#ifdef MOENGINE_LEGACY_MMQ
+        moengine::kernels::quantize_q8_1_rows_copy(x_map_, n_tok, n_embd_, d_q8_, meta_map_, d_meta_, (int) (sizeof(Meta) / 4), s);
+#endif
+    }
+    moengine::kernels::native_expert_grouped(L, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, cap, cap, act_buf, d_scratch_,
                                            d_out_, s, std::min(cap, std::max<int64_t>(1, grid_groups)));
     moengine::kernels::scatter_rows_f32(d_out_, rows_map_, dm->out_row, cap, n_embd_, s, dm->count + 1);
     armed_ = queued_ = true;
@@ -587,10 +621,12 @@ bool PeerExperts::run_fetched(std::string& err) {
     const cudaStream_t s = stream_;
     Meta* dm = (Meta*) d_fplan_;
     if (!ck(cudaStreamWaitEvent(s, fetch_ev_, 0), "fetched experts", err)) return false;
-    // the plan alone (no rows to quantize: the share left its activations on the card), read where it is
-    moengine::kernels::quantize_q8_1_rows_copy(nullptr, 0, n_embd_, nullptr, fplan_map_, d_fplan_, (int) (sizeof(Meta) / 4), s);
+    const bool native_fp32 = is_native_fp32_layout(armed_L_);
+    const void* act_buf = native_fp32 ? (const void*) d_x_ : (const void*) d_q8_;
+    // the plan alone (the share left its activations on the card), read where it is on the compute stream
+    moengine::kernels::copy_i32_from_mapped((int32_t*) d_fplan_, (const int32_t*) fplan_map_, (int64_t) (sizeof(Meta) / 4), s);
     moengine::kernels::native_expert_grouped(armed_L_, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, fetched_groups_, fetched_rows_,
-                                           d_q8_, d_scratch_, d_out_, s, fetched_groups_);
+                                           act_buf, d_scratch_, d_out_, s, fetched_groups_);
     moengine::kernels::scatter_rows_f32(d_out_, rows_map_, dm->out_row, fetched_rows_, n_embd_, s, dm->count + 1);
     launched_rows_ += fetched_rows_;
     queued_ = true;
@@ -614,10 +650,23 @@ bool PeerExperts::launch_layout(int64_t layer, const kernels::NativeExpertLayout
     if (!ck(cudaMemcpyAsync(d_x_, direct ? x : h_x_, (size_t) (n_tok * n_embd_) * sizeof(float), cudaMemcpyHostToDevice, s), "input", err) ||
         !ck(cudaMemcpyAsync(d_meta_, h_meta_, sizeof(Meta), cudaMemcpyHostToDevice, s), "plan", err))
         return false;
-    moengine::kernels::quantize_q8_1_rows(d_x_, n_tok, n_embd_, d_q8_, s);
+    const bool native_fp32 = is_native_fp32_layout(L);
+#ifndef MOENGINE_LEGACY_MMQ
+    if (!native_fp32) {
+        err = "peer experts: legacy quantized expert format requires MOENGINE_PLUGINS=gguf/basalt";
+        return false;
+    }
+#endif
+    const void* act_buf = d_x_;
+    if (!native_fp32) {
+#ifdef MOENGINE_LEGACY_MMQ
+        moengine::kernels::quantize_q8_1_rows(d_x_, n_tok, n_embd_, d_q8_, s);
+        act_buf = d_q8_;
+#endif
+    }
     Meta* dm = (Meta*) d_meta_;
     moengine::kernels::native_grouped_set_mma_hint(rows >= 2 * groups);   // several entries per expert
-    moengine::kernels::native_expert_grouped(L, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, groups, rows, d_q8_,
+    moengine::kernels::native_expert_grouped(L, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, groups, rows, act_buf,
                                            d_scratch_, d_out_, s);
     moengine::kernels::native_grouped_set_mma_hint(false);
     if (direct) {   // the rows straight into the host `out` (zero-copy, coalesced float4 writes)

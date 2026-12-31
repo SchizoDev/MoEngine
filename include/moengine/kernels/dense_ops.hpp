@@ -114,6 +114,10 @@ void attn_gate_split(const float* attn, const float* gate, float* out, int64_t T
 void nvfp4_embed_rows(const uint8_t* codes, const uint8_t* scales, const float* global_scale, const int32_t* tok,
                       int64_t T, int64_t cols, float* out, void* stream);
 
+/// Native BF16 token embedding gather: rows of `cols` BF16 values (`row_bytes` apart) into fp32 `out`.
+void bf16_embed_rows(const uint16_t* table, size_t row_bytes, const int32_t* tok, int64_t T, int64_t cols,
+                     float* out, void* stream);
+
 /// Applies output multiplier and optional tanh softcap to `rows` logits rows, copying the first `n_vocab` values of a
 /// wider source row (src_ld) into `dst` (stride n_vocab). softcap <= 0 leaves the scaled logits linear.
 void logits_finish(const float* src, int64_t src_ld, float* dst, int64_t rows, int64_t n_vocab, float scale,

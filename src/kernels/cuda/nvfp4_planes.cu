@@ -1,6 +1,7 @@
 // src/kernels/cuda/nvfp4_planes.cu - see include/moengine/kernels/nvfp4_planes.hpp.
 #include "moengine/kernels/nvfp4_planes.hpp"
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -72,6 +73,12 @@ struct Q8Values {   // Q8_0 blocks
         const uint8_t* blk = blocks + (i / 32) * 34;
         const float d = __half2float(*reinterpret_cast<const __half*>(blk));
         return d * (float) (int8_t) blk[2 + i % 32];
+    }
+};
+struct Bf16Values {   // row-major BF16 weights [rows][K]
+    const uint16_t* bf16;
+    __device__ __forceinline__ float operator()(int64_t i, int64_t) const {
+        return __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&bf16[i]));
     }
 };
 struct F8Values {   // E4M3 codes [rows][K] times a scale per row
@@ -222,6 +229,14 @@ void from_q8(const void* q8_blocks, int64_t rows, int64_t K, void* planes, float
         return;
     }
     round_planes(Q8Values{(const uint8_t*) q8_blocks}, rows, K, planes, scale, (cudaStream_t) stream);
+}
+
+void from_bf16(const void* bf16, int64_t rows, int64_t K, void* planes, float* scale, void* stream) {
+    if (!fits(rows, K)) {
+        moengine::log::error("moengine", "nvfp4p::from_bf16: %lld x %lld", (long long) rows, (long long) K);
+        return;
+    }
+    round_planes(Bf16Values{(const uint16_t*) bf16}, rows, K, planes, scale, (cudaStream_t) stream);
 }
 
 void from_f8(const void* codes, const float* row_scales, int64_t rows, int64_t K, void* planes, float* scale, void* stream) {
