@@ -561,9 +561,22 @@ int Runtime::announce() {
     }
     if (!o.lossy.empty()) {   // the flags that change the output, for a client that labels what it measures
         std::string flags;
-        for (const auto& f : o.lossy) flags += (flags.empty() ? "" : ",") + f.flag;
+        std::string summary = o.effect_summary;
+        for (const auto& f : o.lossy) {
+            flags += (flags.empty() ? "" : ",") + f.flag;
+            if (o.effect_summary.empty() && !f.effect.empty()) {
+                summary += (summary.empty() ? "" : "; ") + f.effect;
+            }
+        }
         const std::string encoded = moengine::program::info_encode(flags);
         std::printf("INFO lossy=%s\n", encoded.c_str());
+        if (!summary.empty()) {
+            const std::string enc_sum = moengine::program::info_encode(summary);
+            std::printf("INFO effect_summary=%s\n", enc_sum.c_str());
+        }
+    } else if (!o.effect_summary.empty()) {
+        const std::string enc_sum = moengine::program::info_encode(o.effect_summary);
+        std::printf("INFO effect_summary=%s\n", enc_sum.c_str());
     }
     // a request whose heartbeat (tokens, prompt chunks, verify windows) stops for this long is stuck on a flag nobody
     // will raise - end the engine with where it was, so the server starts it again instead of the GPU spinning

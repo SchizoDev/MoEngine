@@ -1,4 +1,5 @@
 #include "models/nemochonk/model.hpp"
+#include "moengine/plugins/registry.hpp"
 #include "models/nemochonk/session.hpp"
 
 #include "moengine/core/device.hpp"
@@ -558,6 +559,21 @@ model::Result NemochonkModel::plan(const model::LoadRequest& req, core::LoadPlan
 
     desc_.arch = "nemochonk";
     desc_.n_layers = static_cast<int64_t>(meta_.blocks.size());
+    xform_.reset();
+    for (const auto& [tname, tcfg] : req.transforms) {
+        const TransformPluginVTable* vt = plugins::PluginRegistry::instance().find_transform(tname);
+        if (vt == nullptr) continue;
+        if ((vt->kind_flags & (TRANSFORM_KIND_LINEAR_OVERRIDE | TRANSFORM_KIND_MOE_ROUTE | TRANSFORM_KIND_SPEC_VERIFY)) == 0u) {
+            continue;
+        }
+        auto exec = std::make_unique<plugins::TransformGpuExecutor>();
+        std::string xerr;
+        if (!exec->init(vt, tcfg.c_str(), 128, xerr) || !exec->warmup(nullptr, xerr)) {
+            return {model::Status::Error, "nemochonk: transform plugin '" + tname + "' init failed: " + xerr};
+        }
+        xform_ = std::move(exec);
+        break;
+    }
     desc_.n_embd = meta_.dim;
     desc_.n_vocab = meta_.vocab_size;
     desc_.n_expert = meta_.num_experts;

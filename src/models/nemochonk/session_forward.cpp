@@ -159,10 +159,36 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
                                                     stream_, m.residual_in_fp32);
                 dense_linear2(d_shortcut_normed_, bw.moe.gate, d_router_logits_, m.num_experts, bw.moe.down_proj,
                            d_latent_in_ + static_cast<size_t>(t0) * m.expert_latent_dim, m.expert_latent_dim, st);
-                kernels::sigmoid_bias_topk_router(d_router_logits_, bw.moe.router_biases,
-                                                  d_router_ids_ + static_cast<size_t>(t0) * m.num_experts_per_tok,
-                                                  d_router_w_ + static_cast<size_t>(t0) * m.num_experts_per_tok, st,
-                                                  m.num_experts, m.num_experts_per_tok, m.routed_scale, stream_);
+                const auto* xf_moe = model_.xform();
+                if (xf_moe != nullptr && (xf_moe->has_moe_route_score_bias() || xf_moe->has_moe_route_post_topk())) [[unlikely]] {
+                    MoERouteViewDev rv{};
+                    rv.router_logits = d_router_logits_;
+                    rv.router_bias = bw.moe.router_biases;
+                    rv.d_expert_table = model_.expert_cache().d_expert_table();
+                    rv.moe_idx = bw.spec.moe_idx;
+                    rv.topk_ids = d_router_ids_ + static_cast<size_t>(t0) * m.num_experts_per_tok;
+                    rv.topk_weights = d_router_w_ + static_cast<size_t>(t0) * m.num_experts_per_tok;
+                    rv.n_tokens = st;
+                    rv.n_experts = m.num_experts;
+                    rv.top_k = m.num_experts_per_tok;
+                    rv.routed_scale = m.routed_scale;
+                    rv.layer = bw.spec.block_idx;
+                    const auto slot = on_side_stream_ ? plugins::StreamSlot::Side : plugins::StreamSlot::Main;
+                    if (xf_moe->has_moe_route_score_bias()) {
+                        (void) xf_moe->moe_route_score_bias(rv, slot, static_cast<cudaStream_t>(stream_));
+                    }
+                    kernels::sigmoid_bias_topk_router(d_router_logits_, bw.moe.router_biases,
+                                                      rv.topk_ids, rv.topk_weights, st,
+                                                      m.num_experts, m.num_experts_per_tok, m.routed_scale, stream_);
+                    if (xf_moe->has_moe_route_post_topk()) {
+                        (void) xf_moe->moe_route_post_topk(rv, slot, static_cast<cudaStream_t>(stream_));
+                    }
+                } else {
+                    kernels::sigmoid_bias_topk_router(d_router_logits_, bw.moe.router_biases,
+                                                      d_router_ids_ + static_cast<size_t>(t0) * m.num_experts_per_tok,
+                                                      d_router_w_ + static_cast<size_t>(t0) * m.num_experts_per_tok, st,
+                                                      m.num_experts, m.num_experts_per_tok, m.routed_scale, stream_);
+                }
             }
             if (!use_mx8_grp) {
                 moengine::kernels::native_quantize_mxfp8(d_latent_in_, d_x_mx8_, m.expert_latent_dim, T, stream_);
@@ -787,8 +813,33 @@ void NemochonkSession::record_decode_doorbell_body(int T, bool save_gdp_snaps, b
             }
             dense_linear2(d_shortcut_normed_, bw.moe.gate, d_router_logits_, m.num_experts, bw.moe.down_proj, d_latent_in_,
                        m.expert_latent_dim, T);
-            kernels::sigmoid_bias_topk_router(d_router_logits_, bw.moe.router_biases, d_router_ids_, d_router_w_, T,
-                                              m.num_experts, m.num_experts_per_tok, m.routed_scale, stream_);
+            const auto* xf_moe = model_.xform();
+            if (xf_moe != nullptr && (xf_moe->has_moe_route_score_bias() || xf_moe->has_moe_route_post_topk())) [[unlikely]] {
+                MoERouteViewDev rv{};
+                rv.router_logits = d_router_logits_;
+                rv.router_bias = bw.moe.router_biases;
+                rv.d_expert_table = d_tbl;
+                rv.moe_idx = bw.spec.moe_idx;
+                rv.topk_ids = d_router_ids_;
+                rv.topk_weights = d_router_w_;
+                rv.n_tokens = T;
+                rv.n_experts = m.num_experts;
+                rv.top_k = m.num_experts_per_tok;
+                rv.routed_scale = m.routed_scale;
+                rv.layer = bw.spec.block_idx;
+                const auto slot = on_side_stream_ ? plugins::StreamSlot::Side : plugins::StreamSlot::Main;
+                if (xf_moe->has_moe_route_score_bias()) {
+                    (void) xf_moe->moe_route_score_bias(rv, slot, static_cast<cudaStream_t>(stream_));
+                }
+                kernels::sigmoid_bias_topk_router(d_router_logits_, bw.moe.router_biases, d_router_ids_, d_router_w_, T,
+                                                  m.num_experts, m.num_experts_per_tok, m.routed_scale, stream_);
+                if (xf_moe->has_moe_route_post_topk()) {
+                    (void) xf_moe->moe_route_post_topk(rv, slot, static_cast<cudaStream_t>(stream_));
+                }
+            } else {
+                kernels::sigmoid_bias_topk_router(d_router_logits_, bw.moe.router_biases, d_router_ids_, d_router_w_, T,
+                                                  m.num_experts, m.num_experts_per_tok, m.routed_scale, stream_);
+            }
             kernels::doorbell_plan_and_ring(d_router_ids_, d_router_w_, d_latent_in_, d_tbl, bw.spec.moe_idx,
                                             m.num_experts, T, m.num_experts_per_tok, m.expert_latent_dim, d_win_id_,
                                             d_grp_blobs_, d_grp_offsets_, d_grp_tokens_, d_grp_slots_,

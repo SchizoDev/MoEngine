@@ -28,7 +28,11 @@ foreach(_p IN LISTS _moengine_plugins)
   elseif(_p STREQUAL "basalt")
     set(_moengine_have_plugin_basalt ON)
   endif()
-  string(APPEND _moengine_plugin_registrations "MOENGINE_BUILT_PLUGIN(${_p})\n")
+  if(_p STREQUAL "basalt_speed" OR EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/plugins/${_p}/TRANSFORM_PLUGIN")
+    string(APPEND _moengine_plugin_registrations "MOENGINE_BUILT_TRANSFORM_PLUGIN(${_p})\n")
+  else()
+    string(APPEND _moengine_plugin_registrations "MOENGINE_BUILT_PLUGIN(${_p})\n")
+  endif()
 endforeach()
 
 # Generated registration list expanded by src/plugins/builtin_plugins.cpp (empty in Core-only builds).

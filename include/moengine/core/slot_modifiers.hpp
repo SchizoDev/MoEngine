@@ -35,12 +35,13 @@ struct CacheModifierKey {
     int32_t alpha_milli = 0;   ///< Steering strength, quantized to 1e-3 buckets
     uint32_t steer_mode = 0;   ///< Masked to (kSteerProjectOut | kSteerAdditive)
     int32_t lora_milli = 1000; ///< This request's LoRA scale, quantized to 1e-3 buckets (1000 = the adapter's own)
+    uint64_t transform_hash = 0; ///< 64-bit hash of sorted active (transform_name, canonical_config_json) pairs (0 = none)
 
     bool operator==(const CacheModifierKey& o) const = default;
 };
 
 /// `lora_milli`: the request's LoRA strength, which the adapter's meta does not hold (a slot's own scale).
-CacheModifierKey make_cache_modifier_key(const SlotModifier& m, int32_t lora_milli = 1000);
+CacheModifierKey make_cache_modifier_key(const SlotModifier& m, int32_t lora_milli = 1000, uint64_t transform_hash = 0);
 uint64_t modifier_cache_hash(const CacheModifierKey& k);
 
 /// The identity a parked conversation, its K/V pages and its DeltaNet snapshot are cached under: the model-wide
@@ -51,7 +52,7 @@ struct ConversationStateKey {
     bool cvec = true;
     CacheModifierKey mod{};
 
-    bool is_base() const { return cvec && mod.lora_id < 0 && mod.steer_id < 0; }
+    bool is_base() const { return cvec && mod.lora_id < 0 && mod.steer_id < 0 && mod.transform_hash == 0; }
     bool operator==(const ConversationStateKey& o) const = default;
 };
 

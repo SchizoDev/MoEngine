@@ -23,7 +23,9 @@ PluginRegistry& builtin_plugin_registry();
 
 #if defined(MOENGINE_HAVE_BUILTIN_PLUGINS_INC)
 #define MOENGINE_BUILT_PLUGIN(name) extern "C" const FormatPluginVTable* moengine_format_plugin_##name(void);
+#define MOENGINE_BUILT_TRANSFORM_PLUGIN(name) extern "C" const TransformPluginVTable* moengine_transform_plugin_##name(void);
 #include "builtin_plugins.inc"
+#undef MOENGINE_BUILT_TRANSFORM_PLUGIN
 #undef MOENGINE_BUILT_PLUGIN
 #endif
 
@@ -38,7 +40,13 @@ void register_builtin_plugins() {
         std::string err;                                                                                    \
         if (!registry.find(vtable->name)) registry.register_plugin(vtable, err);                            \
     }
+#define MOENGINE_BUILT_TRANSFORM_PLUGIN(plugin_id)                                                          \
+    if (const TransformPluginVTable* vtable = moengine_transform_plugin_##plugin_id(); vtable != nullptr) { \
+        std::string err;                                                                                    \
+        if (!registry.find_transform(vtable->name)) registry.register_transform_plugin(vtable, err);        \
+    }
 #include "builtin_plugins.inc"
+#undef MOENGINE_BUILT_TRANSFORM_PLUGIN
 #undef MOENGINE_BUILT_PLUGIN
 #endif
 }

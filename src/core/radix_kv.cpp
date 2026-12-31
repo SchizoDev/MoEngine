@@ -29,6 +29,7 @@ uint64_t key_hash(const RadixKey& k) {
     h = mix64(h ^ (uint64_t) (uint32_t) k.mod.alpha_milli);
     h = mix64(h ^ (uint64_t) k.mod.steer_mode);
     h = mix64(h ^ (uint64_t) (uint32_t) k.mod.lora_milli);
+    h = mix64(h ^ k.mod.transform_hash);
     return h;
 }
 

@@ -513,6 +513,7 @@ int run_session_model(moengine::program::CommonOptions& o, const moengine::model
         lreq.spec = o.spec;
         lreq.draft = o.spec >= 2 && o.spec_oracle.empty();
         lreq.drafter_device = o.drafter_device;
+        lreq.transforms = o.resolved_transforms;
         lreq.profile_dir = moengine::platform::install_root() + "/data/profiles";
         lreq.draft_experts = o.draft_experts;
         lreq.diag_tier_frozen = o.diag_tier_frozen;

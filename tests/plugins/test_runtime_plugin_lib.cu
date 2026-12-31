@@ -206,6 +206,7 @@ const TransformPluginVTable kTransformVTable = {
     .kv_pack = xform_kv_pack,
     .kv_unpack = xform_kv_unpack,
     .transform_logits = nullptr,
+    .tier = TRANSFORM_TIER_LOSSY_APPROXIMATE,
 };
 
 }  // namespace

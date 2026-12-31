@@ -5,6 +5,7 @@
 #include "moengine/core/loader.hpp"
 #include "moengine/core/model_file.hpp"
 #include "moengine/model/adapter.hpp"
+#include "moengine/plugins/gpu_dispatch.hpp"
 #include "moengine/model/batch_driver.hpp"
 #include "moengine/models/nemochonk/load/direct_checkpoint.hpp"
 #include "moengine/models/nemochonk/dflash2.hpp"
@@ -194,6 +195,7 @@ public:
     bool any_steering_uploaded() const { return any_steering_uploaded_.load(std::memory_order_acquire); }
     static constexpr int kMaxSteerSets = kernels::kMaxSteerSets;
     static constexpr int kMaxSteerSlots = kernels::kMaxSteerSlots;
+    const plugins::TransformGpuExecutor* xform() const { return xform_.get(); }
 
     uint64_t vram_reserve() const { return vram_reserve_; }
     void register_kv_session(NemochonkSession* session);
@@ -290,6 +292,7 @@ private:
     kernels::SteerBasisDev* d_steer_bases_ = nullptr;
     core::SlotModifier* d_slot_mods_ = nullptr;
     std::atomic<bool> any_steering_uploaded_{false};
+    std::unique_ptr<plugins::TransformGpuExecutor> xform_;
 };
 
 }  // namespace moengine::models::nemochonk

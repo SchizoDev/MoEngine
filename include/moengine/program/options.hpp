@@ -64,6 +64,16 @@ struct CommonOptions {
     std::vector<std::string> lora_adapters;
     /// `--plugin /path/to/lib.so` (repeatable): explicit-path runtime format or opt-in lossy transform shared library.
     std::vector<std::string> plugins;
+    /// `--transform <name>` (repeatable): explicitly activate a registered TransformPluginVTable v2 plugin.
+    std::vector<std::string> transforms;
+    /// `--transform-config <json>`: flat JSON object for single `--transform`, or keyed `{"name": {...}}` for multi.
+    std::string transform_config;
+    /// Resolved `(transform_name, canonical_config_json)` pairs, sorted by name.
+    std::vector<std::pair<std::string, std::string>> resolved_transforms;
+    /// 64-bit hash of sorted active `(transform_name, canonical_config_json)` pairs (0 when none active).
+    uint64_t transform_hash = 0;
+    /// Combined human-readable effect summary of active lossy/transform modes (emitted as `INFO effect_summary=`).
+    std::string effect_summary;
     /// --rope-scaling, --rope-scale, --yarn-* ...: taken by the models that extend their context (moengine/model/rope_flags.hpp)
     moengine::model::RopeFlags rope;
     /// --kv-resident N: K/V streaming, N cells of each attention layer in VRAM and the rest in page-locked RAM (0: all in

@@ -100,6 +100,24 @@ void NemochonkSession::bf16_dense_linear(const float* x, const DenseMatrix& w, f
 }
 
 void NemochonkSession::dense_linear_to(const float* x, const DenseMatrix& w, float* y, int ld_y, int T) {
+    if (const auto* xf = model_.xform(); xf != nullptr && xf->has_linear_override() && T > kMaxBatchRows) [[unlikely]] {
+        const uint32_t wfmt = w.bf16 ? static_cast<uint32_t>(ENGINE_FMT_BF16) : static_cast<uint32_t>(ENGINE_FMT_MXFP8);
+        if (xf->supports_linear("nemochonk", "dense_linear", wfmt, w.rows, w.cols)) {
+            LinearOverrideDesc desc{};
+            desc.arch = "nemochonk";
+            desc.op_role = "dense_linear";
+            desc.layer = -1;
+            desc.x = ActView{const_cast<float*>(x), nullptr, 0, static_cast<int32_t>(w.cols), 0};
+            desc.n_tokens = T;
+            desc.pdl_flags = 0;
+            desc.n_mats = 1;
+            desc.mats[0] = LinearMatOutDesc{w.bf16 ? static_cast<const void*>(w.bf16_weights())
+                                                   : static_cast<const void*>(w.planes),
+                                            wfmt, static_cast<int32_t>(w.rows), static_cast<int32_t>(w.cols), y, ld_y};
+            const auto slot = on_side_stream_ ? plugins::StreamSlot::Side : plugins::StreamSlot::Main;
+            if (xf->linear_override(desc, slot, static_cast<cudaStream_t>(stream_)) == 0) return;
+        }
+    }
     if (w.bf16) {
         bf16_dense_linear(x, w, y, ld_y, T);
         return;

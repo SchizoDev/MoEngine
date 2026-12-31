@@ -65,7 +65,7 @@ Flow Request::restore() {
     ids32 = std::vector<int32_t>(ids.begin(), ids.end());
     r0 = Clock::now();
     // The loaded control vector is model-wide. Keep the cache key's cvec bit set for compatibility.
-    want_state = {true, moengine::core::make_cache_modifier_key(req_modifier, req_lora_milli)};   // this request's cache identity
+    want_state = {true, moengine::core::make_cache_modifier_key(req_modifier, req_lora_milli, runtime_.o.transform_hash)};   // this request's cache identity
     if (!restore_begin()) {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;

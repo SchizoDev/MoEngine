@@ -23,8 +23,9 @@ uint64_t fnv1a_mix(uint64_t h, uint64_t v) {
 
 }  // namespace
 
-CacheModifierKey make_cache_modifier_key(const SlotModifier& m, int32_t lora_milli) {
+CacheModifierKey make_cache_modifier_key(const SlotModifier& m, int32_t lora_milli, uint64_t transform_hash) {
     CacheModifierKey k;
+    k.transform_hash = transform_hash;
     if (m.lora_id >= 0) {
         k.lora_id = m.lora_id;
         k.lora_milli = lora_milli;
@@ -49,6 +50,7 @@ uint64_t modifier_cache_hash(const CacheModifierKey& k) {
     h = fnv1a_mix(h, static_cast<uint64_t>(static_cast<uint32_t>(k.alpha_milli)));
     h = fnv1a_mix(h, static_cast<uint64_t>(k.steer_mode));
     h = fnv1a_mix(h, static_cast<uint64_t>(static_cast<uint32_t>(k.lora_milli)));
+    h = fnv1a_mix(h, k.transform_hash);
     return h;
 }
 

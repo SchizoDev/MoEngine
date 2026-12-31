@@ -89,6 +89,10 @@ bool validate_transform_plugin_vtable(const TransformPluginVTable* vtable, std::
         err = "transform plugin '" + std::string(vtable->name) + "': kind_flags must enable at least one transform kind";
         return false;
     }
+    if (vtable->tier < TRANSFORM_TIER_BIT_EXACT_REPACK || vtable->tier > TRANSFORM_TIER_LOSSY_APPROXIMATE) {
+        err = "transform plugin '" + std::string(vtable->name) + "': tier must be 1 (Bit-exact repack), 2 (Speculative-only), or 3 (Lossy / approximate)";
+        return false;
+    }
     struct Hook {
         const char* name;
         bool present;
@@ -121,6 +125,22 @@ bool validate_transform_plugin_vtable(const TransformPluginVTable* vtable, std::
     }
     if ((vtable->kind_flags & TRANSFORM_KIND_LOGITS) != 0u && vtable->transform_logits == nullptr) {
         err = "transform plugin '" + std::string(vtable->name) + "': logits kind missing hook transform_logits";
+        return false;
+    }
+    if ((vtable->kind_flags & TRANSFORM_KIND_LINEAR_OVERRIDE) != 0u) {
+        if (vtable->supports_linear == nullptr || vtable->linear_override == nullptr) {
+            err = "transform plugin '" + std::string(vtable->name) + "': linear override kind missing supports_linear or linear_override";
+            return false;
+        }
+    }
+    if ((vtable->kind_flags & TRANSFORM_KIND_MOE_ROUTE) != 0u) {
+        if (vtable->moe_route_score_bias == nullptr && vtable->moe_route_post_topk == nullptr) {
+            err = "transform plugin '" + std::string(vtable->name) + "': MoE route kind requires moe_route_score_bias or moe_route_post_topk";
+            return false;
+        }
+    }
+    if ((vtable->kind_flags & TRANSFORM_KIND_SPEC_VERIFY) != 0u && vtable->spec_verify_accept_host == nullptr) {
+        err = "transform plugin '" + std::string(vtable->name) + "': spec verify kind missing hook spec_verify_accept_host";
         return false;
     }
     return true;

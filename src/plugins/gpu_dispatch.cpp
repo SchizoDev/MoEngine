@@ -183,4 +183,138 @@ bool read_plugin_metadata(const FormatPluginVTable* vtable, PluginRepoHandle rep
     return true;
 }
 
+TransformGpuExecutor::~TransformGpuExecutor() { release(); }
+
+bool TransformGpuExecutor::init(const TransformPluginVTable* vtable, const char* config_json, int32_t max_tokens,
+                                std::string& err) {
+    err.clear();
+    release();
+    if (vtable == nullptr || vtable->create == nullptr || vtable->destroy == nullptr) {
+        err = "transform GPU executor: null vtable or lifecycle hooks";
+        return false;
+    }
+    char cbuf[512] = {};
+    TransformPluginCtx new_ctx = nullptr;
+    const int rc = vtable->create(config_json ? config_json : "{}", &new_ctx, cbuf, sizeof(cbuf));
+    if (rc != 0 || new_ctx == nullptr) {
+        err = cbuf[0] != '\0' ? std::string(cbuf)
+                              : ("transform plugin '" + std::string(vtable->name ? vtable->name : "") + "' create failed");
+        return false;
+    }
+    const size_t need = vtable->workspace_bytes != nullptr ? vtable->workspace_bytes(new_ctx, max_tokens) : 0;
+    if (need > 0) {
+        for (int s = 0; s < static_cast<int>(StreamSlot::Count); ++s) {
+            const cudaError_t ce = cudaMalloc(&workspace_[s], need);
+            if (ce != cudaSuccess) {
+                (void) cudaGetLastError();
+                for (int j = 0; j < s; ++j) {
+                    (void) cudaFree(workspace_[j]);
+                    workspace_[j] = nullptr;
+                }
+                vtable->destroy(new_ctx);
+                err = std::string("transform GPU executor: failed to allocate ") + std::to_string(need) +
+                      " bytes for stream slot " + std::to_string(s) + ": " + cudaGetErrorString(ce);
+                return false;
+            }
+        }
+        workspace_bytes_ = need;
+    }
+    vtable_ = vtable;
+    ctx_ = new_ctx;
+    last_epoch_ = vtable_->state_epoch != nullptr ? vtable_->state_epoch(ctx_) : 0;
+    return true;
+}
+
+void TransformGpuExecutor::release() {
+    bool any_ws = false;
+    for (int s = 0; s < static_cast<int>(StreamSlot::Count); ++s) {
+        if (workspace_[s] != nullptr) any_ws = true;
+    }
+    if (any_ws) {
+        if (stream_used_) {
+            // sync-ok: teardown before cudaFree(workspace_); caller-owned streams may already be destroyed.
+            (void) cudaDeviceSynchronize();
+        }
+        for (int s = 0; s < static_cast<int>(StreamSlot::Count); ++s) {
+            if (workspace_[s] != nullptr) {
+                (void) cudaFree(workspace_[s]);
+                workspace_[s] = nullptr;
+            }
+        }
+        (void) cudaGetLastError();
+    }
+    if (vtable_ != nullptr && ctx_ != nullptr && vtable_->destroy != nullptr) {
+        vtable_->destroy(ctx_);
+    }
+    workspace_bytes_ = 0;
+    vtable_ = nullptr;
+    ctx_ = nullptr;
+    last_epoch_ = 0;
+    stream_used_ = false;
+}
+
+bool TransformGpuExecutor::warmup(cudaStream_t stream, std::string& err) {
+    err.clear();
+    if (!bound()) {
+        err = "transform GPU executor: not initialized";
+        return false;
+    }
+    stream_used_ = true;
+    if (vtable_->warmup != nullptr) {
+        const int rc = vtable_->warmup(ctx_, stream);
+        if (rc != 0) {
+            err = "transform plugin '" + std::string(vtable_->name ? vtable_->name : "") +
+                  "' warmup failed (code " + std::to_string(rc) + ")";
+            return false;
+        }
+    }
+    last_epoch_ = state_epoch();
+    return true;
+}
+
+uint64_t TransformGpuExecutor::state_epoch() const {
+    if (!bound() || vtable_->state_epoch == nullptr) return 0;
+    return vtable_->state_epoch(ctx_);
+}
+
+bool TransformGpuExecutor::epoch_changed() const {
+    return bound() && state_epoch() != last_epoch_;
+}
+
+void TransformGpuExecutor::acknowledge_epoch() {
+    last_epoch_ = state_epoch();
+}
+
+bool TransformGpuExecutor::supports_linear(const char* arch, const char* op_role, uint32_t weight_fmt,
+                                           int32_t rows, int32_t cols) const {
+    if (!has_linear_override()) return false;
+    return vtable_->supports_linear(ctx_, arch, op_role, weight_fmt, rows, cols) != 0;
+}
+
+int TransformGpuExecutor::linear_override(const LinearOverrideDesc& desc, StreamSlot slot, cudaStream_t stream) const {
+    if (!has_linear_override()) return -1;
+    const int idx = (slot == StreamSlot::Side) ? 1 : 0;
+    stream_used_ = true;
+    return vtable_->linear_override(ctx_, &desc, workspace_[idx], workspace_bytes_, stream);
+}
+
+int TransformGpuExecutor::moe_route_score_bias(const MoERouteViewDev& view, StreamSlot slot, cudaStream_t stream) const {
+    if (!has_moe_route_score_bias()) return -1;
+    const int idx = (slot == StreamSlot::Side) ? 1 : 0;
+    stream_used_ = true;
+    return vtable_->moe_route_score_bias(ctx_, &view, workspace_[idx], workspace_bytes_, stream);
+}
+
+int TransformGpuExecutor::moe_route_post_topk(const MoERouteViewDev& view, StreamSlot slot, cudaStream_t stream) const {
+    if (!has_moe_route_post_topk()) return -1;
+    const int idx = (slot == StreamSlot::Side) ? 1 : 0;
+    stream_used_ = true;
+    return vtable_->moe_route_post_topk(ctx_, &view, workspace_[idx], workspace_bytes_, stream);
+}
+
+int TransformGpuExecutor::spec_verify_accept_host(const SpecVerifyHostDesc& desc) const {
+    if (!has_spec_verify()) return 0;
+    return vtable_->spec_verify_accept_host(ctx_, &desc);
+}
+
 }  // namespace moengine::plugins

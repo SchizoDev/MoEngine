@@ -4,6 +4,7 @@
 
 #include "moengine/core/diag.hpp"
 #include "moengine/core/slot_modifiers.hpp"
+#include "moengine/json.hpp"
 #include "moengine/log.hpp"
 #include "moengine/model/adapter.hpp"
 #include "moengine/model/flags.hpp"
@@ -268,6 +269,10 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--kv-cache-dtype") { o.kv = next("--kv-cache-dtype"); }
         else if (a == "--plugin") { o.plugins.push_back(next("--plugin")); }
         else if (a.rfind("--plugin=", 0) == 0) { o.plugins.push_back(a.substr(9)); }
+        else if (a == "--transform") { o.transforms.push_back(next("--transform")); }
+        else if (a.rfind("--transform=", 0) == 0) { o.transforms.push_back(a.substr(12)); }
+        else if (a == "--transform-config") { o.transform_config = next("--transform-config"); }
+        else if (a.rfind("--transform-config=", 0) == 0) { o.transform_config = a.substr(19); }
         else if (a == "--grammar") {
             const std::string v = next("--grammar");
             if (v != "on" && v != "off") { moengine::log::error("moengine", "--grammar: on or off"); return 2; }
@@ -709,6 +714,78 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
                                    "lossy KV transform plugin '" + o.kv + "': " + xform->effect_summary});
             }
         }
+    }
+    if (!o.transforms.empty()) {
+        // Deduplicate check (fail fast on duplicates or unknown transform plugins).
+        std::vector<std::string> sorted_names = o.transforms;
+        std::sort(sorted_names.begin(), sorted_names.end());
+        for (size_t i = 0; i < sorted_names.size(); ++i) {
+            if (sorted_names[i].empty()) {
+                moengine::log::error("moengine", "--transform: empty transform name");
+                return 2;
+            }
+            if (i > 0 && sorted_names[i] == sorted_names[i - 1]) {
+                moengine::log::error("moengine", "--transform: duplicate transform '%s'", sorted_names[i].c_str());
+                return 2;
+            }
+            if (moengine::plugins::PluginRegistry::instance().find_transform(sorted_names[i]) == nullptr) {
+                moengine::log::error("moengine", "--transform: unknown transform plugin '%s' (load with --plugin or build with -DMOENGINE_PLUGINS=%s)",
+                                     sorted_names[i].c_str(), sorted_names[i].c_str());
+                return 2;
+            }
+        }
+        moengine::Json cfg_root = moengine::Json::make_object();
+        if (!o.transform_config.empty()) {
+            std::string jerr;
+            if (!moengine::parse_json(o.transform_config, cfg_root, jerr) || !cfg_root.is_object()) {
+                moengine::log::error("moengine", "--transform-config: must be a valid JSON object (%s)", jerr.c_str());
+                return 2;
+            }
+        }
+        o.resolved_transforms.clear();
+        if (sorted_names.size() == 1) {
+            o.resolved_transforms.push_back({sorted_names[0], moengine::dump_json(cfg_root)});
+        } else {
+            // Multiple --transform flags require a keyed JSON object {"name": {...}}.
+            for (const auto& [k, v] : cfg_root.members) {
+                if (!std::binary_search(sorted_names.begin(), sorted_names.end(), k)) {
+                    moengine::log::error("moengine", "--transform-config: key '%s' does not match any active --transform (multi-transform configs must be keyed by transform name)", k.c_str());
+                    return 2;
+                }
+                if (!v.is_object()) {
+                    moengine::log::error("moengine", "--transform-config: value for '%s' must be a JSON object", k.c_str());
+                    return 2;
+                }
+            }
+            for (const std::string& name : sorted_names) {
+                const moengine::Json* sub = cfg_root.get(name);
+                o.resolved_transforms.push_back({name, sub ? moengine::dump_json(*sub) : std::string("{}")});
+            }
+        }
+        // Compute 64-bit FNV-1a transform_hash over sorted (name, canonical_config_json) pairs.
+        uint64_t th = 14695981039346656037ull;
+        auto mix_str = [&](const std::string& s) {
+            for (unsigned char c : s) { th ^= c; th *= 1099511628211ull; }
+            th ^= 0xFFu; th *= 1099511628211ull;
+        };
+        for (const auto& [name, cfg_s] : o.resolved_transforms) {
+            mix_str(name);
+            mix_str(cfg_s);
+            const TransformPluginVTable* vt = moengine::plugins::PluginRegistry::instance().find_transform(name);
+            if (vt != nullptr) {
+                if (vt->tier != TRANSFORM_TIER_BIT_EXACT_REPACK) {
+                    o.lossy.push_back({"--transform " + name,
+                                       std::string(name) + ": " + (vt->effect_summary ? vt->effect_summary : "opt-in transform")});
+                }
+                if (vt->effect_summary && vt->effect_summary[0] != '\0') {
+                    o.effect_summary += (o.effect_summary.empty() ? "" : "; ") + std::string(name) + ": " + vt->effect_summary;
+                }
+            }
+        }
+        o.transform_hash = th ? th : 1ull;
+    } else if (!o.transform_config.empty()) {
+        moengine::log::error("moengine", "--transform-config requires at least one --transform <name>");
+        return 2;
     }
     if (!o.lossy.empty()) {
         moengine::log::warn("moengine", "lossy flags enabled, these flags will affect the accuracy of the served model");

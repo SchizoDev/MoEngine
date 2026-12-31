@@ -73,6 +73,7 @@ struct Header {
     uint32_t state_mode;
     int32_t state_lora_milli;
     uint32_t state_pad;
+    uint64_t state_transform_hash;
     uint64_t identity, key, prefix_key, file_bytes;
     int64_t geometry[18];
     int64_t layer_lo, layer_hi;
@@ -172,6 +173,7 @@ ConversationStateKey state_of(const Header& h) {
     k.mod.alpha_milli = h.state_alpha;
     k.mod.steer_mode = h.state_mode;
     k.mod.lora_milli = h.state_lora_milli;
+    k.mod.transform_hash = h.state_transform_hash;
     return k;
 }
 
@@ -183,6 +185,7 @@ void set_state(Header& h, const ConversationStateKey& k) {
     h.state_mode = k.mod.steer_mode;
     h.state_lora_milli = k.mod.lora_milli;
     h.state_pad = 0;
+    h.state_transform_hash = k.mod.transform_hash;
 }
 
 // the images of `all` that start before `tokens`

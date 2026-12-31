@@ -133,6 +133,7 @@ struct LoadRequest {
     int diag_rows = 0;                ///< diagnostic: rows of one forward call of a prompt (0: the model's own chunk)
     bool diag_mtp_drafter = false;    ///< diagnostic: a dense pack's MTP layer drafts even where it also has a block drafter
     program::KvBudgetOptions kv_budget; ///< canonical KV utilization/token/byte budget and expert-floor inputs
+    std::vector<std::pair<std::string, std::string>> transforms; ///< active `(name, canonical_config_json)` transform plugins
 };
 
 struct DecodeRequest {

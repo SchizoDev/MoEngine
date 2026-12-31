@@ -1,39 +1,92 @@
-// include/moengine/plugins/transform_plugin.hpp - opt-in lossy transform plugin C ABI (KV cache / logits).
+// include/moengine/plugins/transform_plugin.hpp - opt-in transform plugin C ABI v2
+// (KV cache, logits, linear overrides, MoE routing, speculative verification).
 //
 // Default MoEngine serving is faithful (~0 KLD) and never loads a transform plugin automatically.
-// Any lossy or accuracy-trading KV quantization or logit transform lives in an opt-in plugin behind this fixed-layout
-// C ABI and registers its warning in `CommonOptions::lossy` when active.
+// Any opt-in transform lives behind this fixed-layout C ABI, declares its 3-tier classification
+// (`Bit-exact repack`, `Speculative-only`, `Lossy / approximate`), and registers in `CommonOptions::lossy`
+// when explicitly activated. Authored by Gemini (Antigravity).
 #pragma once
+
+#include "moengine/plugins/format_plugin.hpp"
 
 #include <stddef.h>
 #include <stdint.h>
-
-#if defined(__CUDACC__) || defined(MOENGINE_HAS_CUDA)
-#include <cuda_runtime_api.h>
-#elif defined(__CUDA_RUNTIME_H__) || defined(__CUDA_RUNTIME_API_H__)
-#include <cuda_runtime_api.h>
-#else
-typedef struct CUstream_st* cudaStream_t;
-#endif
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define MOENGINE_TRANSFORM_PLUGIN_ABI_VERSION 1
+#define MOENGINE_TRANSFORM_PLUGIN_ABI_VERSION 2
 
 typedef void* TransformPluginCtx;
 
 enum TransformKindFlags : uint32_t {
-    TRANSFORM_KIND_NONE     = 0,
-    TRANSFORM_KIND_KV_CACHE = 1u << 0,  // Opt-in lossy KV cache pack/unpack (`--kv-cache-dtype <name>`)
-    TRANSFORM_KIND_LOGITS   = 1u << 1,  // Opt-in lossy logit/sampling post-transform
+    TRANSFORM_KIND_NONE            = 0,
+    TRANSFORM_KIND_KV_CACHE        = 1u << 0,  // Opt-in KV cache pack/unpack (`--kv-cache-dtype <name>`)
+    TRANSFORM_KIND_LOGITS          = 1u << 1,  // Opt-in logit/sampling post-transform
+    TRANSFORM_KIND_LINEAR_OVERRIDE = 1u << 2,  // Opt-in compute-bound dense linear override (probed at init)
+    TRANSFORM_KIND_MOE_ROUTE       = 1u << 3,  // Opt-in MoE router score bias / post-topk residency hook
+    TRANSFORM_KIND_SPEC_VERIFY     = 1u << 4,  // Opt-in host-side speculative verification rule
+};
+
+enum TransformTier : uint32_t {
+    TRANSFORM_TIER_BIT_EXACT_REPACK  = 1,  // Bit-exact repack
+    TRANSFORM_TIER_SPECULATIVE_ONLY  = 2,  // Speculative-only
+    TRANSFORM_TIER_LOSSY_APPROXIMATE = 3,  // Lossy / approximate
+};
+
+struct LinearMatOutDesc {
+    const void* weight_ptr;
+    uint32_t    weight_fmt;  // EngineQuantFmt
+    int32_t     rows;
+    int32_t     cols;
+    float*      y_f32;
+    int32_t     ld_y;
+};
+
+struct LinearOverrideDesc {
+    const char*      arch;
+    const char*      op_role;
+    int32_t          layer;
+    ActView          x;
+    int32_t          n_tokens;
+    uint32_t         pdl_flags;
+    int32_t          n_mats;     // 1..3 (matches dense_linear / dense_linear2 / dense_linear3)
+    LinearMatOutDesc mats[3];
+};
+
+struct MoERouteViewDev {
+    float*             router_logits;
+    const float*       router_bias;
+    const void* const* d_expert_table;  // flat [n_moe * n_experts]: non-null = VRAM-resident, null = host-RAM miss
+    int32_t            moe_idx;
+    int32_t*           topk_ids;
+    float*             topk_weights;
+    int32_t            n_tokens;
+    int32_t            n_experts;
+    int32_t            top_k;
+    float              routed_scale;
+    int32_t            layer;
+};
+
+enum SpecVerifyFlags : uint32_t {
+    SPEC_VERIFY_NONE       = 0,
+    SPEC_VERIFY_GREEDY     = 1u << 0,
+    SPEC_VERIFY_GRAMMAR    = 1u << 1,
+    SPEC_VERIFY_LOGIT_BIAS = 1u << 2,
+};
+
+struct SpecVerifyHostDesc {
+    const float* target_prob_of_draft;  // optional, nullptr if not gathered
+    int32_t      draft_token;
+    float        temperature;
+    uint32_t     flags;                 // SpecVerifyFlags
 };
 
 struct TransformPluginVTable {
-    const char* name;            // e.g., "kv_q4_demo" (matched by --kv-cache-dtype <name>)
-    const char* effect_summary;  // Human-readable accuracy impact recorded in CommonOptions::lossy
-    uint32_t    abi_version;     // MOENGINE_TRANSFORM_PLUGIN_ABI_VERSION
+    const char* name;            // e.g., "basalt_speed", "kv_q4_demo"
+    const char* effect_summary;  // Human-readable accuracy impact recorded in CommonOptions::lossy & INFO effect_summary=
+    uint32_t    abi_version;     // MOENGINE_TRANSFORM_PLUGIN_ABI_VERSION (2)
     uint32_t    kind_flags;      // Bitmask of TransformKindFlags (must be non-zero)
 
     // 1. Lifecycle (MANDATORY)
@@ -57,6 +110,26 @@ struct TransformPluginVTable {
     // 4. Logit Transform Hook (MANDATORY when kind_flags & TRANSFORM_KIND_LOGITS)
     int (*transform_logits)(TransformPluginCtx ctx, float* logits, int32_t vocab_size, int32_t n_rows,
                             void* workspace, size_t workspace_sz, cudaStream_t stream);
+
+    // 5. v2 Fields & Hooks
+    uint32_t tier;  // TransformTier (1=Bit-exact repack, 2=Speculative-only, 3=Lossy / approximate)
+
+    // Linear override (MANDATORY when kind_flags & TRANSFORM_KIND_LINEAR_OVERRIDE)
+    // `supports_linear` is probed once at session init outside CUDA graph capture.
+    int (*supports_linear)(TransformPluginCtx ctx, const char* arch, const char* op_role,
+                           uint32_t weight_fmt, int32_t rows, int32_t cols);
+    int (*linear_override)(TransformPluginCtx ctx, const LinearOverrideDesc* desc,
+                           void* workspace, size_t workspace_sz, cudaStream_t stream);
+
+    // MoE routing hooks (at least one MANDATORY when kind_flags & TRANSFORM_KIND_MOE_ROUTE)
+    int (*moe_route_score_bias)(TransformPluginCtx ctx, const MoERouteViewDev* view,
+                                void* workspace, size_t workspace_sz, cudaStream_t stream);
+    int (*moe_route_post_topk)(TransformPluginCtx ctx, const MoERouteViewDev* view,
+                               void* workspace, size_t workspace_sz, cudaStream_t stream);
+
+    // Host-side speculative verify hook (MANDATORY when kind_flags & TRANSFORM_KIND_SPEC_VERIFY)
+    // Returns 1 to accept draft token, 0 to fall back to standard rejection sampling.
+    int (*spec_verify_accept_host)(TransformPluginCtx ctx, const SpecVerifyHostDesc* desc);
 };
 
 #ifdef __cplusplus
