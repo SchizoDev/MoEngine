@@ -1429,7 +1429,10 @@ int2* split_scratch(void* stream, size_t entries, unsigned** done) {
         } else {
             (void) cudaGetLastError();
             if (ev != nullptr) cudaEventDestroy(ev);
-            cudaFree(slot->ptr);
+            if (!stream_capturing(stream)) {
+                (void) cudaStreamSynchronize((cudaStream_t) stream);
+                cudaFree(slot->ptr);
+            }
         }
     }
     slot->ptr = ptr;
@@ -1944,25 +1947,35 @@ bool wide_buffers(void* stream, int n_vocab, WideBuffers& out) {
         slots.push_back(ns);
         slot = &slots.back();
     }
+    const bool capturing = stream_capturing(stream);
+    if (slot->last != nullptr && slot->last != stream &&
+        cudaStreamWaitEvent((cudaStream_t) stream, slot->done, capturing ? cudaEventWaitExternal : 0) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
     const size_t chunks = (size_t) kWideRows * kWideChunks * sizeof(double);
     const size_t state = ((size_t) kWideRows * sizeof(WideRow) + 255) / 256 * 256;
     if (slot->n_vocab < n_vocab) {
         const size_t keys_bytes = ((size_t) kWideRows * n_vocab * sizeof(unsigned) + 255) / 256 * 256;
         const size_t bytes = keys_bytes + 2 * chunks + state;
         void* base = nullptr;
-        if (stream_capturing(stream) || cudaMalloc(&base, bytes) != cudaSuccess) {
+        if (capturing || cudaMalloc(&base, bytes) != cudaSuccess) {
             (void) cudaGetLastError();
             return false;
         }
         if (slot->base != nullptr) {
+            const cudaStream_t retire_stream = (cudaStream_t) (slot->last ? slot->last : stream);
             cudaEvent_t ev = nullptr;
             if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess &&
-                cudaEventRecord(ev, (cudaStream_t) stream) == cudaSuccess) {
+                cudaEventRecord(ev, retire_stream) == cudaSuccess) {
                 retired.push_back({device, slot->base, ev});
             } else {
                 (void) cudaGetLastError();
                 if (ev != nullptr) cudaEventDestroy(ev);
-                cudaFree(slot->base);
+                if (!capturing) {
+                    (void) cudaStreamSynchronize(retire_stream);
+                    cudaFree(slot->base);
+                }
             }
         }
         slot->base = base;
@@ -1975,12 +1988,6 @@ bool wide_buffers(void* stream, int n_vocab, WideBuffers& out) {
     out.pre = (double*) (b + keys_bytes + chunks);
     out.rows = (WideRow*) (b + keys_bytes + 2 * chunks);
     out.done = slot->done;
-    const bool capturing = stream_capturing(stream);
-    if (slot->last != nullptr && slot->last != stream &&
-        cudaStreamWaitEvent((cudaStream_t) stream, slot->done, capturing ? cudaEventWaitExternal : 0) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return false;
-    }
     slot->last = stream;
     return true;
 }

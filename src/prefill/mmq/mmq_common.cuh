@@ -237,6 +237,7 @@ struct ggml_cuda_pool {
 
     virtual void * alloc(size_t size, size_t * actual_size) = 0;
     virtual void free(void * ptr, size_t size) = 0;
+    virtual void free_on(void * ptr, size_t size, cudaStream_t /*stream*/) { free(ptr, size); }
 };
 
 template<typename T>
@@ -244,10 +245,11 @@ struct ggml_cuda_pool_alloc {
     ggml_cuda_pool * pool = nullptr;
     T * ptr = nullptr;
     size_t actual_size = 0;
+    cudaStream_t stream = nullptr;
 
     ggml_cuda_pool_alloc() = default;
 
-    explicit ggml_cuda_pool_alloc(ggml_cuda_pool & pool) : pool(&pool) {
+    explicit ggml_cuda_pool_alloc(ggml_cuda_pool & pool, cudaStream_t stream = nullptr) : pool(&pool), stream(stream) {
     }
 
     ggml_cuda_pool_alloc(ggml_cuda_pool & pool, size_t size) : pool(&pool) {
@@ -256,7 +258,7 @@ struct ggml_cuda_pool_alloc {
 
     ~ggml_cuda_pool_alloc() {
         if (ptr != nullptr) {
-            pool->free(ptr, actual_size);
+            pool->free_on(ptr, actual_size, stream);
         }
     }
 

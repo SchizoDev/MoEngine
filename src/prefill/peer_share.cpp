@@ -173,7 +173,7 @@ struct PeerShare::Impl {
         ctx->run(p, ps);
         L.act(gu, h, l, ps);
         mmq::quantize(h, nullptr, hq, L.d_type, d.n_ff, d.n_ff, l.rows, ps);
-        cudaStreamWaitEvent(ps, ev_out[b], 0);   // the last rows out of this buffer have left
+        note_err(cudaStreamWaitEvent(ps, ev_out[b], 0));   // the last rows out of this buffer have left
         mmq::Product q = p;
         q.w = l.stage + L.down_off + L.d_stride * (size_t) l.q0;
         q.type = L.d_type;
@@ -422,6 +422,8 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
             const Expert& e = experts[i];
             if (l.n == 0) {
                 if (nb + d.launch_experts + 1 > max_b) {
+                    if (prepared > 0) m.drain();
+                    m.prepared_blobs.clear();
                     err = "peer share: too many launches";
                     return false;
                 }
@@ -432,6 +434,8 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
             }
             const int take = (int) std::min<int64_t>(e.n - k0, d.launch_rows - l.rows);
             if (r + take > d.max_rows) {
+                if (prepared > 0) m.drain();
+                m.prepared_blobs.clear();
                 err = "peer share: more rows than the chunk has";
                 return false;
             }
@@ -476,6 +480,8 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
         const cudaError_t q = cudaStreamQuery(m.s_main);
         if (q != cudaSuccess && q != cudaErrorNotReady) take(q);
         if (me != cudaSuccess) {
+            if (prepared > 0) m.drain();
+            m.prepared_blobs.clear();
             err = std::string("peer share: ") + cudaGetErrorString(me);
             return false;
         }

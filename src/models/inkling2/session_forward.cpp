@@ -761,7 +761,8 @@ model::Result InklingSession::set_logit_bias(const float* bias) {
         }
     }
     if (cudaMemcpyAsync(d_logit_bias_, bias, static_cast<size_t>(V) * sizeof(float),
-                        cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream_)) != cudaSuccess) {
+                        cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream_)) != cudaSuccess ||
+        cudaStreamSynchronize(static_cast<cudaStream_t>(stream_)) != cudaSuccess) {
         return {model::Status::Error, "inkling2: logit_bias H2D failed"};
     }
     has_logit_bias_ = true;
@@ -848,8 +849,10 @@ void InklingSession::batch_take(const model::BatchView& v, int i) {
     if (v.reqs[i].logits != nullptr) {
         const int V = model_.meta().unpadded_vocab_size;
         const int last_row = row0 + rows - 1;
-        cudaMemcpyAsync(v.reqs[i].logits, leader->d_logits_ + static_cast<size_t>(last_row) * V,
-                        static_cast<size_t>(V) * sizeof(float), cudaMemcpyDeviceToHost, v.stream);
+        if (cudaMemcpyAsync(v.reqs[i].logits, leader->d_logits_ + static_cast<size_t>(last_row) * V,
+                            static_cast<size_t>(V) * sizeof(float), cudaMemcpyDeviceToHost, v.stream) != cudaSuccess) {
+            cuda_err_ = "inkling2: batch_take logits D2H failed";
+        }
     }
 }
 
@@ -880,7 +883,11 @@ const int32_t* InklingSession::batch_draw(const model::BatchView& v, int i, std:
             }
             history_cap_ = total_hist;
         }
-        cudaMemcpyAsync(d_history_, v.reqs[i].history, total_hist * sizeof(int32_t), cudaMemcpyHostToDevice, v.stream);
+        if (cudaMemcpyAsync(d_history_, v.reqs[i].history, total_hist * sizeof(int32_t), cudaMemcpyHostToDevice,
+                            v.stream) != cudaSuccess) {
+            err = "batch history H2D failed";
+            return nullptr;
+        }
         hist_dev = d_history_;
     }
     sp.logit_bias = has_logit_bias_ ? d_logit_bias_ : nullptr;
@@ -893,8 +900,12 @@ const int32_t* InklingSession::batch_draw(const model::BatchView& v, int i, std:
     }
     moengine::kernels::sample_tokens(leader->d_logits_ + static_cast<size_t>(draw_row0) * V, n_draw, V, hist_dev,
                                      hist_len, sp, leader->d_sample_out_ + draw_row0, v.stream);
-    cudaMemcpyAsync(leader->h_sample_out_ + draw_row0, leader->d_sample_out_ + draw_row0,
-                    static_cast<size_t>(n_draw) * sizeof(int32_t), cudaMemcpyDeviceToHost, v.stream);
+    if (cudaMemcpyAsync(leader->h_sample_out_ + draw_row0, leader->d_sample_out_ + draw_row0,
+                        static_cast<size_t>(n_draw) * sizeof(int32_t), cudaMemcpyDeviceToHost, v.stream) !=
+        cudaSuccess) {
+        err = "batch sample_out D2H failed";
+        return nullptr;
+    }
     return leader->h_sample_out_ + draw_row0;
 }
 

@@ -2492,7 +2492,11 @@ private:
             dev = (float*) v;
         }
         // on the sampling stream itself: a plain cudaMemcpy does not order against it, so a draw could read the previous bias
-        if (cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, st_.stream) != cudaSuccess) { err = "the logit bias upload failed"; return false; }
+        if (cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, st_.stream) != cudaSuccess ||
+            cudaStreamSynchronize(st_.stream) != cudaSuccess) {
+            err = "the logit bias upload failed";
+            return false;
+        }
         return true;
     }
 

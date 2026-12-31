@@ -15,6 +15,19 @@ double mono_now_s() {
     using clock = std::chrono::steady_clock;
     return std::chrono::duration<double>(clock::now().time_since_epoch()).count();
 }
+
+struct SwapBarrierGuard {
+    std::mutex& mu;
+    bool& swapping;
+    std::condition_variable& cv;
+    ~SwapBarrierGuard() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            swapping = false;
+        }
+        cv.notify_all();
+    }
+};
 }  // namespace
 
 ModelLease::~ModelLease() {
@@ -798,7 +811,9 @@ bool ModelRouter::unload_model(const std::string& name, std::string& out_err) {
             out_err = "cannot unload while requests are running";
             return false;
         }
+        swapping_ = true;
     }
+    SwapBarrierGuard swap_guard{mu_, swapping_, lease_cv_};
     auto& e = entries_[static_cast<size_t>(idx)];
     if (!e.ptr->unload(out_err)) return false;
     {
@@ -825,7 +840,9 @@ bool ModelRouter::sleep_model(const std::string& name, int64_t ram_keep_mib,
             out_err = "SLEEP: not while requests are active";
             return false;
         }
+        swapping_ = true;
     }
+    SwapBarrierGuard swap_guard{mu_, swapping_, lease_cv_};
     auto& e = entries_[static_cast<size_t>(idx)];
     const auto rc = e.ptr->sleep_process(ram_keep_mib, out_kv, out_err);
     if (rc != EngineClient::ControlResult::Ok) return false;
@@ -872,7 +889,9 @@ bool ModelRouter::wake_model(const std::string& name, std::map<std::string, std:
                 outgoing_idx = active_idx_;
             }
         }
+        swapping_ = true;
     }
+    SwapBarrierGuard swap_guard{mu_, swapping_, lease_cv_};
     if (outgoing_idx >= 0) {
         if (!park_or_unload_swap_locked(outgoing_idx, out_err)) {
             return false;
@@ -880,7 +899,32 @@ bool ModelRouter::wake_model(const std::string& name, std::map<std::string, std:
     }
     auto& e = entries_[static_cast<size_t>(idx)];
     const auto rc = e.ptr->wake_process(out_kv, out_err);
-    if (rc != EngineClient::ControlResult::Ok) return false;
+    if (rc != EngineClient::ControlResult::Ok) {
+        // R1-03: rollback wake of the previous parked active model if target WAKE failed.
+        if (outgoing_idx >= 0 && outgoing_idx != idx &&
+            static_cast<size_t>(outgoing_idx) < entries_.size()) {
+            auto& prev = entries_[static_cast<size_t>(outgoing_idx)];
+            bool can_rollback = false;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                can_rollback = prev.parked && prev.ptr && prev.ptr->alive() && prev.ptr->asleep();
+            }
+            if (can_rollback) {
+                std::map<std::string, std::string> rkv;
+                std::string rerr;
+                const auto rrc = prev.ptr->wake_process(rkv, rerr);
+                if (rrc == EngineClient::ControlResult::Ok) {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    prev.parked = false;
+                    prev.parked_mib = 0;
+                    active_idx_ = outgoing_idx;
+                    moengine::log::info("moengine serve", "rolled back to previous model %s after wake failure",
+                                        prev.cfg.served_name.c_str());
+                }
+            }
+        }
+        return false;
+    }
     {
         std::lock_guard<std::mutex> lk(mu_);
         e.parked = false;

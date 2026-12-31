@@ -21,18 +21,41 @@ InklingSession::~InklingSession() {
         sibs.erase(std::remove(sibs.begin(), sibs.end(), this), sibs.end());
     }
     if (!shared_owner_) {
-        free_shared_scratch();
-        if (cublas_) {
-            cublasDestroy(static_cast<cublasHandle_t>(cublas_));
-            cublas_ = nullptr;
-        }
+        InklingSession* new_owner = nullptr;
+        std::vector<InklingSession*> remaining;
+        remaining.reserve(shared_siblings_.size());
         for (InklingSession* sib : shared_siblings_) {
-            if (sib) {
-                sib->propagate_shared_from(this);
-                sib->shared_owner_ = nullptr;
-            }
+            if (!sib) continue;
+            if (!new_owner) new_owner = sib;
+            else remaining.push_back(sib);
         }
         shared_siblings_.clear();
+        if (new_owner) {
+            new_owner->propagate_shared_from(this);
+            new_owner->shared_owner_ = nullptr;
+            new_owner->shared_siblings_ = std::move(remaining);
+            for (InklingSession* sib : new_owner->shared_siblings_) {
+                sib->propagate_shared_from(new_owner);
+                sib->shared_owner_ = new_owner;
+            }
+            d_scratch_ = nullptr;
+            h_tokens_ = nullptr;
+            h_pos_ = nullptr;
+            h_dspark_ctx_pos_ = nullptr;
+            h_dspark_prev_tok_ = nullptr;
+            h_dspark_pos0_ = nullptr;
+            for (int ti = 0; ti < 4; ++ti) d_dspark_taps_[ti] = nullptr;
+            moe_.reset();
+            d_scratch_bytes_ = 0;
+            scratch_cap_ = 0;
+            cublas_ = nullptr;
+        } else {
+            free_shared_scratch();
+            if (cublas_) {
+                cublasDestroy(static_cast<cublasHandle_t>(cublas_));
+                cublas_ = nullptr;
+            }
+        }
     }
     if (d_logit_bias_) cudaFree(d_logit_bias_);
     if (d_history_) cudaFree(d_history_);
@@ -50,7 +73,6 @@ InklingSession::~InklingSession() {
     full_k_.clear();
     full_v_.clear();
     if (d2h_ev_) cudaEventDestroy(static_cast<cudaEvent_t>(d2h_ev_));
-    if (!shared_owner_ && cublas_) cublasDestroy(static_cast<cublasHandle_t>(cublas_));
     if (stream_) cudaStreamDestroy(static_cast<cudaStream_t>(stream_));
 }
 

@@ -57,7 +57,11 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
     // (the sync below also orders this layer's writes of slot/src/bounds after the previous
     // layer's kernels that read them)
     if (grp_mapped) copy_i32(m.grp_dev, m.ids, T * K, m.cs);
-    else cudaMemcpyAsync(m.ids_host.data(), m.ids, (size_t) T * K * 4, cudaMemcpyDeviceToHost, m.cs);
+    else if (cudaMemcpyAsync(m.ids_host.data(), m.ids, (size_t) T * K * 4, cudaMemcpyDeviceToHost, m.cs) !=
+             cudaSuccess) {
+        err = "prefill: routing ids D2H failed";
+        return false;
+    }
     // CPU share (small chunks, experts with a host copy): the layer's activations go to the host on
     // their own stream while the routing is read
     if (!cpu_download()) return false;
@@ -65,7 +69,10 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
     // work), not the host: the watchdog's report says so (only its text changes)
     core::progress_at("reading the prompt (batched): waiting for the GPU (attention, router) at layer",
                       l, p0);
-    cudaStreamSynchronize(m.cs);
+    if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+        err = "prefill: routing stream sync failed";
+        return false;
+    }
     core::progress_at("reading the prompt (batched): layer", l, p0);
     if (guess_for == l + 1) {   // the guessed rows per expert of the next layer
         m.guess_rows.assign((size_t) m.g->n_expert, 0);
@@ -120,9 +127,12 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
     if (grp_mapped) {
         copy_i32(m.slot_dev, m.grp_dev + m.grp_tk, T * K, m.cs);
         copy_i32(m.src_dev, m.grp_dev + 2 * m.grp_tk, T * K, m.cs);
-    } else {
-        cudaMemcpyAsync(m.slot_dev, m.slot_host.data(), (size_t) T * K * 4, cudaMemcpyHostToDevice, m.cs);
-        cudaMemcpyAsync(m.src_dev, m.src_host.data(), (size_t) T * K * 4, cudaMemcpyHostToDevice, m.cs);
+    } else if (cudaMemcpyAsync(m.slot_dev, m.slot_host.data(), (size_t) T * K * 4, cudaMemcpyHostToDevice, m.cs) !=
+                   cudaSuccess ||
+               cudaMemcpyAsync(m.src_dev, m.src_host.data(), (size_t) T * K * 4, cudaMemcpyHostToDevice, m.cs) !=
+                   cudaSuccess) {
+        err = "prefill: routing slot/src H2D failed";
+        return false;
     }
     // the experts, in id order: resident ones from VRAM, the others through the staging ring
     for (int32_t e = 0; e < m.g->n_expert; ++e)

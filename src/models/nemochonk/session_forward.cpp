@@ -1677,7 +1677,8 @@ model::Result NemochonkSession::set_logit_bias(const float* bias) {
         return {model::Status::Error, "nemochonk: cudaMalloc failed for logit bias"};
     }
     if (cudaMemcpyAsync(d_bias_, bias, bytes, cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream_)) !=
-        cudaSuccess) {
+            cudaSuccess ||
+        cudaStreamSynchronize(static_cast<cudaStream_t>(stream_)) != cudaSuccess) {
         return {model::Status::Error, "nemochonk: logit bias upload failed"};
     }
     has_bias_ = true;

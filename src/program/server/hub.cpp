@@ -532,6 +532,22 @@ bool download_hub_model(const ModelReference& ref, const std::string& download_d
     const std::string rev = ref.revision.empty() ? "main" : ref.revision;
     const std::string token = hub_auth_token(ref.provider);
     const std::filesystem::path target_dir = std::filesystem::path(download_dir) / ref.repo_id;
+    auto url_encode_path = [](const std::string& s, bool encode_slash) {
+        std::string out;
+        out.reserve(s.size());
+        static const char* kHex = "0123456789ABCDEF";
+        for (unsigned char c : s) {
+            const bool safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                              c == '-' || c == '_' || c == '.' || c == '~' || (!encode_slash && c == '/');
+            if (safe) out.push_back(static_cast<char>(c));
+            else {
+                out.push_back('%');
+                out.push_back(kHex[(c >> 4) & 0xFu]);
+                out.push_back(kHex[c & 0xFu]);
+            }
+        }
+        return out;
+    };
 
     struct HubFile {
         std::string rel_path;
@@ -542,7 +558,7 @@ bool download_hub_model(const ModelReference& ref, const std::string& download_d
 
     if (ref.provider == HubProvider::HuggingFace) {
         const std::string api_url =
-            "https://huggingface.co/api/models/" + ref.repo_id + "/tree/" + rev + "?recursive=true";
+            "https://huggingface.co/api/models/" + ref.repo_id + "/tree/" + url_encode_path(rev, true) + "?recursive=true";
         if (!curl_get_json(api_url, token, api_body, err)) return false;
         moengine::Json tree;
         std::string jerr;
@@ -562,7 +578,8 @@ bool download_hub_model(const ModelReference& ref, const std::string& download_d
         }
     } else if (ref.provider == HubProvider::ModelScope) {
         const std::string api_url =
-            "https://modelscope.cn/api/v1/models/" + ref.repo_id + "/repo/files?Revision=" + rev + "&Recursive=True";
+            "https://modelscope.cn/api/v1/models/" + ref.repo_id + "/repo/files?Revision=" +
+            url_encode_path(rev, true) + "&Recursive=True";
         if (!curl_get_json(api_url, token, api_body, err)) return false;
         moengine::Json root;
         std::string jerr;
@@ -597,25 +614,18 @@ bool download_hub_model(const ModelReference& ref, const std::string& download_d
                         files.size(), ref.repo_id.c_str(), rev.c_str(),
                         hub_provider_name(ref.provider), target_dir.c_str());
 
-    auto url_encode_path = [](const std::string& s, bool encode_slash) {
-        std::string out;
-        out.reserve(s.size());
-        static const char* kHex = "0123456789ABCDEF";
-        for (unsigned char c : s) {
-            const bool safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-                              c == '-' || c == '_' || c == '.' || c == '~' || (!encode_slash && c == '/');
-            if (safe) out.push_back(static_cast<char>(c));
-            else {
-                out.push_back('%');
-                out.push_back(kHex[(c >> 4) & 0xFu]);
-                out.push_back(kHex[c & 0xFu]);
-            }
-        }
-        return out;
-    };
-    const std::filesystem::path base_dir = std::filesystem::weakly_canonical(target_dir);
+    std::error_code ec;
+    const std::filesystem::path base_dir = std::filesystem::weakly_canonical(target_dir, ec);
+    if (ec) {
+        err = "cannot resolve target directory '" + target_dir.string() + "': " + ec.message();
+        return false;
+    }
     for (const auto& f : files) {
-        const std::filesystem::path dst = std::filesystem::weakly_canonical(target_dir / f.rel_path);
+        const std::filesystem::path dst = std::filesystem::weakly_canonical(target_dir / f.rel_path, ec);
+        if (ec) {
+            err = "cannot resolve hub file path '" + f.rel_path + "': " + ec.message();
+            return false;
+        }
         const std::string base_s = base_dir.string();
         const std::string dst_s = dst.string();
         if (dst_s.size() <= base_s.size() || dst_s.compare(0, base_s.size(), base_s) != 0 ||
