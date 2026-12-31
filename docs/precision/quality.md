@@ -1,8 +1,9 @@
 # How quality is measured
 
 > **Current model inputs:** Hugging Face `.safetensors` checkpoint directories.
-> **Policy:** Core quality checks measure parity; they do not promise bitwise-identical output. Any lossy or accuracy-trading mode
-> belongs in a plugin, not in core flags.
+> **Policy:** Core quality checks measure parity (~0 KLD vs official checkpoints); they do not promise bitwise-identical output.
+> New lossy or accuracy-trading modes belong in plugins (`include/moengine/plugins/transform_plugin.hpp`), and any existing opt-in
+> quantized KV flags or format plugins are strictly off by default and loudly surfaced via startup warnings and `INFO lossy=`.
 
 MoEngine scores a model against a stored full-precision reference, through the decode path that generates tokens.
 

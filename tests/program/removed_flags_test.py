@@ -7,6 +7,7 @@ import sys
 CASES = [
     (["--route-tail-skip", "7", "--help"], "--route-tail-skip"),
     (["--route-prior", "1.5", "--help"], "--route-prior"),
+    (["--relaxed-drafting", "--help"], "--relaxed-drafting"),
     (["--dump-final-r", "/tmp/final.r", "--help"], "--dump-final-r"),
     (["--expert-profile-save-every", "10", "--help"], "--expert-profile-save-every"),
     (["--embed-host", "--help"], "--embed-host"),
