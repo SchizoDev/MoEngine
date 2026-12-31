@@ -52,6 +52,7 @@ struct On {
 
 bool is_native_fp32_layout(const moengine::kernels::NativeExpertLayout& L) {
     return (L.gu_type == 40 && L.up_type == 40 && L.d_type == 40) ||
+           (L.gu_type == 46 && L.up_type == 46 && L.d_type == 46) ||
            (L.gu_type == 47 && L.up_type == 47 && L.d_type == 47) ||
            (L.gu_type == 30 && L.up_type == 30 && L.d_type == 30);
 }

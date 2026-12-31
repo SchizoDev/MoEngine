@@ -25,6 +25,10 @@ void fp32_bf16_gu_rows_avx2(const uint8_t* blob, size_t gu_row, size_t up_off, i
                             const float* const* act, int nt, float* const* ff, int r0, int r1);
 void fp32_bf16_down_rows_avx2(const uint8_t* w, size_t row_bytes, int n, const float* const* act, int nt,
                               float* const* out, int r0, int r1);
+void fp32_mxfp8_gu_rows_avx2(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu,
+                             const float* const* act, int nt, float* const* ff, int r0, int r1);
+void fp32_mxfp8_down_rows_avx2(const uint8_t* w, size_t row_bytes, int n, const float* const* act, int nt,
+                               float* const* out, int r0, int r1);
 
 void fp32_nvfp4_gu_rows_avx512(const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg, float su,
                                const SwiGlu& glu, const float* const* act, int nt, float* const* ff, int r0, int r1);
@@ -38,5 +42,9 @@ void fp32_bf16_gu_rows_avx512(const uint8_t* blob, size_t gu_row, size_t up_off,
                               const float* const* act, int nt, float* const* ff, int r0, int r1);
 void fp32_bf16_down_rows_avx512(const uint8_t* w, size_t row_bytes, int n, const float* const* act, int nt,
                                 float* const* out, int r0, int r1);
+void fp32_mxfp8_gu_rows_avx512(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu,
+                               const float* const* act, int nt, float* const* ff, int r0, int r1);
+void fp32_mxfp8_down_rows_avx512(const uint8_t* w, size_t row_bytes, int n, const float* const* act, int nt,
+                                 float* const* out, int r0, int r1);
 
 }  // namespace moengine::kernels::cpu

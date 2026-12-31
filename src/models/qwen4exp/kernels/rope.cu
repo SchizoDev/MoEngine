@@ -130,7 +130,7 @@ void rope_neox_apply(const float* x, float* out, int64_t rows, int head_dim, int
         moengine::log::error("moengine", "rope_neox_apply launch: %s", cudaGetErrorString(e));
         std::exit(1);
     }
-    if (stream == nullptr) cudaDeviceSynchronize();
+    if (stream == nullptr) cudaDeviceSynchronize();  // sync-ok: synchronous null-stream test wrapper
 }
 
 }  // namespace moengine::kernels

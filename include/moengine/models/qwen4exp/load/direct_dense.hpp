@@ -24,7 +24,7 @@ enum class DirectTransform : uint8_t {
 };
 const char* direct_transform_name(DirectTransform t);
 
-enum class DirectForm : uint8_t { Auto = 0, BF16, F16, F32, Q8_0, Q6_K, FP8_B128, MXFP8 };
+enum class DirectForm : uint8_t { Auto = 0, BF16, F16, F32, FP8_B128, MXFP8 };
 const char* direct_form_name(DirectForm f);
 
 /// The GDN value head that takes the engine's head `j`, and the engine's table order to the checkpoint's.

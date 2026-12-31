@@ -296,6 +296,99 @@ void fp32_bf16_gu_rows_avx2(const uint8_t* blob, size_t gu_row, size_t up_off, i
 #endif
 }
 
+inline float ue8m0_to_f32_avx2(uint8_t e) noexcept {
+    if (e == 0xFFu) return 0.0f;
+    if (e == 0u) return std::ldexp(1.0f, -127);
+    const uint32_t bits = (uint32_t) e << 23;
+    float f = 0.0f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+inline void mxfp8_row_dots_avx2(const uint8_t* row, int n, const float* const* act, int m, float* out) noexcept {
+    constexpr int kMaxT = 8;
+    const int nb = n / 128;
+    __m256 acc[kMaxT];
+    for (int t = 0; t < m; ++t) acc[t] = _mm256_setzero_ps();
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = row + (size_t) b * 132;
+        const uint8_t* qs = blk + 4;
+        for (int sb = 0; sb < 4; ++sb) {
+            const __m256 vd = _mm256_set1_ps(ue8m0_to_f32_avx2(blk[sb]));
+            for (int j = 0; j < 4; ++j) {
+                const int g = sb * 4 + j;
+                const __m256 vw = _mm256_mul_ps(e4m3x8_to_ps_avx2(qs + g * 8), vd);
+                const int off = b * 128 + g * 8;
+                for (int t = 0; t < m; ++t) acc[t] = _mm256_fmadd_ps(vw, _mm256_loadu_ps(act[t] + off), acc[t]);
+            }
+        }
+    }
+    for (int t = 0; t < m; ++t) out[t] = hsum256(acc[t]);
+}
+
+inline void mxfp8_gu_row_dots_avx2(const uint8_t* grow, const uint8_t* urow, int n,
+                                   const float* const* act, int m, float* gov, float* uov) noexcept {
+    constexpr int kMaxT = 8;
+    const int nb = n / 128;
+    __m256 ga[kMaxT], ua[kMaxT];
+    for (int t = 0; t < m; ++t) { ga[t] = _mm256_setzero_ps(); ua[t] = _mm256_setzero_ps(); }
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* gb = grow + (size_t) b * 132;
+        const uint8_t* ub = urow + (size_t) b * 132;
+        for (int sb = 0; sb < 4; ++sb) {
+            const __m256 vgd = _mm256_set1_ps(ue8m0_to_f32_avx2(gb[sb]));
+            const __m256 vud = _mm256_set1_ps(ue8m0_to_f32_avx2(ub[sb]));
+            for (int j = 0; j < 4; ++j) {
+                const int g = sb * 4 + j;
+                const __m256 wg = _mm256_mul_ps(e4m3x8_to_ps_avx2(gb + 4 + g * 8), vgd);
+                const __m256 wu = _mm256_mul_ps(e4m3x8_to_ps_avx2(ub + 4 + g * 8), vud);
+                const int off = b * 128 + g * 8;
+                for (int t = 0; t < m; ++t) {
+                    const __m256 x = _mm256_loadu_ps(act[t] + off);
+                    ga[t] = _mm256_fmadd_ps(wg, x, ga[t]);
+                    ua[t] = _mm256_fmadd_ps(wu, x, ua[t]);
+                }
+            }
+        }
+    }
+    for (int t = 0; t < m; ++t) { gov[t] = hsum256(ga[t]); uov[t] = hsum256(ua[t]); }
+}
+
+void fp32_mxfp8_gu_rows_avx2(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu,
+                             const float* const* act, int nt, float* const* ff, int r0, int r1) {
+#if !defined(__aarch64__)
+    constexpr int kTok = 8;
+    for (int t0 = 0; t0 < nt; t0 += kTok) {
+        const int m = nt - t0 < kTok ? nt - t0 : kTok;
+        float gv[kTok], uv[kTok];
+        for (int r = r0; r < r1; ++r) {
+            mxfp8_gu_row_dots_avx2(blob + (size_t) r * gu_row, blob + up_off + (size_t) r * gu_row,
+                                   n, act + t0, m, gv, uv);
+            for (int t = 0; t < m; ++t) ff[t0 + t][r] = swiglu(glu, gv[t], uv[t]);
+        }
+    }
+#else
+    (void) blob; (void) gu_row; (void) up_off; (void) n; (void) glu; (void) act; (void) nt; (void) ff; (void) r0; (void) r1;
+#endif
+}
+
+void fp32_mxfp8_down_rows_avx2(const uint8_t* w, size_t row_bytes, int n, const float* const* act, int nt,
+                               float* const* out, int r0, int r1) {
+#if !defined(__aarch64__)
+    constexpr int kTok = 8;
+    for (int t0 = 0; t0 < nt; t0 += kTok) {
+        const int m = nt - t0 < kTok ? nt - t0 : kTok;
+        float dv[kTok];
+        for (int r = r0; r < r1; ++r) {
+            mxfp8_row_dots_avx2(w + (size_t) r * row_bytes, n, act + t0, m, dv);
+            for (int t = 0; t < m; ++t) out[t0 + t][r] = dv[t];
+        }
+    }
+#else
+    (void) w; (void) row_bytes; (void) n; (void) act; (void) nt; (void) out; (void) r0; (void) r1;
+#endif
+}
+
 void fp32_bf16_down_rows_avx2(const uint8_t* w, size_t row_bytes, int n, const float* const* act, int nt,
                               float* const* out, int r0, int r1) {
 #if !defined(__aarch64__)

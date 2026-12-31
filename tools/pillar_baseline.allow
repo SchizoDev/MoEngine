@@ -10,12 +10,7 @@ no-library-exit-abort src/models/qwen4exp/
 # C++ std::set_terminate crash handler (install_crash_handler) must terminate via std::abort()
 no-library-exit-abort src/platform/process.cpp
 
-# Offline quantization / unit-test helper libraries (unreachable on default direct .safetensors serving):
-# - quant_pack.cpp: q8_0_encode / nvfp4_quantize only invoked by offline pack tools / plugins / unit tests
-no-silent-onload-ptq src/safetensors/quant_pack.cpp
-
 # Legacy CPU ISA dispatch / thread-pool unreachable abort guards (only reached on fatal unsupported ISA / invariant violation)
-no-library-exit-abort src/kernels/cpu/native_expert.cpp
 no-library-exit-abort src/kernels/cpu/exl3_cpu.cpp
 no-library-exit-abort src/kernels/cpu/exl3_avx512.cpp
 no-library-exit-abort src/kernels/cpu/exl3_avx2.cpp
@@ -27,12 +22,6 @@ no-kernel-device-sync src/kernels/cuda/quantize_act.cu
 no-kernel-device-sync src/kernels/cuda/elementwise.cu
 no-kernel-device-sync src/kernels/cuda/bf16_gemv.cu
 no-kernel-device-sync src/kernels/cuda/sampler.cu
-
-# Per-model kernel sync backlog (pre-existing prior to expanding no-kernel-device-sync to src/models/*/kernels/)
-no-kernel-device-sync src/models/qwen4exp/kernels/
-
-# Pre-existing DirectForm::Q8_0/Q6_K enum handling in qwen4exp (tracked for Zero-Q Phase 3 excision)
-no-silent-onload-ptq src/models/qwen4exp/load/direct_dense.cpp
 
 # Pre-existing legacy q8_1 / dp4a / mmq backlog (ratcheting baseline for no-legacy-qquant-in-models; zero new leaks allowed)
 no-legacy-qquant-in-models src/models/qwen4exp/

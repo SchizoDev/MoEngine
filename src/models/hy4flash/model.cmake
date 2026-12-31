@@ -20,7 +20,7 @@ add_library(model_hy4flash STATIC
   src/models/hy4flash/pretok_hy4.cpp
   src/models/hy4flash/vision.cpp)
 target_include_directories(model_hy4flash PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
-target_link_libraries(model_hy4flash PUBLIC artifact model tokenizer engine_session hy4flash_kernels kernels kernels_cpu prefill_fp4 core moengine_safetensors vision_core vision_cuda ${_gpu_runtime_target} ${_gpu_blas_target})
+target_link_libraries(model_hy4flash PUBLIC artifact model tokenizer engine_session hy4flash_kernels kernels kernels_cpu_native prefill_fp4 core moengine_safetensors vision_core vision_cuda ${_gpu_runtime_target} ${_gpu_blas_target})
 
 if(BUILD_TESTING)
   add_executable(hy4flash_direct_test tests/models/hy4flash/hy4flash_direct_test.cpp

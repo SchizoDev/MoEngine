@@ -13,8 +13,8 @@ struct QuantTypeGeometry {
     size_t block_bytes = 0;
 };
 
-/// Display name of a GGUF/ggml tensor type id (the same strings the GGUF reader and ggml print).
-inline constexpr const char* ggml_type_name(uint32_t t) noexcept {
+/// Display name of a tensor type id.
+inline constexpr const char* quant_type_name(uint32_t t) noexcept {
     switch (t) {
     case 0:   return "F32";
     case 1:   return "F16";
@@ -75,6 +75,9 @@ inline constexpr const char* ggml_type_name(uint32_t t) noexcept {
     default:  return "?";
     }
 }
+
+/// Legacy alias for quant_type_name().
+inline constexpr const char* ggml_type_name(uint32_t t) noexcept { return quant_type_name(t); }
 
 /// Block geometry of a GGUF tensor type id (the same numbers as gguf_reader's block_geometry and ggml's type table).
 /// An unknown id gives {0, 0}.

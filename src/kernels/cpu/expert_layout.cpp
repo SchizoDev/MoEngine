@@ -1,10 +1,12 @@
 // src/kernels/cpu/expert_layout.cpp - the per-layer expert table.  See the header.
 #include "moengine/kernels/cpu/expert_layout.hpp"
+#include "moengine/kernels/cpu/legacy_cpu_hooks.hpp"
 #include "moengine/kernels/cpu/neon.hpp"
 #include "moengine/platform/cpu.hpp"
 
 #include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
 #include <cstring>
 #include <string>
 #include "moengine/platform/compiler.hpp"
@@ -140,21 +142,21 @@ std::string cpu_name() {
 
 void q2_rows_any(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt, float* const* out,
                  int r0, int r1) {
-    if constexpr (platform::kArm64) {
-        q2_0_gguf_rows_multi_neon(w, row_bytes, nblocks, a, nt, out, r0, r1);
+    const LegacyCpuHooks* h = legacy_cpu_hooks();
+    if (h != nullptr && h->q2_rows != nullptr) {
+        h->q2_rows(w, row_bytes, nblocks, a, nt, out, r0, r1);
         return;
     }
-    if (cpu_avx512_ok()) q2_0_gguf_rows_multi(w, row_bytes, nblocks, a, nt, out, r0, r1);
-    else q2_0_gguf_rows_multi_avx2(w, row_bytes, nblocks, a, nt, out, r0, r1);
+    throw std::runtime_error("legacy quantized CPU kernel requires MOENGINE_PLUGINS=gguf/basalt/exl3");
 }
 
 void act_quant_any(const float* x, int n, ActQ& a) {
-    if constexpr (platform::kArm64) {
-        act_quant_q8_1_neon(x, n, a);
+    const LegacyCpuHooks* h = legacy_cpu_hooks();
+    if (h != nullptr && h->act_quant != nullptr) {
+        h->act_quant(x, n, a);
         return;
     }
-    if (cpu_avx512_ok()) act_quant_q8_1(x, n, a);
-    else act_quant_q8_1_avx2(x, n, a);
+    throw std::runtime_error("legacy quantized CPU kernel requires MOENGINE_PLUGINS=gguf/basalt/exl3");
 }
 
 

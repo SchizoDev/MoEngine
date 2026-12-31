@@ -80,7 +80,7 @@ int model(Context& context) {
             moengine::log::info("moengine generate", "%s %s (largest blob %.2f MB), token embedding "
                                  "%s in mapped host memory (%.0f MiB, %.1f s), its first %lld rows in VRAM (%.1f MiB)",
                          o.model.c_str(), g.dense() ? "dense, no experts" : "experts", (double) moengine::kernels::cpu::expert_layout().max_blob / 1e6,
-                         moengine::core::ggml_type_name((uint32_t) native_embed.type()), (double) native_embed.bytes() / 1048576.0,
+                         moengine::core::quant_type_name((uint32_t) native_embed.type()), (double) native_embed.bytes() / 1048576.0,
                          std::chrono::duration<double>(std::chrono::steady_clock::now() - embed_t0).count(),
                          (long long) native_embed.hot_rows(), (double) native_embed.hot_bytes() / 1048576.0);
         else
