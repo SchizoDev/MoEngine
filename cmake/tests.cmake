@@ -1631,6 +1631,15 @@ if(BUILD_TESTING)
     set_tests_properties(mxfp8_cpu_rows_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
   endif()
 
+  # AVX-512 FP32-activation experts: frozen hashes, double reference, width invariance over all core formats
+  add_executable(fp32_act_avx512_parity tests/kernels/cpu/fp32_act_avx512_parity.cpp)
+  target_link_libraries(fp32_act_avx512_parity PRIVATE kernels_cpu)
+  moengine_cpu_test(NAME fp32_act_avx512_parity COMMAND fp32_act_avx512_parity)
+  set_tests_properties(fp32_act_avx512_parity PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx512")
+  if(MOENGINE_ARM64)
+    moengine_arm64_disable(fp32_act_avx512_parity)
+  endif()
+
   # MXFP4 experts x block_mxfp8 activations on AVX2+FMA against the scalar fallback and a double reference
   add_executable(mxfp4_mxfp8_avx2_test tests/kernels/cpu/mxfp4_mxfp8_avx2_test.cpp)
   target_link_libraries(mxfp4_mxfp8_avx2_test PRIVATE kernels_cpu)
