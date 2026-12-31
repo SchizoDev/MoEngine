@@ -200,7 +200,7 @@ void NemochonkSession::record_decode_batch_body(const model::BatchView& v) {
                 MoERouteViewDev rv{};
                 rv.router_logits = d_router_logits_;
                 rv.router_bias = bw.moe.router_biases;
-                rv.d_expert_table = d_tbl;
+                rv.d_expert_table = reinterpret_cast<const void* const*>(d_tbl);
                 rv.moe_idx = bw.spec.moe_idx;
                 rv.topk_ids = d_router_ids_;
                 rv.topk_weights = d_router_w_;

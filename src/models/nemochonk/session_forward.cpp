@@ -164,7 +164,7 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
                     MoERouteViewDev rv{};
                     rv.router_logits = d_router_logits_;
                     rv.router_bias = bw.moe.router_biases;
-                    rv.d_expert_table = model_.expert_cache().d_expert_table();
+                    rv.d_expert_table = reinterpret_cast<const void* const*>(model_.expert_cache().d_expert_table());
                     rv.moe_idx = bw.spec.moe_idx;
                     rv.topk_ids = d_router_ids_ + static_cast<size_t>(t0) * m.num_experts_per_tok;
                     rv.topk_weights = d_router_w_ + static_cast<size_t>(t0) * m.num_experts_per_tok;
@@ -818,7 +818,7 @@ void NemochonkSession::record_decode_doorbell_body(int T, bool save_gdp_snaps, b
                 MoERouteViewDev rv{};
                 rv.router_logits = d_router_logits_;
                 rv.router_bias = bw.moe.router_biases;
-                rv.d_expert_table = d_tbl;
+                rv.d_expert_table = reinterpret_cast<const void* const*>(d_tbl);
                 rv.moe_idx = bw.spec.moe_idx;
                 rv.topk_ids = d_router_ids_;
                 rv.topk_weights = d_router_w_;

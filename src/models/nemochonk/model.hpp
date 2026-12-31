@@ -4,6 +4,7 @@
 #include "moengine/core/elastic_expert_cache.hpp"
 #include "moengine/core/loader.hpp"
 #include "moengine/core/model_file.hpp"
+#include "models/nemochonk/kernels/nemochonk_kernels.hpp"
 #include "moengine/model/adapter.hpp"
 #include "moengine/plugins/gpu_dispatch.hpp"
 #include "moengine/model/batch_driver.hpp"
