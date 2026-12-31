@@ -641,13 +641,15 @@ int main(int argc, char** argv) {
         if (l < 0 || l >= 64 || fmt[l].first < 0) { std::printf("layer %d: no experts\n", l); ++g_fail; continue; }
         const int gt = fmt[l].first, dt = fmt[l].second;
         const auto L = K::native_expert_layout(gt, dt, H, FF);
-        // the peer and VRAM kernels: one expert width; CUDA0's tail (route, grouped, combine, staged): any the grouped
-        // kernels take
-        const bool peer_ok = K::dec_moe_formats_ok(gt, dt, H, FF), tail_ok = K::dec_moe_formats_ok(gt, dt, H, FF, -1, false);
+        // the peer and VRAM kernels: q8_1 640-wide experts; float-row layers (NVFP4) bypass q8_1 peer/vram kernels in
+        // dec_moe_host.cuh and run directly on FP32 native_expert_grouped
+        const bool fp32_layer = (gt == GGML_TYPE_NVFP4 && dt == GGML_TYPE_NVFP4);
+        const bool peer_ok = !fp32_layer && K::dec_moe_formats_ok(gt, dt, H, FF);
+        const bool tail_ok = K::dec_moe_formats_ok(gt, dt, H, FF, -1, false);
         std::printf("layer %d: gate/up type %d, down type %d, %lld wide, %lld-wide experts, %.2f MB per expert, formats %s\n",
                     l, gt, dt, (long long) H, (long long) FF, L.bytes / 1e6,
-                    peer_ok ? "covered" : tail_ok ? "covered on CUDA0 (no peer kernel)" : "NOT COVERED");
-        if (!tail_ok || (!a3b && !peer_ok)) { ++g_fail; continue; }
+                    peer_ok ? "covered" : tail_ok ? "covered on CUDA0 (no q8_1 peer/vram kernel)" : "NOT COVERED");
+        if (!tail_ok || (!a3b && !fp32_layer && !peer_ok)) { ++g_fail; continue; }
         // NX distinct experts' blobs; expert id e uses blob e % NX
         constexpr int NX = 48;
         std::vector<uint8_t> blobs = nvfp4 ? nvfp4_blobs(L, NX, rng) : kq ? kq_blobs(L, NX, rng)
