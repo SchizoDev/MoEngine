@@ -590,7 +590,9 @@ model::Result Hy4Session::prefill_chunk(const model::PrefillRequest& r) {
         if (r.progress) r.progress(done);
     }
     if (!r.more) {
-        cudaStreamSynchronize(static_cast<cudaStream_t>(stream_));
+        if (cudaStreamSynchronize(static_cast<cudaStream_t>(stream_)) != cudaSuccess) {
+            return {model::Status::Error, "hy4flash: prefill stream sync failed"};
+        }
         shrink_swa_ring_to_base(r.pos + done, /*preserve_live=*/true);
         shrink_shared_scratch_to_base();
     }
@@ -823,8 +825,12 @@ bool Hy4Session::batch_forward(const model::BatchView& v, std::string& err) {
         const model::DecodeRequest& r = v.reqs[i];
         const float* seg_logits = d_logits_ + static_cast<size_t>(row_off) * m.vocab_size;
         if (r.logits != nullptr) {
-            cudaMemcpyAsync(r.logits, seg_logits + static_cast<size_t>(r.n_tokens - 1) * m.vocab_size,
-                            static_cast<size_t>(m.vocab_size) * sizeof(float), cudaMemcpyDeviceToHost, cu);
+            if (cudaMemcpyAsync(r.logits, seg_logits + static_cast<size_t>(r.n_tokens - 1) * m.vocab_size,
+                                static_cast<size_t>(m.vocab_size) * sizeof(float), cudaMemcpyDeviceToHost, cu) !=
+                cudaSuccess) {
+                err = "hy4flash: batch logits D2H failed";
+                return false;
+            }
         }
         moengine::kernels::SamplerParams sp;
         if (r.sampling != nullptr) sp = *r.sampling;
@@ -860,8 +866,11 @@ bool Hy4Session::batch_forward(const model::BatchView& v, std::string& err) {
                 }
                 history_cap_ = need;
             }
-            cudaMemcpyAsync(d_history_, r.history, static_cast<size_t>(need) * sizeof(int32_t),
-                            cudaMemcpyHostToDevice, cu);
+            if (cudaMemcpyAsync(d_history_, r.history, static_cast<size_t>(need) * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, cu) != cudaSuccess) {
+                err = "hy4flash: batch history H2D failed";
+                return false;
+            }
             hist_dev = d_history_;
             hist_len = r.history_len;
         }
@@ -869,9 +878,12 @@ bool Hy4Session::batch_forward(const model::BatchView& v, std::string& err) {
                                          sp, d_sample_out_ + row_off, cu);
         row_off += r.n_tokens;
     }
-    cudaMemcpyAsync(batch_drawn_.data(), d_sample_out_, static_cast<size_t>(v.w.rows) * sizeof(int32_t),
-                    cudaMemcpyDeviceToHost, cu);
-    cudaStreamSynchronize(cu);
+    if (cudaMemcpyAsync(batch_drawn_.data(), d_sample_out_, static_cast<size_t>(v.w.rows) * sizeof(int32_t),
+                        cudaMemcpyDeviceToHost, cu) != cudaSuccess ||
+        cudaStreamSynchronize(cu) != cudaSuccess) {
+        err = "hy4flash: batch sample_out D2H/sync failed";
+        return false;
+    }
     return true;
 }
 

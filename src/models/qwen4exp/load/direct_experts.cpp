@@ -265,7 +265,7 @@ bool build_direct_experts(const SafetensorsSource& src, const DirectMeta& meta, 
                     role.rows = r == 2 ? meta.hidden : meta.moe_ff;
                     role.cols = r == 2 ? meta.moe_ff : meta.hidden;
                     role.fused_expert = e;
-                    role.fused_elem_offset = r == 1 ? (uint64_t) (meta.moe_ff * meta.hidden) : 0;
+                    role.fused_elem_offset = r == 1 ? (uint64_t) meta.moe_ff * (uint64_t) meta.hidden : 0;
                     role.kind = Role::Kind::Float;
                     bf16 = true;
                 } else {
