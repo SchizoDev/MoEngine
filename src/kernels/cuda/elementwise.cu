@@ -1,6 +1,5 @@
 // src/kernels/cuda/elementwise.cu - the glue kernels.  See the header for why each exists.
 #include "moengine/kernels/elementwise.hpp"
-#include "moengine/kernels/dp4a.hpp"
 #include "moengine/kernels/doorbell.cuh"
 
 #include "moengine/kernels/bf16_bits.hpp"
