@@ -81,3 +81,13 @@ If measured speed is below target (or regresses decode/swarm throughput):
    - CUDA graph capture failures silently falling back to eager every step, or `SerialPolicy` collapsing batches to 1 slot.
    - Static KV over-allocation starving `ExpertVramCache` and triggering a PCIe cliff.
 3. **Fix the #1 `ms/tok` offender and re-run paired ABBA.** Do not open a PR claiming "done" below target unless an `nsys` / timing breakdown proves the remaining gap is a hard hardware limit (and document the exact bottleneck in the PR).
+
+## Opt-In `basalt_speed` Transform Plugin Targets (`Lossy / approximate`)
+
+When explicitly enabled via `--transform basalt_speed` (never on by default; paired ABBA + KLD delta reported in `effect_summary`):
+
+- **NemoChonk Nano 95B-A7B (RTX 5090 Laptop 24 GiB @ 150–175 W, hybrid GDDR7 + DDR5-5600 offload):**
+  - `c1` decode (`--spec 3..4` + `route_prior` / `relaxed_drafting`): **≥ 90–110 tok/s** (cutting DDR5 CPU expert misses)
+  - `c8–c12` concurrent swarm: **≥ 250–300 tok/s**
+  - `c16` concurrent short: **≥ 450–500+ tok/s**
+- **Muse Glimmer 1.5 30B NVFP4 (`T > 16` compute-bound W4A4 prefill override):** target ~1.5× 16K prefill speedup vs faithful BF16 activation path.

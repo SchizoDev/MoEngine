@@ -3,8 +3,11 @@ The notices below apply only to the listed third-party components and remain und
 
 MoEngine (MixtureOfEngines) includes or is derived from the following projects.
 
-Basalt routing profile data: `data/profiles/hy4flash-42x512.prof` is copied from upstream Basalt
-(https://github.com/jesdga95/basalt, commit c5a1ae41, MIT License below) as a startup expert-placement hint.
+Basalt routing profile data and opt-in speed transform concepts: `data/profiles/hy4flash-42x512.prof`
+is copied from upstream Basalt (https://github.com/jesdga95/basalt, commit c5a1ae41, MIT License below)
+as a startup expert-placement hint; opt-in `plugins/basalt_speed/` (route_prior, route_tail_skip,
+relaxed_drafting, prefill overrides, and optional lossy KV packs) adapts algorithms inspired by Basalt
+(commit c5a1ae41) behind MoEngine's MITNC-1.0 TransformPluginVTable v2 glue.
 
 ================================================================================
 Basalt (https://github.com/jesdga95/basalt)
