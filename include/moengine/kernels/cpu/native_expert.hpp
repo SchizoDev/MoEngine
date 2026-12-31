@@ -15,9 +15,9 @@
 
 namespace moengine::kernels::cpu {
 
-/// Bytes of the largest activation any native layer uses (up to 4096 FP32 floats = 16384 B for FP32-activation
-/// NVFP4/FP8_B128; 5120 Q8_K values = 5840 B). An EXL3 layer with wider n_embd sizes per-token rows with `native_act_stride()`.
-inline constexpr size_t kNativeActBytes = 16384;
+/// Bytes of the largest activation any native layer uses (up to 5120 FP32 floats = 20480 B for FP32-activation
+/// NVFP4/FP8_B128/BF16; 5120 Q8_K values = 5840 B). An EXL3 layer with wider n_embd sizes per-token rows with `native_act_stride()`.
+inline constexpr size_t kNativeActBytes = 20480;
 /// The widest expert intermediate a native layer may have (the float buffers between gate/up and down).
 inline constexpr int kNativeMaxFF = 2304;
 /// Bytes of the largest down activation (2304 floats = 9216 B for FP32-activation NVFP4/FP8_B128).

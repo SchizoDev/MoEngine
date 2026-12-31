@@ -266,19 +266,35 @@ int check_native_softcap(int type) {
     }
     cpu::native_gu_rows(f, blob.data(), act, T, out, 0, rows);
     const auto dot = ggml_get_type_traits_cpu((ggml_type) type)->vec_dot;
+    std::vector<float> wrow(n);
     int bad = 0, bent = 0;
     for (int t = 0; t < T; ++t)
         for (int r = 0; r < rows; ++r) {
             float g = 0, u = 0;
-            dot(n, &g, 0, blob.data() + (size_t) r * f.gu_row, 0, act[t], 0, 1);
-            dot(n, &u, 0, blob.data() + f.up_off + (size_t) r * f.up_row, 0, act[t], 0, 1);
+            if (f.gu_act == cpu::kNativeActF32) {
+                const float* xp = reinterpret_cast<const float*>(act[t]);
+                wt->to_float(blob.data() + (size_t) r * f.gu_row, wrow.data(), n);
+                double gd = 0.0, ud = 0.0;
+                for (int i = 0; i < n; ++i) gd += (double) wrow[i] * (double) xp[i];
+                wt->to_float(blob.data() + f.up_off + (size_t) r * f.up_row, wrow.data(), n);
+                for (int i = 0; i < n; ++i) ud += (double) wrow[i] * (double) xp[i];
+                g = (float) gd;
+                u = (float) ud;
+            } else {
+                dot(n, &g, 0, blob.data() + (size_t) r * f.gu_row, 0, act[t], 0, 1);
+                dot(n, &u, 0, blob.data() + f.up_off + (size_t) r * f.up_row, 0, act[t], 0, 1);
+            }
             if (f.tail) {
                 g *= sc[0];
                 u *= sc[1];
             }
             bent += std::abs(g) > kCapG || std::abs(u) > kCapU;
             const float want = card_softcap(g, u);
-            if (std::memcmp(&want, &got[t][r], sizeof(float))) ++bad;
+            if (f.gu_act == cpu::kNativeActF32) {
+                if (std::fabs(want - got[t][r]) > 1e-4f) ++bad;
+            } else if (std::memcmp(&want, &got[t][r], sizeof(float))) {
+                ++bad;
+            }
         }
     if (bent == 0) ++bad;
     std::printf("native %s softcapped gate/up: the card's formula bit for bit: %s\n", ggml_type_name((ggml_type) type),

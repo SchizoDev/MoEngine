@@ -202,7 +202,10 @@ void cpu_pair(int gu, int d, std::mt19937& rng) {
     // the dequantized Q8_K activation (4-byte scale, 256 int8 values, 16 int16 sums per block)
     auto act_deq = [&](int t) {
         std::vector<double> o(H);
-        if (f.gu_act == GGML_TYPE_Q8_K) {
+        if (f.gu_act == kc::kNativeActF32) {
+            const float* fp = reinterpret_cast<const float*>(act[t].data());
+            for (int i = 0; i < H; ++i) o[i] = (double) fp[i];
+        } else if (f.gu_act == GGML_TYPE_Q8_K) {
             for (int b = 0; b < H / 256; ++b) {
                 const uint8_t* p = act[t].data() + (size_t) b * 292;
                 float dd;
@@ -224,8 +227,8 @@ void cpu_pair(int gu, int d, std::mt19937& rng) {
     std::vector<float*> ffp(NT), op(NT);
     for (int t = 0; t < NT; ++t) { ffp[t] = ff[t].data(); op[t] = out[t].data(); }
     kc::native_gu_rows(f, e.blob.data(), ap.data(), NT, ffp.data(), 0, FF);
-    bool same_ggml = true;   // gate/up rows and the down rows bit for bit what the ggml dot gives
-    {
+    bool same_ggml = true;   // gate/up rows and the down rows bit for bit what the ggml dot gives (q8_0/q8_K paths)
+    if (f.gu_act != kc::kNativeActF32) {
         const auto dot = ggml_get_type_traits_cpu((ggml_type) gu)->vec_dot;
         for (int t = 0; t < NT; ++t)
             for (int r = 0; r < FF; r += 7) {
@@ -249,7 +252,7 @@ void cpu_pair(int gu, int d, std::mt19937& rng) {
         hp[t] = hq[t].data();
     }
     kc::native_down_rows(f, e.blob.data(), hp.data(), NT, op.data(), 0, H);
-    {
+    if (f.d_act != kc::kNativeActF32) {
         const auto dot = ggml_get_type_traits_cpu((ggml_type) d)->vec_dot;
         for (int t = 0; t < NT; ++t)
             for (int r = 0; r < H; r += 11) {
@@ -487,12 +490,14 @@ void gpu_pair(int gu, int d, bool bench, cudaStream_t s) {
         const size_t sb = kg::native_expert_scratch_bytes(n, FF);
         auto* scr = dalloc<uint8_t>(sb);
         auto* dout = dalloc<float>((size_t) n * H);
+        const bool fp32_act = (gu == GGML_TYPE_NVFP4 && d == GGML_TYPE_NVFP4);
+        const void* act_in = fp32_act ? (const void*) dx : (const void*) xq;
         if (mode == 1)
-            kg::native_expert_grouped_clamped(L, kLimit, dptr, dstart, dng, ddst, dtok, ng, n, xq, scr, dout, s);
+            kg::native_expert_grouped_clamped(L, kLimit, dptr, dstart, dng, ddst, dtok, ng, n, act_in, scr, dout, s);
         else if (mode == 2)
-            kg::native_expert_grouped(kg::native_expert_layout(gu, d, H, FF, kLimit), dptr, dstart, dng, ddst, dtok, ng, n, xq, scr, dout, s);
+            kg::native_expert_grouped(kg::native_expert_layout(gu, d, H, FF, kLimit), dptr, dstart, dng, ddst, dtok, ng, n, act_in, scr, dout, s);
         else
-            kg::native_expert_grouped(L, dptr, dstart, dng, ddst, dtok, ng, n, xq, scr, dout, s);
+            kg::native_expert_grouped(L, dptr, dstart, dng, ddst, dtok, ng, n, act_in, scr, dout, s);
         ck(cudaStreamSynchronize(s), "sync");
         out_rows = down(dout, (size_t) n * H);
         cudaFree(dptr); cudaFree(dstart); cudaFree(dng); cudaFree(ddst); cudaFree(dtok); cudaFree(scr); cudaFree(dout);
@@ -519,7 +524,13 @@ void gpu_pair(int gu, int d, bool bench, cudaStream_t s) {
     Err e;
     double worst_rms = 0;
     for (int i = 0; i < (int) win.tok.size(); ++i) {
-        const auto xh = q81_deq(xqh, win.tok[i]);
+        std::vector<double> xh;
+        if (gu == GGML_TYPE_NVFP4 && d == GGML_TYPE_NVFP4) {
+            xh.resize(H);
+            for (int j = 0; j < H; ++j) xh[j] = (double) x[(size_t) win.tok[i] * H + j];
+        } else {
+            xh = q81_deq(xqh, win.tok[i]);
+        }
         const auto& E = ex[win.exp[i]];
         const auto ref = ref_expert(E.wg, E.wu, E.wd, xh, nullptr);
         Err one;

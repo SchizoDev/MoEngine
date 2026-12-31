@@ -403,8 +403,12 @@ struct Grouped {
     }
     void run(bool old, cudaStream_t s) {
         k::iq_set_old_kernels(old);
-        k::quantize_q8_1_rows(dx, n_tok, L.n_embd, dxq, s);
-        k::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, cap_groups, cap_ent, dxq, dscr, dout, s);
+        const bool fp32_act = (L.gu_type == 40 && L.up_type == 40 && L.d_type == 40) ||
+                              (L.gu_type == 47 && L.up_type == 47 && L.d_type == 47) ||
+                              (L.gu_type == 30 && L.up_type == 30 && L.d_type == 30);
+        if (!fp32_act) k::quantize_q8_1_rows(dx, n_tok, L.n_embd, dxq, s);
+        k::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, cap_groups, cap_ent,
+                                 fp32_act ? (const void*) dx : (const void*) dxq, dscr, dout, s);
         k::iq_set_old_kernels(false);
     }
     std::vector<float> result(bool old, cudaStream_t s) {
