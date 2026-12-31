@@ -323,59 +323,6 @@ void encode_bf16(const float* x, int64_t n, uint8_t* out) {
     }
 }
 
-// ggml block_q6_K: per 16-value group the signed-max starting grid, the least-squares scale in f64, 8-bit group scales
-// against one fp16 super-scale, then the values re-rounded against the scales as stored.
-void q6_k_block(const float* x, uint8_t* out) {
-    float scale[16];
-    for (int g = 0; g < 16; ++g) {
-        const float* v = x + g * 16;
-        float mx = v[0];
-        for (int k = 1; k < 16; ++k)
-            if (std::fabs(v[k]) > std::fabs(mx)) mx = v[k];
-        const double start = mx != 0.0f ? -32.0 / (double) mx : 0.0;
-        double l[16];
-        for (int k = 0; k < 16; ++k) {
-            const double q = std::nearbyint((double) v[k] * start);
-            l[k] = q < -32.0 ? -32.0 : q > 31.0 ? 31.0 : q;
-        }
-        double den = 0.0, num = 0.0;
-        for (int k = 0; k < 16; ++k) {
-            den += l[k] * l[k];
-            num += (double) v[k] * l[k];
-        }
-        scale[g] = den > 0.0 ? (float) (num / den) : 0.0f;
-    }
-    float smax = scale[0];
-    for (int g = 1; g < 16; ++g)
-        if (std::fabs(scale[g]) > std::fabs(smax)) smax = scale[g];
-    const float d = smax / 127.0f;
-    const uint16_t d16 = f32_to_f16(d);
-    const float d32 = kernels::f32_from_f16(d16);
-    int8_t sc[16];
-    for (int g = 0; g < 16; ++g) {
-        const double q = d != 0.0f ? std::nearbyint((double) scale[g] / (double) d) : 0.0;
-        sc[g] = (int8_t) (q < -128.0 ? -128.0 : q > 127.0 ? 127.0 : q);
-    }
-    int q[256];
-    for (int g = 0; g < 16; ++g) {
-        const double eff = (double) d32 * (double) sc[g];
-        for (int k = 0; k < 16; ++k) {
-            const double v = eff != 0.0 ? std::nearbyint((double) x[g * 16 + k] / eff) : 0.0;
-            q[g * 16 + k] = (int) (v < -32.0 ? -32.0 : v > 31.0 ? 31.0 : v) + 32;
-        }
-    }
-    for (int h = 0; h < 2; ++h)
-        for (int m = 0; m < 32; ++m) {
-            const int b = h * 128 + m, i0 = b, i1 = b + 32, i2 = b + 64, i3 = b + 96;
-            out[h * 64 + m] = (uint8_t) ((q[i0] & 15) | ((q[i2] & 15) << 4));
-            out[h * 64 + 32 + m] = (uint8_t) ((q[i1] & 15) | ((q[i3] & 15) << 4));
-            out[128 + h * 32 + m] = (uint8_t) (((q[i0] >> 4) & 3) | (((q[i1] >> 4) & 3) << 2) |
-                                               (((q[i2] >> 4) & 3) << 4) | (((q[i3] >> 4) & 3) << 6));
-        }
-    for (int g = 0; g < 16; ++g) ((int8_t*) (out + 192))[g] = sc[g];
-    std::memcpy(out + 208, &d16, 2);
-}
-
 }  // namespace
 
 const char* direct_transform_name(DirectTransform t) {
@@ -424,10 +371,6 @@ void apply_norm_plus_one(float* x, int64_t n) {
 
 void apply_neg_exp(const float* in, float* out, int64_t n) {
     for (int64_t i = 0; i < n; ++i) out[i] = (float) (-std::exp((double) in[i]));
-}
-
-void encode_q6_k(const float* x, int64_t n, uint8_t* out) {
-    for (int64_t b = 0; b < n / kQ6KBlock; ++b) q6_k_block(x + b * kQ6KBlock, out + (uint64_t) b * kQ6KBytes);
 }
 
 uint64_t direct_form_bytes(DirectForm f, int64_t n) {

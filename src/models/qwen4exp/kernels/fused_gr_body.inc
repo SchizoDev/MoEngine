@@ -19,7 +19,7 @@ __device__ __forceinline__ float warp_sum(float v) {
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
 }
-__device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + __expf(-x)); }
+__device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + expf(-x)); }
 
 // 8 bf16 packed in a uint4 against 8 floats.
 __device__ __forceinline__ float dot8(const uint4 w, const float* x) {
@@ -87,7 +87,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_kernel(FusedGrArgs a) {
         a.inject_out[row] = acc;
     } else {
         const float x = acc / (float) HC;
-        a.lo[row] = x / (1.0f + __expf(-x));
+        a.lo[row] = x / (1.0f + expf(-x));
     }
 }
 
@@ -233,7 +233,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_multi_kernel(GrMulti m) {
             m.a[k].inject_out[row] = s[k];
         } else {
             const float x = s[k] / (float) HC;
-            m.a[k].lo[row] = x / (1.0f + __expf(-x));
+            m.a[k].lo[row] = x / (1.0f + expf(-x));
         }
     }
 }
@@ -466,7 +466,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_staged_kernel(GrMulti m) {
             m.a[k].inject_out[row] = s[k];
         } else {
             const float x = s[k] / (float) HC;
-            m.a[k].lo[row] = x / (1.0f + __expf(-x));
+            m.a[k].lo[row] = x / (1.0f + expf(-x));
         }
     }
 }
@@ -540,7 +540,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_staged_deep_kernel(GrMulti m)
             m.a[k].inject_out[row] = s[k];
         } else {
             const float x = s[k] / (float) HC;
-            m.a[k].lo[row] = x / (1.0f + __expf(-x));
+            m.a[k].lo[row] = x / (1.0f + expf(-x));
         }
     }
 }

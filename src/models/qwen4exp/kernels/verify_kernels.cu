@@ -53,7 +53,7 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_multi_kernel(const float* __res
     }
     const float v0 = win[0], v1 = win[1], v2 = win[2], x = qkv[(size_t) t * C + c];
     float sum = v0 * w[c * 4] + v1 * w[c * 4 + 1] + v2 * w[c * 4 + 2] + x * w[c * 4 + 3];
-    float y = sum / (1.0f + __expf(-sum));
+    float y = sum / (1.0f + expf(-sum));
     if ((int) blockIdx.x < qk_heads) {
         float sq = y * y;
         for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
@@ -83,7 +83,7 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_seg_kernel(const SegRow* __rest
     }
     const float v0 = win[0], v1 = win[1], v2 = win[2], x = qkv[(size_t) t * C + c];
     float sum = v0 * w[c * 4] + v1 * w[c * 4 + 1] + v2 * w[c * 4 + 2] + x * w[c * 4 + 3];
-    float y = sum / (1.0f + __expf(-sum));
+    float y = sum / (1.0f + expf(-sum));
     if ((int) blockIdx.x < qk_heads) {
         float sq = y * y;
         for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
@@ -135,10 +135,10 @@ __global__ void __launch_bounds__(64) gdn_ab_multi_kernel(const float* __restric
         for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
         if (lane != 0) continue;
         if (is_beta) {
-            beta[(size_t) t * h_v + r] = 1.0f / (1.0f + __expf(-a));
+            beta[(size_t) t * h_v + r] = 1.0f / (1.0f + expf(-a));
         } else {
             const float v = a + dt[r];
-            const float sp = v > 20.0f ? v : log1pf(__expf(v));
+            const float sp = v > 20.0f ? v : log1pf(expf(v));
             gate[(size_t) t * h_v + r] = sp * ssm_a[r];
         }
     }
@@ -190,10 +190,10 @@ __global__ void __launch_bounds__(64) gdn_ab_multi_unrolled_kernel(const float* 
         for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
         if (lane != 0) continue;
         if (is_beta) {
-            beta[(size_t) t * h_v + r] = 1.0f / (1.0f + __expf(-a));
+            beta[(size_t) t * h_v + r] = 1.0f / (1.0f + expf(-a));
         } else {
             const float v = a + dt[r];
-            const float sp = v > 20.0f ? v : log1pf(__expf(v));
+            const float sp = v > 20.0f ? v : log1pf(expf(v));
             gate[(size_t) t * h_v + r] = sp * ssm_a[r];
         }
     }
@@ -225,7 +225,7 @@ __device__ __forceinline__ void gdn_step_commit_block(float* __restrict__ state,
         __syncthreads();
         sk[tid] = ht[qk + qh * S + tid];
         __syncthreads();
-        const float g = __expf(gate[(size_t) t * h_v + head]);
+        const float g = expf(gate[(size_t) t * h_v + head]);
         float kv = 0.0f;
 #pragma unroll
         for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
@@ -521,7 +521,7 @@ __device__ __forceinline__ void gdn_step_norm_body(float* __restrict__ state, co
             if (need_out) sq[tid] = ht[qh * S + tid];
         }
         __syncthreads();
-        const float g = __expf(gate[(size_t) t * h_v + head]);
+        const float g = expf(gate[(size_t) t * h_v + head]);
         float kv = 0.0f;
 #pragma unroll
         for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
@@ -555,7 +555,7 @@ __device__ __forceinline__ void gdn_step_norm_body(float* __restrict__ state, co
             const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
             const float scale = rsqrtf(ss / (float) S + eps);
             const float zz = z[(size_t) t * value_dim + head * S + col];
-            y[(size_t) t * value_dim + head * S + col] = oc * scale * gamma[col] * (SILU ? zz / (1.0f + __expf(-zz)) : 1.0f / (1.0f + __expf(-zz)));
+            y[(size_t) t * value_dim + head * S + col] = oc * scale * gamma[col] * (SILU ? zz / (1.0f + expf(-zz)) : 1.0f / (1.0f + expf(-zz)));
         }
     }
     if (write && n > 0) {
@@ -704,7 +704,7 @@ __global__ void row_top_prob_kernel(const float* __restrict__ logits, int n_voca
     const float* l = logits + (size_t) t * n_vocab;
     const float m = l[ids[t]];
     float s = 0.0f;
-    for (int i = threadIdx.x; i < n_vocab; i += blockDim.x) s += __expf(l[i] - m);
+    for (int i = threadIdx.x; i < n_vocab; i += blockDim.x) s += expf(l[i] - m);
     for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
     if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = s;
     __syncthreads();

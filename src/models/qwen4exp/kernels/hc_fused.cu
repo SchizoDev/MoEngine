@@ -89,11 +89,9 @@ __device__ __forceinline__ void hc_q8_1_store(float xi, HcQ81* __restrict__ y, i
     if (lane == 0) y[ib].ds = q8_1_ds(d, sum);
 }
 
-// native_quantize_q8_1's arithmetic (its file is built with --use_fast_math: approximate flush-to-zero divisions)
+// IEEE division (replaces legacy --use_fast_math div.approx.ftz.f32)
 __device__ __forceinline__ float div_approx_ftz(float a, float b) {
-    float r;
-    asm("div.approx.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
-    return r;
+    return a / b;
 }
 __device__ __forceinline__ void hc_q8_1_store_native(float xi, HcQ81* __restrict__ y, int ib, int lane) {
     float amax = fabsf(xi), sum = xi;
@@ -324,17 +322,10 @@ __device__ __forceinline__ float max_ftz(float a, float b) {
     asm("max.ftz.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b));
     return d;
 }
-__device__ __forceinline__ float ex2_ftz(float a) {
-    float d;
-    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(d) : "f"(a));
-    return d;
-}
 __device__ __forceinline__ float rcp_ftz(float a) {
-    float d;
-    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(d) : "f"(a));
-    return d;
+    return 1.0f / a;
 }
-__device__ __forceinline__ float expf_fast(float x) { return ex2_ftz(mul_ftz(x, 1.4426950216293335f)); }
+__device__ __forceinline__ float expf_fast(float x) { return expf(x); }
 __device__ __forceinline__ float warp_sum_ftz(float v) {
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v = add_ftz(v, __shfl_xor_sync(0xffffffffu, v, o, 32));
@@ -369,7 +360,7 @@ __device__ __forceinline__ float warp_sum16(float (&v)[16], int lane) {
     return v[0] + __shfl_xor_sync(0xffffffffu, v[0], 1);
 }
 
-__device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + __expf(-x)); }
+__device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + expf(-x)); }
 // 8-bit weights: int8 with one f16 scale per G8 consecutive values of a row
 constexpr int G8 = 32;
 __device__ __forceinline__ float h2f(uint16_t h) { return __half2float(__ushort_as_half(h)); }
@@ -569,7 +560,7 @@ __device__ void cn_lo(const HcFusedArgs& a, const float* cnp, const float* cns, 
 #pragma unroll
         for (int c = 0; c < HC; ++c) v = fmaf(rs_s[k * HC + c], p[i][2 * c] + p[i][2 * c + 1], v);
         const float x = v / (float) HC;
-        const float l = x / (1.0f + __expf(-x));
+        const float l = x / (1.0f + expf(-x));
         lo_s[k * ls + row] = l;
         if (out) a.lo[idx] = l;
     }
@@ -840,7 +831,7 @@ __device__ void hc_router_rows(const HcFusedArgs& a, const uint16_t* wsm, int e0
                     a.logits[(size_t) (k0 + q) * NE + e0 + e] = sum;
                     st_tagged(lg64 + (size_t) (k0 + q) * NE + e0 + e, sum, tag);
                 } else if ((lane & 1) == 0 && m < NV && e == ne && sh && k0 + q < T) {
-                    a.gate_sh[k0 + q] = __fdividef(1.0f, 1.0f + __expf(-sum));
+                    a.gate_sh[k0 + q] = ((1.0f) / (1.0f + expf(-sum)));
                 }
             }
         }

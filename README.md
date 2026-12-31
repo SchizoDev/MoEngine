@@ -10,7 +10,7 @@
   <strong>Quality-first local inference engine for NVIDIA Blackwell GPUs — ~0 KLD baseline, direct Hugging Face <code>.safetensors</code> serving.</strong>
 </p>
 
-**MixtureOfEngines** (**MoEngine**, CLI: `moengine`) is a local C++20/CUDA inference engine built for **NVIDIA Blackwell (`sm_120` / `sm_121`)**. It serves official Hugging Face `.safetensors` checkpoints directly with no conversion step, prioritizing **quality over speed**: default serving matches provider-recommended dtypes, KV precision, and thinking levels (~0 KLD against the reference). Core does not promise bitwise-identical output; lossy or accuracy-trading modes belong in plugins, not core flags.
+**MixtureOfEngines** (**MoEngine**, CLI: `moengine`) is a local C++20/CUDA inference engine built for **NVIDIA Blackwell (`sm_120` / `sm_121`)**. It serves official Hugging Face `.safetensors` checkpoints directly with no conversion step, prioritizing **quality over speed**: default serving matches provider-recommended dtypes, KV precision, and thinking levels (~0 KLD against the reference). Core does not promise bitwise-identical output; new lossy or accuracy-trading modes belong in plugins (`include/moengine/plugins/transform_plugin.hpp`), and any opt-in quantized KV flags or format plugins (`gguf`, `exl3`, `basalt`) are strictly off by default, never silently alias, and emit startup warnings plus `INFO lossy=` telemetry.
 
 <p align="center">
   <img src="docs/img/moengine-preview.gif" alt="MoEngine Web Console" width="840" />
@@ -18,7 +18,7 @@
 
 ## Why MoEngine
 
-- **Quality over speed (~0 KLD baseline):** Faithful by default, without a bitwise-identity guarantee. No silent requantization or degraded KV defaults; lossy or accuracy-trading modes belong in plugins, not core flags.
+- **Quality over speed (~0 KLD baseline):** Faithful by default, without a bitwise-identity guarantee. No silent requantization or degraded KV defaults; new accuracy-trading modes belong in plugins, and any opt-in quantized KV flags or format plugins are strictly off by default and loudly surfaced via startup warnings and `INFO lossy=`. See the [precision audit](docs/precision/audit.md).
 - **Direct `.safetensors` serving:** Point `moengine serve` straight at an official Hugging Face checkpoint directory with no conversion or repackaging step.
 - **Blackwell-native execution (`sm_120` / `sm_121`):** Built on CUDA 13+ with CUDA graphs, mapped doorbell dispatch, and native MXFP4/FP8 paths.
 - **Hybrid VRAM + RAM MoE offloading:** Hot routed experts stay cached in VRAM while cold experts stream over PCIe from page-locked system RAM.
@@ -100,7 +100,7 @@ See [models](docs/models/index.md) for architecture details, memory sizing, and 
 
 - [Running](docs/running.md), [configuration](docs/configuration/index.md), and [sampling](docs/configuration/sampling.md)
 - [Models](docs/models/index.md), [building](docs/building.md), and [platforms](docs/platforms.md)
-- [Precision and quality (~0 KLD methodology)](docs/precision/index.md) and [contributing](CONTRIBUTING.md)
+- [Precision and quality (~0 KLD methodology)](docs/precision/index.md), [precision audit](docs/precision/audit.md), and [contributing](CONTRIBUTING.md)
 
 ## Credits and inspiration
 

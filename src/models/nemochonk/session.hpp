@@ -6,7 +6,6 @@
 #include "moengine/model/adapter.hpp"
 #include "moengine/model/batch_driver.hpp"
 #include "moengine/models/nemochonk/elastic_kv.hpp"
-#include "moengine/prefill/moe_mmq.hpp"
 #include "models/nemochonk/kernels/dsa_kernels.hpp"
 #include "models/nemochonk/kernels/nemochonk_kernels.hpp"
 #include "models/nemochonk/model.hpp"
@@ -327,14 +326,12 @@ private:
     float* d_experts_out_ = nullptr;                // [max_staged_pairs_, expert_latent_dim]
     float* d_prefill_slots_ = nullptr;              // [prefill_cap_ * topk, expert_latent_dim]
 
-    // MMQ INT8 tensor-core prefill buffers
-    std::shared_ptr<moengine::prefill::mmq::Context> mmq_ctx_;
+    // MXFP8 tensor-core prefill buffers (refuses silent Q8_1 MMQ fallback)
     bool mmq_ok_ = false;
-    void* d_mmq_xq_ = nullptr;             // max(mmq::q8_bytes, prefill::mxfp8::act_bytes)(kMmqMaxRows, latent_dim)
+    void* d_mmq_xq_ = nullptr;             // prefill::mxfp8::act_bytes(kMmqMaxRows, latent_dim)
     float* d_mmq_h_ = nullptr;             // [kMmqMaxRows, expert_hidden_dim]
-    void* d_mmq_hq_ = nullptr;             // max(mmq::q8_bytes, prefill::mxfp8::act_bytes)(kMmqMaxRows, expert_hidden_dim)
+    void* d_mmq_hq_ = nullptr;             // prefill::mxfp8::act_bytes(kMmqMaxRows, expert_hidden_dim)
     float* d_mmq_out_ = nullptr;           // [kMmqMaxRows, latent_dim]
-    int32_t* d_mmq_iota_ = nullptr;        // [kMmqMaxRows]
     int32_t* d_mmq_bounds_ = nullptr;      // [num_experts + 1]
     int32_t* d_mxfp8_blk_ = nullptr;       // [num_experts + 64] W4A8 128-row GEMM block plan
     int32_t* h_mmq_bounds_ = nullptr;      // pinned [num_experts + 1]

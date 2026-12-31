@@ -489,8 +489,8 @@ __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
         const int64_t t = tile0 + tl;
         if (t >= T) continue;
         const float v = a + dt[h];
-        gate[t * GP_HV + h] = (v > 20.0f ? v : log1pf(__expf(v))) * ssm_a[h];  // ptx-ok: verified bitwise by mid_chain_parity
-        beta[t * GP_HV + h] = 1.0f / (1.0f + __expf(-b));  // ptx-ok: verified bitwise by mid_chain_parity
+        gate[t * GP_HV + h] = (v > 20.0f ? v : log1pf(expf(v))) * ssm_a[h];
+        beta[t * GP_HV + h] = 1.0f / (1.0f + expf(-b));
     }
     cluster.sync();   // no block leaves while another still reads its partial sums
 }

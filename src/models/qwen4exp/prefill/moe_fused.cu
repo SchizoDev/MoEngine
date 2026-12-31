@@ -311,7 +311,7 @@ expert_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ act, c
 #pragma unroll
                     for (int i = 0; i < 4; ++i) {
                         const float gt = acc[i][n][c], up = acc[i][n][2 + c];
-                        h[i] = gt / (1.0f + __expf(-gt)) * up;
+                        h[i] = gt / (1.0f + expf(-gt)) * up;
                         am = fmaxf(am, fabsf(h[i]));
                     }
 #pragma unroll

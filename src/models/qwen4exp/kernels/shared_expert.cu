@@ -65,7 +65,7 @@ __global__ void native_swiglu_kernel(const float* gate, const float* up, float* 
     // Pinned CUDA unary.cuh op_silu, then unary_gated_op_kernel's multiply.
     // Explicit intrinsics reproduce its --use_fast_math operations without
     // changing compilation of the canonical arithmetic in this file.
-    out[i] = __fdividef(gate[i], 1.0f + __expf(-gate[i])) * up[i];
+    out[i] = ((gate[i]) / (1.0f + expf(-gate[i]))) * up[i];
 }
 
 /// The MoE block's final combination.  See the header for the two readings it exists to pin.
@@ -92,7 +92,7 @@ __global__ void sigmoid_scale_rows_kernel(float* __restrict__ out, const float* 
     const int t = blockIdx.y;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
-        const float gt = __fdividef(1.0f, 1.0f + __expf(-g[t]));
+        const float gt = ((1.0f) / (1.0f + expf(-g[t])));
         out[(size_t) t * n + i] *= gt;
     }
 }

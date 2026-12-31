@@ -190,8 +190,8 @@ public:
         }
 
         // Enforce checkpoint kv_scale_policy: RadixArk/Hy4.1-flash-NVFP4 forbids quantized KV scales.
-        if (o.kv.empty()) o.kv = "bf16";
-        if (o.kv != "auto" && o.kv != "bf16" && o.kv != "bfloat16") {
+        if (o.kv.empty() || o.kv == "auto" || o.kv == "bfloat16") o.kv = "bf16";
+        if (o.kv != "bf16") {
             moengine::log::error("hy4flash",
                                  "unsupported --kv-cache-dtype %s: Hy4.1-flash enforces BF16 KV (kv_scale_policy: forbidden; no silent aliasing)",
                                  o.kv.c_str());

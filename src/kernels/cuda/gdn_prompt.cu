@@ -51,9 +51,7 @@ __device__ __forceinline__ int value_index(int row, int col) { return row * DV +
 
 __device__ __forceinline__ unsigned smem_addr(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ float ex2(float x) {
-    float y;
-    asm("ex2.approx.f32 %0, %1;" : "=f"(y) : "f"(x));  // ptx-ok: verified bitwise by dec_commit_parity
-    return y;
+    return exp2f(x);
 }
 __device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
     uint32_t out;
@@ -401,7 +399,7 @@ __global__ void __launch_bounds__(NTH, 2) gdn_chunk_kernel(float* __restrict__ s
 }
 
 // the output norm over a head's 128 columns, into the FP16 copy the out projection reads
-__device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }  // ptx-ok: verified bitwise by dec_commit_parity
+__device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
 template <int HV>
 __global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
                                                          float eps, const float* __restrict__ y,
@@ -508,8 +506,8 @@ __global__ void gdn_gates_kernel(const float* __restrict__ ab, const float* __re
     if (i >= T * HV) return;
     const int64_t t = i / HV, h = i % HV;
     const float v = ab[t * 2 * HV + h] + dt[h];
-    gate[i] = (v > 20.0f ? v : log1pf(__expf(v))) * ssm_a[h];  // ptx-ok: verified bitwise by dec_commit_parity
-    beta[i] = 1.0f / (1.0f + __expf(-ab[t * 2 * HV + HV + h]));  // ptx-ok: verified bitwise by dec_commit_parity
+    gate[i] = (v > 20.0f ? v : log1pf(expf(v))) * ssm_a[h];
+    beta[i] = 1.0f / (1.0f + expf(-ab[t * 2 * HV + HV + h]));
 }
 // one thread per channel, walks the chunk; then a second kernel normalises
 template <class In, int HV>
@@ -523,7 +521,7 @@ __global__ void gdn_conv_kernel(float* __restrict__ hist, const In* __restrict__
     for (int64_t t = 0; t < T; ++t) {
         const float x = ld1(qkv + t * C + c);
         const float s = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
-        st1(h + t * C + c, s / (1.0f + __expf(-s)));  // ptx-ok: verified bitwise by dec_commit_parity
+        st1(h + t * C + c, s / (1.0f + expf(-s)));
         v0 = v1; v1 = v2; v2 = x;
     }
     hist[c * 3] = v0; hist[c * 3 + 1] = v1; hist[c * 3 + 2] = v2;
@@ -547,7 +545,7 @@ __global__ void gdn_conv_tiled_kernel(const float* __restrict__ hist, const In* 
     for (int64_t t = t0; t < t1; ++t) {
         const float x = ld1(qkv + t * C + c);
         const float s = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
-        st1(h + t * C + c, s / (1.0f + __expf(-s)));  // ptx-ok: verified bitwise by dec_commit_parity
+        st1(h + t * C + c, s / (1.0f + expf(-s)));
         v0 = v1; v1 = v2; v2 = x;
     }
 }

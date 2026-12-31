@@ -48,7 +48,6 @@
 namespace moengine::models::nemochonk {
 
 namespace p8 = moengine::prefill::mxfp8;
-namespace mmq = moengine::prefill::mmq;
 constexpr int kGgmlTypeMxfp4 = 39;
 
 // The staged MXFP4 decode kernels (native_expert_grouped's staged/cp.async path) cover the 768 x 4096 gateless expert

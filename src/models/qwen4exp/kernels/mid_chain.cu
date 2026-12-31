@@ -310,7 +310,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
                 cbar();
             }
             const int ts = TM > RXT && t >= RXT ? t - RXT : t;   // the token's staging row
-            const float gg = __expf(RS_.g[rank][t]);
+            const float gg = expf(RS_.g[rank][t]);
             float kv = 0.0f;
 #pragma unroll
             for (int r = 0; r < RPG; ++r) kv = fmaf(sreg[r], RS_.kn[ts][rg * RPG + r], kv);

@@ -113,12 +113,33 @@ int main() {
                   "quantized --kv-cache-dtype registers in o.lossy");
         }
 
+        Options hyb_off;
+        hyb_off.kv = "auto";
+        hyb_off.kv_hybrid = "off";
+        check(!models::qwen4exp::finish_flags(hyb_off).has_value() && hyb_off.lossy.empty(),
+              "--kv-hybrid off leaves o.lossy empty");
+
+        Options hyb_auto;
+        hyb_auto.kv = "auto";
+        hyb_auto.kv_hybrid = "auto";
+        check(!models::qwen4exp::finish_flags(hyb_auto).has_value() && hyb_auto.lossy.size() == 1 &&
+                  hyb_auto.lossy[0].flag == "--kv-hybrid auto",
+              "--kv-hybrid auto registers in o.lossy");
+
         Options hyb;
         hyb.kv = "auto";
         hyb.kv_hybrid = "0:int8";
         check(!models::qwen4exp::finish_flags(hyb).has_value() && hyb.lossy.size() == 1 &&
                   hyb.lossy[0].flag == "--kv-hybrid 0:int8",
               "non-off --kv-hybrid registers in o.lossy");
+
+        Options bad_df;
+        const char* argv_df[] = {"moengine", "--dflash2-weights", "q4_0"};
+        int idx_df = 1;
+        model::FlagArgs args_df{3, const_cast<char**>(argv_df), idx_df};
+        int code_df = 0;
+        check(models::qwen4exp::parse_flag("--dflash2-weights", args_df, bad_df, code_df) && code_df == 2,
+              "invalid --dflash2-weights value fails fast with exit 2");
     }
     std::printf("%s\n", failures ? "flags_test: FAILED" : "flags_test: all passed");
     return failures ? 1 : 0;
