@@ -5,9 +5,8 @@
 // the `hc8` table (the 8-bit hyper-connection copies).  A checkpoint stores them in its own names and forms, so this is
 // the converter's translation done in memory: the GDN value heads move into the engine's order, the conv weights lose
 // their unit axis, `A_log` becomes `-exp(A_log)` in f64, the RMSNorm weights take their `+1` (except `ssm_norm`, which is
-// already a scale), the indexer's fused projection splits, a projection is quantized once (Q6_K when its rows are whole
-// 256-value blocks, else Q8_0), the embedding and the head are Q8_0, and a checkpoint's own quantization (block FP8,
-// per-tensor FP8, MXFP8, NVFP4) is decoded to values first.
+// already a scale), the indexer's fused projection splits, and dense weights preserve their provider checkpoint dtype
+// (BF16/F16/F32/FP8_B128/MXFP8) with zero silent on-load PTQ.
 #pragma once
 
 #include "moengine/models/qwen4exp/load/direct_meta.hpp"
@@ -34,9 +33,6 @@ int64_t gdn_index(int64_t i, int64_t first, int64_t value_heads, int64_t key_hea
 
 void apply_norm_plus_one(float* x, int64_t n);
 void apply_neg_exp(const float* in, float* out, int64_t n);
-/// ggml's Q6_K encoder, shared with the checkpoint loader; Q8_0 and the BF16 conversions are
-/// `moengine::safetensors`' (safetensors/quant_pack.hpp), shared with every checkpoint loader.
-void encode_q6_k(const float* x, int64_t n, uint8_t* out);
 uint64_t direct_form_bytes(DirectForm f, int64_t n);
 uint16_t f32_to_f16(float v);
 
