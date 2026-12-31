@@ -808,10 +808,10 @@ model::Result NemochonkSession::init(NemochonkSession* shared_owner) {
         const int mx8_pairs = kGroupedMx8MaxChunk * m.num_experts_per_tok;
         const int aligned_latent = (m.expert_latent_dim + 127) & ~127;
         const int aligned_hidden = (m.expert_hidden_dim + 127) & ~127;
-        ok = ok && (cudaMalloc(&d_x_mx8_, moengine::kernels::native_mxfp8_act_bytes(
-                                              aligned_latent, kGroupedMx8MaxChunk)) == cudaSuccess);
-        ok = ok && (cudaMalloc(&d_h_mx8_, moengine::kernels::native_mxfp8_act_bytes(
-                                              aligned_hidden, mx8_pairs)) == cudaSuccess);
+        ok = ok && (cudaMalloc(&d_x_mx8_, moengine::kernels::mxfp4_act_row_bytes(aligned_latent) *
+                                              static_cast<size_t>(kGroupedMx8MaxChunk)) == cudaSuccess);
+        ok = ok && (cudaMalloc(&d_h_mx8_, static_cast<size_t>(mx8_pairs) * static_cast<size_t>(aligned_hidden) *
+                                              sizeof(float)) == cudaSuccess);
         ok = ok && dev_alloc(d_grp_blobs_, static_cast<size_t>(m.num_experts));
         ok = ok && dev_alloc(d_grp_w2_blobs_, static_cast<size_t>(m.num_experts));
         ok = ok && dev_alloc(d_grp_offsets_, static_cast<size_t>(m.num_experts) + 1);

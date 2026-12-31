@@ -163,6 +163,20 @@ void NemochonkSession::dense_linear2(const float* x, const DenseMatrix& w0, floa
         }
         return;
     }
+    if (T <= kMaxBatchRows && w0.cols == w1.cols) {
+        moengine::kernels::Mxfp8A8MultiDesc md{};
+        md.n = 2;
+        md.weights[0] = w0.planes;
+        md.weights[1] = w1.planes;
+        md.y[0] = y0;
+        md.y[1] = y1;
+        md.n_out[0] = w0.rows;
+        md.n_out[1] = w1.rows;
+        md.ld_y[0] = ld0;
+        md.ld_y[1] = ld1;
+        moengine::kernels::native_mxfp8_a8_mmvq_multi(md, d_wgemm_act_, w0.cols, T, stream_);
+        return;
+    }
     if (!dense_linear_emit_packed(w0, y0, ld0, T) && ld0 == w0.rows) {
         cudaMemsetAsync(y0, 0, static_cast<size_t>(T) * static_cast<size_t>(w0.rows) * sizeof(float),
                         static_cast<cudaStream_t>(stream_));
@@ -211,20 +225,33 @@ void NemochonkSession::dense_linear3(const float* x, const DenseMatrix& w0, floa
         }
         return;
     }
-    if (ld0 == w0.rows && ld1 == w1.rows && ld2 == w2.rows) {
-        dense_linear_emit_packed(w0, y0, ld0, T);
-        dense_linear_emit_packed(w1, y1, ld1, T);
-        dense_linear_emit_packed(w2, y2, ld2, T);
-        return;
-    }
-    // GDP QKV writes its three projections into token-major slices of one [T][gdp_ch] buffer. The three weights are
-    // contiguous MXFP8 blocks (wq|wk|wv): multiply them as one matrix so the output's column stride is gdp_ch.
-    const uint64_t b0 = static_cast<uint64_t>(w0.rows) * static_cast<uint64_t>(w0.cols / 128) * 132ull;
-    const uint64_t b1 = static_cast<uint64_t>(w1.rows) * static_cast<uint64_t>(w1.cols / 128) * 132ull;
-    const int total_rows = w0.rows + w1.rows + w2.rows;
-    if (w0.cols == w1.cols && w1.cols == w2.cols && w1.planes == w0.planes + b0 && w2.planes == w1.planes + b1 &&
-        y1 == y0 + w0.rows && y2 == y1 + w1.rows && ld0 == total_rows && ld1 == total_rows && ld2 == total_rows) {
-        moengine::kernels::native_mxfp8_a8_mmvq(w0.planes, d_wgemm_act_, y0, w0.cols, total_rows, T, stream_);
+    if (w0.cols == w1.cols && w1.cols == w2.cols) {
+        // GDP QKV writes its three projections into token-major slices of one [T][gdp_ch] buffer. If the three
+        // weights are contiguous MXFP8 blocks (wq|wk|wv), multiply them as one matrix; otherwise fuse all three
+        // into one multi-output MMVQ launch (DSA Q/K/V, MTP K/V/idx_K) sharing `d_wgemm_act_`.
+        const uint64_t b0 = static_cast<uint64_t>(w0.rows) * static_cast<uint64_t>(w0.cols / 128) * 132ull;
+        const uint64_t b1 = static_cast<uint64_t>(w1.rows) * static_cast<uint64_t>(w1.cols / 128) * 132ull;
+        const int total_rows = w0.rows + w1.rows + w2.rows;
+        if (w1.planes == w0.planes + b0 && w2.planes == w1.planes + b1 && y1 == y0 + w0.rows && y2 == y1 + w1.rows &&
+            ld0 == total_rows && ld1 == total_rows && ld2 == total_rows) {
+            moengine::kernels::native_mxfp8_a8_mmvq(w0.planes, d_wgemm_act_, y0, w0.cols, total_rows, T, stream_);
+            return;
+        }
+        moengine::kernels::Mxfp8A8MultiDesc md{};
+        md.n = 3;
+        md.weights[0] = w0.planes;
+        md.weights[1] = w1.planes;
+        md.weights[2] = w2.planes;
+        md.y[0] = y0;
+        md.y[1] = y1;
+        md.y[2] = y2;
+        md.n_out[0] = w0.rows;
+        md.n_out[1] = w1.rows;
+        md.n_out[2] = w2.rows;
+        md.ld_y[0] = ld0;
+        md.ld_y[1] = ld1;
+        md.ld_y[2] = ld2;
+        moengine::kernels::native_mxfp8_a8_mmvq_multi(md, d_wgemm_act_, w0.cols, T, stream_);
         return;
     }
     dense_linear_emit_packed(w0, y0, ld0, T);
@@ -235,6 +262,7 @@ void NemochonkSession::dense_linear3(const float* x, const DenseMatrix& w0, floa
 bool NemochonkSession::run_moe_mx8_batch(const void* const* d_w1_ptrs, const void* const* d_w2_ptrs,
                                          const int32_t* d_bounds, const int32_t* d_tokens, const int32_t* d_slots,
                                          int ng, int np, int max_rows, void* stream, std::string& err) {
+    (void) d_w2_ptrs;
     (void) max_rows;
     if (ng <= 0 || np <= 0) return true;
     const auto& m = model_.meta();
@@ -259,27 +287,12 @@ bool NemochonkSession::run_moe_mx8_batch(const void* const* d_w1_ptrs, const voi
         w1.dst = d_mx8_grp_h_;
         w1.ld_dst = ff_dim;
         w1.w_mxfp4 = true;
-        // Fused squared-ReLU epilogue writes the MXFP8 H planes straight from the W1 accumulator: no FP32 H round trip
-        // or separate quantize_tokens launch (bitwise the same as clamped_relu2_inplace followed by quantize_tokens).
-        w1.relu2_act = d_mx8_grp_hq_;
-        w1.relu2_rows = np;
-        w1.relu2_cap = m.squared_relu_clamp;
         mx8::run(w1, stream);
 
-        mx8::Product w2 = w1;
-        w2.blobs = reinterpret_cast<const unsigned long long*>(d_w2_ptrs);
-        w2.w_rows = latent_dim;
-        w2.w_cols = ff_dim;
-        w2.act = d_mx8_grp_hq_;
-        w2.act_rows = np;
-        w2.relu2_act = nullptr;
-        w2.relu2_rows = 0;
-        w2.relu2_cap = 0.0f;
-        w2.dst = d_mx8_grp_out_;
-        w2.ld_dst = latent_dim;
-        mx8::run(w2, stream);
-
-        kernels::scatter_rows_to_slots(d_mx8_grp_out_, d_slots, d_prefill_slots_, np, latent_dim, stream);
+        kernels::clamped_relu2_inplace(d_mx8_grp_h_, static_cast<int64_t>(np) * ff_dim, m.squared_relu_clamp, stream);
+        moengine::kernels::mxfp4_expert_w2_colmajor_sparse(d_mx8_grp_h_, d_w1_ptrs, d_bounds, d_tokens, nullptr,
+                                                           nullptr, latent_dim, ff_dim, ng, nullptr, d_slots,
+                                                           d_prefill_slots_, stream);
         return true;
     }
 

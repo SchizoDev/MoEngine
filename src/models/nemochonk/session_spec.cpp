@@ -118,7 +118,6 @@ void NemochonkSession::record_mtp_chain_graphed(int steps, int max_keys) {
     const auto& mtp = model_.mtp();
     cudaStream_t cu = static_cast<cudaStream_t>(stream_);
     const moengine::kernels::PdlScope pdl(true, true);
-    const size_t w1_bytes = static_cast<size_t>(m.expert_w1_bytes());
     const int max_groups = m.num_experts_per_tok;
     const int shared_h = m.expert_hidden_dim * m.num_shared_experts;
     moengine::kernels::SamplerParams sp;
@@ -147,7 +146,9 @@ void NemochonkSession::record_mtp_chain_graphed(int steps, int max_keys) {
                                         m.n_moe, m.num_experts, 1, m.num_experts_per_tok, m.expert_latent_dim,
                                         d_win_id_, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_, d_grp_slots_,
                                         d_grp_weights_, d_hit_ng_, d_doorbell_, stream_, m.n_moe + j);
-        moengine::kernels::native_quantize_mxfp8(d_latent_in_, d_x_mx8_, m.expert_latent_dim, 1, stream_);
+        auto* x_act = static_cast<moengine::kernels::Mxfp4ActBlock32*>(d_x_mx8_);
+        auto* h_fp32 = static_cast<float*>(d_h_mx8_);
+        moengine::kernels::mxfp4_act_quantize(d_latent_in_, x_act, 1, m.expert_latent_dim, stream_);
         cudaMemsetAsync(d_prefill_slots_, 0,
                         static_cast<size_t>(max_groups) * m.expert_latent_dim * sizeof(float), cu);
 
@@ -159,13 +160,13 @@ void NemochonkSession::record_mtp_chain_graphed(int steps, int max_keys) {
         cudaStreamWaitEvent(side, fev, 0);
         {
             const moengine::kernels::PdlScope side_pdl(true, true);
-            kernels::mxfp4_expert_w1_grouped_mxfp8(d_x_mx8_, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_,
-                                                   d_h_mx8_, max_groups, m.expert_latent_dim,
-                                                   m.expert_hidden_dim, m.squared_relu_clamp, side, d_hit_ng_);
-            kernels::mxfp4_expert_w2_grouped_mxfp8(d_h_mx8_, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_,
-                                                   d_grp_weights_, d_latent_out_, max_groups, m.expert_latent_dim,
-                                                   m.expert_hidden_dim, w1_bytes, side, d_hit_ng_, d_grp_slots_,
-                                                   d_prefill_slots_);
+            moengine::kernels::mxfp4_expert_w1_grouped_fp32(x_act, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_, h_fp32,
+                                                            m.expert_latent_dim, m.expert_hidden_dim,
+                                                            m.squared_relu_clamp, max_groups, d_hit_ng_, side);
+            moengine::kernels::mxfp4_expert_w2_colmajor_sparse(h_fp32, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_,
+                                                               d_grp_weights_, d_latent_out_, m.expert_latent_dim,
+                                                               m.expert_hidden_dim, max_groups, d_hit_ng_, d_grp_slots_,
+                                                               d_prefill_slots_, side);
         }
         cudaEventRecord(jev, side);
 
@@ -248,7 +249,8 @@ void NemochonkSession::run_mtp_step(int d, const float* h_in, int64_t pos, float
                m.expert_latent_dim, 1);
     kernels::sigmoid_bias_topk_router(d_router_logits_, mtp.moe.router_biases, d_router_ids_, d_router_w_, 1,
                                       m.num_experts, m.num_experts_per_tok, m.routed_scale, stream_);
-    moengine::kernels::native_quantize_mxfp8(d_latent_in_, d_x_mx8_, m.expert_latent_dim, 1, stream_);
+    moengine::kernels::mxfp4_act_quantize(
+        d_latent_in_, static_cast<moengine::kernels::Mxfp4ActBlock32*>(d_x_mx8_), 1, m.expert_latent_dim, stream_);
 
     const int n_pairs = m.num_experts_per_tok;
     const uint64_t layer_bytes = model_.host_expert_layer_bytes();
@@ -314,13 +316,15 @@ void NemochonkSession::run_mtp_step(int d, const float* h_in, int64_t pos, float
                     side);
     cudaStreamWaitEvent(side, copy_ev, 0);
     if (gpu_n > 0) {
-        kernels::mxfp4_expert_w1_grouped_mxfp8(d_x_mx8_, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_, d_h_mx8_,
-                                               gpu_n, m.expert_latent_dim, m.expert_hidden_dim,
-                                               m.squared_relu_clamp, side);
-        kernels::mxfp4_expert_w2_grouped_mxfp8(d_h_mx8_, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_,
-                                               d_grp_weights_, d_latent_out_, gpu_n, m.expert_latent_dim,
-                                               m.expert_hidden_dim, static_cast<size_t>(m.expert_w1_bytes()), side,
-                                               nullptr, d_grp_slots_, d_prefill_slots_);
+        auto* x_act = static_cast<const moengine::kernels::Mxfp4ActBlock32*>(d_x_mx8_);
+        auto* h_fp32 = static_cast<float*>(d_h_mx8_);
+        moengine::kernels::mxfp4_expert_w1_grouped_fp32(x_act, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_, h_fp32,
+                                                        m.expert_latent_dim, m.expert_hidden_dim, m.squared_relu_clamp,
+                                                        gpu_n, nullptr, side);
+        moengine::kernels::mxfp4_expert_w2_colmajor_sparse(h_fp32, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_,
+                                                           d_grp_weights_, d_latent_out_, m.expert_latent_dim,
+                                                           m.expert_hidden_dim, gpu_n, nullptr, d_grp_slots_,
+                                                           d_prefill_slots_, side);
     }
     cudaEventRecord(jev, side);
 
@@ -501,11 +505,11 @@ model::Result NemochonkSession::draft_batch(ModelSession* const* peers, const in
         // 3. Wait for any async expert promotion and sync device expert table once for the whole batch.
         auto& cache = model_.expert_cache();
         auto& promo = model_.expert_promo();
-        if (promo.promo_pending) {
-            cudaStreamWaitEvent(cu, static_cast<cudaEvent_t>(copy_event_), 0);
-            promo.promo_pending = false;
+        // Do not stall MTP drafting on async main-layer promotions: flush_pending_promos(m.n_moe - 1) protects
+        // MTP layer slots from eviction, so copy_stream_ overlaps completely with MTP drafting!
+        if (!promo.promo_pending) {
+            cache.sync_device_table(stream_);
         }
-        cache.sync_device_table(stream_);
 
         const uint32_t win_seq = model_.next_doorbell_win_seq();
         *h_win_id_ = win_seq;
@@ -609,7 +613,9 @@ model::Result NemochonkSession::draft_batch(ModelSession* const* peers, const in
                                                 m.num_experts_per_tok, m.expert_latent_dim, d_win_id_, d_grp_blobs_,
                                                 d_grp_offsets_, d_grp_tokens_, d_grp_slots_, d_grp_weights_, d_hit_ng_,
                                                 d_doorbell_, stream_, m.n_moe + j);
-                moengine::kernels::native_quantize_mxfp8(d_latent_in_, d_x_mx8_, m.expert_latent_dim, R, stream_);
+                auto* x_act = static_cast<moengine::kernels::Mxfp4ActBlock32*>(d_x_mx8_);
+                auto* h_fp32 = static_cast<float*>(d_h_mx8_);
+                moengine::kernels::mxfp4_act_quantize(d_latent_in_, x_act, R, m.expert_latent_dim, stream_);
                 cudaMemsetAsync(d_prefill_slots_, 0,
                                 static_cast<size_t>(max_groups) * m.expert_latent_dim * sizeof(float), cu);
 
@@ -620,14 +626,14 @@ model::Result NemochonkSession::draft_batch(ModelSession* const* peers, const in
                 cudaStreamWaitEvent(side, fev, 0);
                 {
                     const moengine::kernels::PdlScope side_pdl(true, true);
-                    kernels::mxfp4_expert_w1_grouped_mxfp8(d_x_mx8_, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_,
-                                                           d_h_mx8_, max_groups, m.expert_latent_dim,
-                                                           m.expert_hidden_dim, m.squared_relu_clamp, side,
-                                                           d_hit_ng_);
-                    kernels::mxfp4_expert_w2_grouped_mxfp8(d_h_mx8_, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_,
-                                                           d_grp_weights_, d_latent_out_, max_groups,
-                                                           m.expert_latent_dim, m.expert_hidden_dim, w1_bytes, side,
-                                                           d_hit_ng_, d_grp_slots_, d_prefill_slots_);
+                    moengine::kernels::mxfp4_expert_w1_grouped_fp32(x_act, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_,
+                                                                    h_fp32, m.expert_latent_dim, m.expert_hidden_dim,
+                                                                    m.squared_relu_clamp, max_groups, d_hit_ng_, side);
+                    moengine::kernels::mxfp4_expert_w2_colmajor_sparse(h_fp32, d_grp_blobs_, d_grp_offsets_,
+                                                                       d_grp_tokens_, d_grp_weights_, d_latent_out_,
+                                                                       m.expert_latent_dim, m.expert_hidden_dim,
+                                                                       max_groups, d_hit_ng_, d_grp_slots_,
+                                                                       d_prefill_slots_, side);
                 }
                 cudaEventRecord(jev, side);
 
@@ -893,11 +899,11 @@ model::Result NemochonkSession::draft_begin(int32_t anchor, int64_t pos, int n) 
     if (can_graph) {
         auto& cache = model_.expert_cache();
         auto& promo = model_.expert_promo();
-        if (promo.promo_pending) {
-            cudaStreamWaitEvent(cu, static_cast<cudaEvent_t>(copy_event_), 0);
-            promo.promo_pending = false;
+        // Do not stall MTP drafting on async main-layer promotions: flush_pending_promos(m.n_moe - 1) protects
+        // MTP layer slots from eviction, so copy_stream_ overlaps completely with MTP drafting!
+        if (!promo.promo_pending) {
+            cache.sync_device_table(stream_);
         }
-        cache.sync_device_table(stream_);
         const uint32_t win_seq = model_.next_doorbell_win_seq();
         *h_win_id_ = win_seq;
         for (int j = 0; j < steps; ++j) h_mtp_pos_[j] = static_cast<int32_t>(pos - 1 + j);

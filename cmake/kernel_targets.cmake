@@ -22,6 +22,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/gdn_commit.cu
                         src/kernels/cuda/gdn_prompt.cu
                         src/kernels/cuda/dense_ops.cu
+                        src/kernels/cuda/mxfp4_expert.cu
                         src/kernels/cuda/moe_ffn.cu
                         src/kernels/cuda/nvfp4_planes.cu
                         src/kernels/cuda/mhc.cu
@@ -72,6 +73,8 @@ add_library(kernels_cpu_native STATIC
             src/kernels/cpu/fp32_act_avx2.cpp
             src/kernels/cpu/fp32_act_avx512.cpp
             src/kernels/cpu/mxfp4_mxfp8_avx2.cpp
+            src/kernels/cpu/mxfp4_act_avx2.cpp
+            src/kernels/cpu/mxfp4_act_vnni.cpp
             src/kernels/cpu/kq_avx1.cpp)
 target_include_directories(kernels_cpu_native PUBLIC include)
 target_link_libraries(kernels_cpu_native PUBLIC Threads::Threads platform)
@@ -168,6 +171,8 @@ set_source_files_properties(src/kernels/cpu/nvfp4_avx2_dpbusd.cpp PROPERTIES COM
 set_source_files_properties(src/kernels/cpu/mxfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
 set_source_files_properties(src/kernels/cpu/mxfp4_avx2_vnni.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avxvnni_flags}")
 set_source_files_properties(src/kernels/cpu/mxfp4_mxfp8_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
+set_source_files_properties(src/kernels/cpu/mxfp4_act_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
+set_source_files_properties(src/kernels/cpu/mxfp4_act_vnni.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avxvnni_flags}")
 set_source_files_properties(src/kernels/cpu/kq_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
 # the router lookahead's AVX1 dot (called behind cpu_avx1_ok)
 set_source_files_properties(src/kernels/cpu/kq_avx1.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx1_flags}")

@@ -8,7 +8,9 @@
 #include "moengine/kernels/bf16_gemv.hpp"
 #include "moengine/kernels/cpu/expert_layout.hpp"
 #include "moengine/kernels/cpu/mxfp4_avx2.hpp"
+#include "moengine/kernels/cpu/mxfp4_act_vnni.hpp"
 #include "moengine/kernels/cpu/mxfp4_mxfp8_avx2.hpp"
+#include "moengine/kernels/mxfp4_expert.hpp"
 #include "moengine/kernels/dense_ops.hpp"
 #include "moengine/kernels/expert_plan.hpp"
 #include "moengine/kernels/elementwise.hpp"
@@ -298,10 +300,117 @@ inline void mxfp4_mxfp8_deq_rows_cpu(const uint8_t* w_base, size_t w_row_bytes, 
 }
 
 
-/// Persistent spin-then-park multi-core worker pool for RAM-resident MXFP4 experts using pre-decoded MXFP8 activations.
-/// - Prefill (n_groups >= n_workers or T > kRowSliceMaxT): expert-parallel across all workers.
-/// - Decode  (n_groups <  n_workers && T <= kRowSliceMaxT): row-sliced W1 (256-row slices) -> spin barrier ->
-///   row-sliced W2 (64-row slices) so even a single miss expert utilizes all CPU cores while overlapped with GPU!
+// Exact CPU MXFP4 (17 B per 32 elements: 1 UE8M0 + 16 B nibbles) x Mxfp4ActBlock32 rows dot product.
+// Dispatches to AVX-VNNI (`vpdpbusd`) -> AVX2 -> scalar, matching GPU `mxfp4_expert_w1/w2_grouped` bit-for-bit.
+inline void mxfp4_act_quantize_row_cpu(const float* src, moengine::kernels::Mxfp4ActBlock32* dst, int cols) {
+    if (moengine::kernels::cpu::cpu_avx2_ok()) {
+        moengine::kernels::cpu::mxfp4_act_quantize_row_avx2(src, dst, cols);
+        return;
+    }
+    const int nb = cols / 32;
+    for (int b = 0; b < nb; ++b) {
+        const float* p = src + static_cast<size_t>(b) * 32;
+        float amax = 0.0f;
+        for (int i = 0; i < 32; ++i) {
+            const float a = std::fabs(p[i]);
+            if (a > amax) amax = a;
+        }
+        dst[b].scale = amax * (1.0f / 127.0f);
+        if (amax == 0.0f) {
+            std::memset(dst[b].qs, 0, 32);
+            continue;
+        }
+        const float inv = 127.0f / amax;
+        for (int i = 0; i < 32; ++i) {
+            int q = static_cast<int>(std::nearbyintf(p[i] * inv));
+            if (q > 127) q = 127;
+            if (q < -127) q = -127;
+            dst[b].qs[i] = static_cast<int8_t>(q);
+        }
+    }
+}
+
+inline void mxfp4_act_rows_cpu(const uint8_t* w_base, size_t w_row_bytes, int n_in,
+                               const moengine::kernels::Mxfp4ActBlock32* const* x_ptrs, int nt,
+                               float* const* out_ptrs, int r0, int nr) {
+    if (moengine::kernels::cpu::cpu_avxvnni_ok()) {
+        moengine::kernels::cpu::mxfp4_act_rows_vnni(w_base, w_row_bytes, n_in, x_ptrs, nt, out_ptrs, r0, nr);
+        return;
+    }
+    if (moengine::kernels::cpu::cpu_avx2_ok()) {
+        moengine::kernels::cpu::mxfp4_act_rows_avx2(w_base, w_row_bytes, n_in, x_ptrs, nt, out_ptrs, r0, nr);
+        return;
+    }
+    static constexpr int8_t kE2M1_2x[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+    const int nb = n_in / 32;
+    for (int r = 0; r < nr; ++r) {
+        const uint8_t* w_row = w_base + static_cast<size_t>(r0 + r) * w_row_bytes;
+        for (int j = 0; j < nt; ++j) {
+            const auto* xt = x_ptrs[j];
+            float lane_acc[32] = {};
+            for (int b = 0; b < nb; ++b) {
+                const float sx = xt[b].scale;
+                if (sx == 0.0f) continue;
+                const uint8_t* wb = w_row + static_cast<size_t>(b) * 17;
+                const float sw = ue8m0_to_f32_cpu(wb[0]) * 0.5f;
+                const uint8_t* qs = wb + 1;
+                int32_t sumi = 0;
+                for (int i = 0; i < 16; ++i) {
+                    const uint8_t byte = qs[i];
+                    sumi += static_cast<int32_t>(kE2M1_2x[byte & 0x0Fu]) * static_cast<int32_t>(xt[b].qs[i]);
+                    sumi += static_cast<int32_t>(kE2M1_2x[byte >> 4]) * static_cast<int32_t>(xt[b].qs[i + 16]);
+                }
+                lane_acc[b & 31] = std::fmaf(sw * sx, static_cast<float>(sumi), lane_acc[b & 31]);
+            }
+            for (int off = 16; off > 0; off >>= 1) {
+                for (int i = 0; i < off; ++i) lane_acc[i] += lane_acc[i + off];
+            }
+            out_ptrs[j][r] = lane_acc[0];
+        }
+    }
+}
+
+inline void mxfp4_w2_colmajor_sparse_cpu(const uint8_t* w2_base, int n_in, int tile0, int n_tiles,
+                                         const float* const* h_ptrs, int nt, float* const* out_ptrs) {
+    if (moengine::kernels::cpu::cpu_avx2_ok()) {
+        moengine::kernels::cpu::mxfp4_w2_colmajor_sparse_avx2(w2_base, n_in, tile0, n_tiles, h_ptrs, nt, out_ptrs);
+        return;
+    }
+    static constexpr float kE2M1_2x[16] = {0.f,  1.f,  2.f,  3.f,  4.f,  6.f,  8.f,  12.f,
+                                           0.f, -1.f, -2.f, -3.f, -4.f, -6.f, -8.f, -12.f};
+    const size_t col_bytes = static_cast<size_t>(n_in >> 1);
+    const size_t tile_bytes = static_cast<size_t>(n_in) * 17;
+    for (int t = 0; t < nt; ++t) {
+        const float* ht = h_ptrs[t];
+        float* ot = out_ptrs[t];
+        for (int ti = 0; ti < n_tiles; ++ti) {
+            const float* h32 = ht + static_cast<size_t>(ti) * 32;
+            const uint8_t* tile = w2_base + static_cast<size_t>(tile0 + ti) * tile_bytes;
+            const uint8_t* tile_cols = tile + n_in;
+            for (int c = 0; c < 32; ++c) {
+                const float hc = h32[c];
+                if (hc <= 0.0f) continue;
+                const uint8_t* col = tile_cols + static_cast<size_t>(c) * col_bytes;
+                for (int r_blk = 0; r_blk < n_in; r_blk += 32) {
+                    const uint8_t* blk = col + static_cast<size_t>(r_blk >> 1);
+                    for (int i = 0; i < 16; ++i) {
+                        const uint8_t byte = blk[i];
+                        const int r0 = r_blk + i;
+                        const int r1 = r_blk + 16 + i;
+                        ot[r0] += hc * (ue8m0_to_f32_cpu(tile[r0]) * 0.5f) * kE2M1_2x[byte & 0x0Fu];
+                        ot[r1] += hc * (ue8m0_to_f32_cpu(tile[r1]) * 0.5f) * kE2M1_2x[byte >> 4];
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Persistent spin-then-park multi-core worker pool for RAM-resident MXFP4 experts using Mxfp4ActBlock32 activations.
+/// - Lock-free wakeup when workers are spinning (zero mutex/futex per layer).
+/// - Task-completion wait (`done_tasks == total_done`) with host-thread participation so a preempted straggler
+///   worker never stalls the GPU doorbell.
+/// - Row-sliced decode mode (128-row W1 slices, 64-row W2 slices) so P-cores dynamically steal more work than E-cores.
 class NemochonkCpuPool {
 public:
     static constexpr int kRowSliceMaxT = 64;
@@ -312,14 +421,13 @@ public:
           ff_dim_(ff_dim),
           x_nb_(latent_dim / 32),
           h_nb_(ff_dim / 32) {
-        x_deq_.resize(static_cast<size_t>(max_chunk) * static_cast<size_t>(latent_dim_));
-        x_scales_.resize(static_cast<size_t>(max_chunk) * static_cast<size_t>(x_nb_));
-        // Initial row-sliced decode shared H buffer (auto-grows if group_nt exceeds initial capacity).
+        x_act_.resize(static_cast<size_t>(max_chunk) * static_cast<size_t>(x_nb_));
         shared_h_stride_t_ = 16;
-        shared_h_deq_.resize(static_cast<size_t>(n_workers_) * static_cast<size_t>(shared_h_stride_t_) *
-                             static_cast<size_t>(ff_dim_));
-        shared_h_scales_.resize(static_cast<size_t>(n_workers_) * static_cast<size_t>(shared_h_stride_t_) *
-                                static_cast<size_t>(h_nb_));
+        const int w1_slices = (ff_dim_ + kW1SliceRows - 1) / kW1SliceRows;
+        slice_out_.resize(static_cast<size_t>(n_workers_) * static_cast<size_t>(w1_slices) *
+                          static_cast<size_t>(shared_h_stride_t_) * static_cast<size_t>(latent_dim_));
+        host_h_fp32_.resize(static_cast<size_t>(kRowSliceMaxT) * static_cast<size_t>(ff_dim_));
+        host_o_fp32_.resize(static_cast<size_t>(kRowSliceMaxT) * static_cast<size_t>(latent_dim_));
         workers_.reserve(static_cast<size_t>(n_workers_));
         for (int ti = 0; ti < n_workers_; ++ti) {
             workers_.emplace_back([this, ti]() { worker_loop(ti); });
@@ -346,59 +454,73 @@ public:
             active_ = false;
             return;
         }
-        // Pre-quantize + decode input rows ONCE for the entire layer (zero E4M3 gathers in W1 across all experts/slices).
+        // Quantize input rows ONCE for the entire layer into compact Mxfp4ActBlock32 blocks.
         for (int t = 0; t < T; ++t) {
-            quantize_f32_to_mxfp8_deq_cpu(
-                h_latent_in + static_cast<size_t>(t) * latent_dim_, latent_dim_,
-                x_deq_.data() + static_cast<size_t>(t) * latent_dim_,
-                x_scales_.data() + static_cast<size_t>(t) * x_nb_);
+            mxfp4_act_quantize_row_cpu(h_latent_in + static_cast<size_t>(t) * latent_dim_,
+                                       x_act_.data() + static_cast<size_t>(t) * x_nb_, latent_dim_);
         }
-        layer_base_ = layer_base;
-        blob_bytes_ = blob_bytes;
-        w1_bytes_ = w1_bytes;
-        clamp_s_ = clamp_s;
-        inv_clamp_ = 1.0f / clamp_s;
-        T_ = T;
-        topk_ = topk;
-        groups_ = groups;
-        n_groups_ = n_groups;
-        tokens_ = tokens;
-        weights_ = weights;
-        pair_slots_ = pair_slots;
-        out_slots_ = out_slots;
-        compact_out_ = compact_out;
-        if (out_slots_ == nullptr) {
-            pair_out_.assign(static_cast<size_t>(T) * static_cast<size_t>(topk) * latent_dim_, 0.0f);
-        }
-        row_slice_mode_ = (n_groups_ < n_workers_ && T_ <= kRowSliceMaxT);
-        if (row_slice_mode_) {
+        const bool row_slice = (n_groups < n_workers_ && T <= kRowSliceMaxT);
+        const int w1_slices = (ff_dim_ + kW1SliceRows - 1) / kW1SliceRows;
+        if (row_slice) {
             int max_nt = 1;
-            for (int g = 0; g < n_groups_; ++g) max_nt = std::max(max_nt, groups_[g].p1 - groups_[g].p0);
+            for (int g = 0; g < n_groups; ++g) max_nt = std::max(max_nt, groups[g].p1 - groups[g].p0);
             if (max_nt > shared_h_stride_t_) {
                 shared_h_stride_t_ = max_nt;
-                shared_h_deq_.resize(static_cast<size_t>(n_workers_) * static_cast<size_t>(shared_h_stride_t_) *
-                                     static_cast<size_t>(ff_dim_));
-                shared_h_scales_.resize(static_cast<size_t>(n_workers_) * static_cast<size_t>(shared_h_stride_t_) *
-                                        static_cast<size_t>(h_nb_));
+                slice_out_.resize(static_cast<size_t>(n_workers_) * static_cast<size_t>(w1_slices) *
+                                  static_cast<size_t>(shared_h_stride_t_) * static_cast<size_t>(latent_dim_));
             }
         }
+        if (out_slots == nullptr) {
+            pair_out_.assign(static_cast<size_t>(T) * static_cast<size_t>(topk) * latent_dim_, 0.0f);
+        }
 
-        next_task_.store(0, std::memory_order_relaxed);
-        w1_done_.store(0, std::memory_order_relaxed);
-        next_w2_.store(0, std::memory_order_relaxed);
-        done_workers_.store(0, std::memory_order_relaxed);
+        const uint64_t next_ep = epoch_.load(std::memory_order_relaxed) + 1;
+        Job& j = jobs_[next_ep & (kJobRing - 1)];
+        j.layer_base = layer_base;
+        j.blob_bytes = blob_bytes;
+        j.w1_bytes = w1_bytes;
+        j.clamp_s = clamp_s;
+        j.inv_clamp = 1.0f / clamp_s;
+        j.T = T;
+        j.topk = topk;
+        j.n_groups = n_groups;
+        j.groups.assign(groups, groups + n_groups);
+        j.tokens = tokens;
+        j.weights = weights;
+        j.pair_slots = pair_slots;
+        j.out_slots = out_slots;
+        j.compact_out = compact_out;
+        j.row_slice_mode = row_slice;
+        j.shared_h_stride_t = shared_h_stride_t_;
+        j.w1_slices = w1_slices;
+        j.total_w1 = n_groups * w1_slices;
+        j.total_done = n_groups;
+        j.next_task.store(0, std::memory_order_relaxed);
+        j.done_tasks.store(0, std::memory_order_relaxed);
+        if (row_slice) {
+            for (int g = 0; g < n_groups; ++g) j.group_slices_done[g].store(0, std::memory_order_relaxed);
+        }
+
+        cur_job_ = &j;
         active_ = true;
 
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            epoch_.fetch_add(1, std::memory_order_release);
+        // Lock-free publish: only acquire mutex + cv_.notify_all() if at least one worker is parked.
+        if (sleeping_.load(std::memory_order_acquire) == 0) {
+            epoch_.store(next_ep, std::memory_order_release);
+        } else {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                epoch_.store(next_ep, std::memory_order_release);
+            }
+            cv_.notify_all();
         }
-        cv_.notify_all();
     }
 
     void wait_only() {
         if (!active_) return;
-        while (done_workers_.load(std::memory_order_acquire) < n_workers_) {
+        Job& j = *cur_job_;
+        run_job(j, host_h_fp32_, host_o_fp32_);
+        while (j.done_tasks.load(std::memory_order_acquire) < j.total_done) {
             moengine::platform::cpu_relax();
         }
         active_ = false;
@@ -406,18 +528,20 @@ public:
 
     void wait(float* out_buf) {
         if (!active_) return;
-        while (done_workers_.load(std::memory_order_acquire) < n_workers_) {
+        Job& j = *cur_job_;
+        run_job(j, host_h_fp32_, host_o_fp32_);
+        while (j.done_tasks.load(std::memory_order_acquire) < j.total_done) {
             moengine::platform::cpu_relax();
         }
         active_ = false;
-        if (out_slots_ != nullptr) return;
-        const size_t total = static_cast<size_t>(T_) * latent_dim_;
+        if (j.out_slots != nullptr) return;
+        const size_t total = static_cast<size_t>(j.T) * latent_dim_;
         std::memset(out_buf, 0, total * sizeof(float));
         // Sum every (token, slot) pair in fixed slot order, independent of which worker computed it.
-        for (int t = 0; t < T_; ++t) {
+        for (int t = 0; t < j.T; ++t) {
             float* dst = out_buf + static_cast<size_t>(t) * latent_dim_;
-            const float* base = pair_out_.data() + static_cast<size_t>(t) * topk_ * latent_dim_;
-            for (int s = 0; s < topk_; ++s) {
+            const float* base = pair_out_.data() + static_cast<size_t>(t) * j.topk * latent_dim_;
+            for (int s = 0; s < j.topk; ++s) {
                 const float* src = base + static_cast<size_t>(s) * latent_dim_;
                 for (int k = 0; k < latent_dim_; ++k) dst[k] += src[k];
             }
@@ -426,18 +550,176 @@ public:
 
 private:
     static constexpr int kBatch = 8;
-    static constexpr int kW1SliceRows = 256;
-    static constexpr int kW2SliceRows = 64;
-    // A worker spins this real-clock window after its last layer before parking on the condition variable: the 28
-    // MoE layers of a decode window are ~400 us apart, so a pause-count spin (~12 us) put every worker on the futex
-    // between every pair of layers. Matches upstream mistral5's doorbell spin shape.
-    static constexpr std::chrono::milliseconds kSpinWindow{1};
+    static constexpr int kW1SliceRows = 128;
+    static constexpr uint64_t kJobRing = 16;
+    static constexpr int kMaxRowSliceGroups = 64;
+    static constexpr std::chrono::milliseconds kSpinWindow{4};
     static constexpr unsigned kSpinClockMask = 255u;
+
+    struct Job {
+        const uint8_t* layer_base = nullptr;
+        uint64_t blob_bytes = 0;
+        size_t w1_bytes = 0;
+        float clamp_s = 1.0f;
+        float inv_clamp = 1.0f;
+        int T = 0;
+        int topk = 0;
+        int n_groups = 0;
+        std::vector<CpuExpertGroup> groups;
+        const int32_t* tokens = nullptr;
+        const float* weights = nullptr;
+        const int32_t* pair_slots = nullptr;
+        float* out_slots = nullptr;
+        bool compact_out = false;
+        bool row_slice_mode = false;
+        int shared_h_stride_t = 16;
+        int w1_slices = 0;
+        int total_w1 = 0;
+        int total_done = 0;
+        alignas(64) std::atomic<int> next_task{0};
+        alignas(64) std::atomic<int> done_tasks{0};
+        std::atomic<int> group_slices_done[kMaxRowSliceGroups];
+    };
+
+    void run_job(Job& j, std::vector<float>& h_fp32, std::vector<float>& o_fp32) {
+        using ActBlk = moengine::kernels::Mxfp4ActBlock32;
+        const size_t w1_row_bytes = static_cast<size_t>(latent_dim_ / 32) * 17;
+
+        if (!j.row_slice_mode) {
+            const ActBlk* x_ptrs[kBatch];
+            float* h_ptrs[kBatch];
+            const float* hc_ptrs[kBatch];
+            float* o_ptrs[kBatch];
+            const int total_tiles = ff_dim_ / 32;
+
+            while (true) {
+                int gi = j.next_task.fetch_add(1, std::memory_order_relaxed);
+                if (gi >= j.n_groups) break;
+                const CpuExpertGroup& cg = j.groups[static_cast<size_t>(gi)];
+                const uint8_t* blob = j.layer_base + static_cast<uint64_t>(cg.expert_id) * j.blob_bytes;
+                const uint8_t* w1 = blob;
+                const uint8_t* w2 = blob + j.w1_bytes;
+
+                for (int p = cg.p0; p < cg.p1; p += kBatch) {
+                    int nt = std::min(kBatch, cg.p1 - p);
+                    for (int k = 0; k < nt; ++k) {
+                        int tok = j.tokens[p + k];
+                        x_ptrs[k] = x_act_.data() + static_cast<size_t>(tok) * x_nb_;
+                        h_ptrs[k] = h_fp32.data() + static_cast<size_t>(k) * ff_dim_;
+                        hc_ptrs[k] = h_ptrs[k];
+                        o_ptrs[k] = o_fp32.data() + static_cast<size_t>(k) * latent_dim_;
+                        std::memset(o_ptrs[k], 0, static_cast<size_t>(latent_dim_) * sizeof(float));
+                    }
+                    mxfp4_act_rows_cpu(w1, w1_row_bytes, latent_dim_, x_ptrs, nt, h_ptrs, 0, ff_dim_);
+                    for (int k = 0; k < nt; ++k) {
+                        float* hr = h_ptrs[k];
+                        for (int r = 0; r < ff_dim_; ++r) {
+                            float v = hr[r];
+                            if (v > 0.0f) {
+                                const float c = j.clamp_s * std::tanh(v * j.inv_clamp);
+                                hr[r] = c * c;
+                            } else {
+                                hr[r] = 0.0f;
+                            }
+                        }
+                    }
+                    mxfp4_w2_colmajor_sparse_cpu(w2, latent_dim_, 0, total_tiles, hc_ptrs, nt, o_ptrs);
+                    for (int k = 0; k < nt; ++k) {
+                        const float* src = o_ptrs[k];
+                        if (j.out_slots != nullptr) {
+                            const int idx = j.compact_out ? (p + k) : j.pair_slots[p + k];
+                            std::memcpy(j.out_slots + static_cast<size_t>(idx) * latent_dim_, src,
+                                        static_cast<size_t>(latent_dim_) * sizeof(float));
+                        } else {
+                            int slot = j.pair_slots[p + k];
+                            float wt = j.weights[p + k];
+                            float* dst = pair_out_.data() + static_cast<size_t>(slot) * latent_dim_;
+                            for (int r = 0; r < latent_dim_; ++r) dst[r] = wt * src[r];
+                        }
+                    }
+                }
+                j.done_tasks.fetch_add(1, std::memory_order_release);
+            }
+            return;
+        }
+
+        // Single-pass fused W1 + sparse col-major W2 row-sliced mode: ZERO W1->W2 spin barrier!
+        const ActBlk* x_ptrs[kRowSliceMaxT];
+        float* h_ptrs[kRowSliceMaxT];
+        const float* hc_ptrs[kRowSliceMaxT];
+        float* o_ptrs[kRowSliceMaxT];
+        const size_t st_t = static_cast<size_t>(j.shared_h_stride_t);
+        const size_t slice_stride = st_t * static_cast<size_t>(latent_dim_);
+        const size_t grp_stride = static_cast<size_t>(j.w1_slices) * slice_stride;
+
+        while (true) {
+            int task = j.next_task.fetch_add(1, std::memory_order_relaxed);
+            if (task >= j.total_w1) break;
+            int gi = task / j.w1_slices;
+            int si = task % j.w1_slices;
+            int r0 = si * kW1SliceRows;
+            int r1 = std::min(ff_dim_, r0 + kW1SliceRows);
+            const int nr = r1 - r0;
+            const CpuExpertGroup& cg = j.groups[static_cast<size_t>(gi)];
+            int nt = cg.p1 - cg.p0;
+            const uint8_t* blob = j.layer_base + static_cast<uint64_t>(cg.expert_id) * j.blob_bytes;
+            const uint8_t* w1 = blob + static_cast<size_t>(r0) * w1_row_bytes;
+            const uint8_t* w2 = blob + j.w1_bytes;
+            float* sbase = slice_out_.data() + static_cast<size_t>(gi) * grp_stride + static_cast<size_t>(si) * slice_stride;
+            for (int k = 0; k < nt; ++k) {
+                int tok = j.tokens[cg.p0 + k];
+                x_ptrs[k] = x_act_.data() + static_cast<size_t>(tok) * x_nb_;
+                h_ptrs[k] = h_fp32.data() + static_cast<size_t>(k) * kW1SliceRows;
+                hc_ptrs[k] = h_ptrs[k];
+                o_ptrs[k] = sbase + static_cast<size_t>(k) * latent_dim_;
+                std::memset(o_ptrs[k], 0, static_cast<size_t>(latent_dim_) * sizeof(float));
+            }
+            mxfp4_act_rows_cpu(w1, w1_row_bytes, latent_dim_, x_ptrs, nt, h_ptrs, 0, nr);
+            for (int k = 0; k < nt; ++k) {
+                float* hr = h_ptrs[k];
+                for (int r = 0; r < nr; ++r) {
+                    float v = hr[r];
+                    if (v > 0.0f) {
+                        const float c = j.clamp_s * std::tanh(v * j.inv_clamp);
+                        hr[r] = c * c;
+                    } else {
+                        hr[r] = 0.0f;
+                    }
+                }
+            }
+            mxfp4_w2_colmajor_sparse_cpu(w2, latent_dim_, r0 / 32, nr / 32, hc_ptrs, nt, o_ptrs);
+
+            // Last slice of expert `gi` reduces the partial slice outputs directly into `out_slots` / `pair_out_`.
+            if (j.group_slices_done[gi].fetch_add(1, std::memory_order_acq_rel) == j.w1_slices - 1) {
+                const float* gbase = slice_out_.data() + static_cast<size_t>(gi) * grp_stride;
+                for (int k = 0; k < nt; ++k) {
+                    float* dst = nullptr;
+                    float wt = 1.0f;
+                    if (j.out_slots != nullptr) {
+                        const int idx = j.compact_out ? (cg.p0 + k) : j.pair_slots[cg.p0 + k];
+                        dst = j.out_slots + static_cast<size_t>(idx) * latent_dim_;
+                    } else {
+                        int slot = j.pair_slots[cg.p0 + k];
+                        wt = j.weights[cg.p0 + k];
+                        dst = pair_out_.data() + static_cast<size_t>(slot) * latent_dim_;
+                    }
+                    const float* s0 = gbase + static_cast<size_t>(k) * latent_dim_;
+                    std::memcpy(dst, s0, static_cast<size_t>(latent_dim_) * sizeof(float));
+                    for (int s = 1; s < j.w1_slices; ++s) {
+                        const float* ss = gbase + static_cast<size_t>(s) * slice_stride + static_cast<size_t>(k) * latent_dim_;
+                        for (int r = 0; r < latent_dim_; ++r) dst[r] += ss[r];
+                    }
+                    if (j.out_slots == nullptr) {
+                        for (int r = 0; r < latent_dim_; ++r) dst[r] *= wt;
+                    }
+                }
+                j.done_tasks.fetch_add(1, std::memory_order_release);
+            }
+        }
+    }
 
     void worker_loop(int /*ti*/) {
         std::vector<float> h_fp32(static_cast<size_t>(kRowSliceMaxT) * static_cast<size_t>(ff_dim_));
-        std::vector<float> h_deq(static_cast<size_t>(kBatch) * static_cast<size_t>(ff_dim_));
-        std::vector<float> h_scales(static_cast<size_t>(kBatch) * static_cast<size_t>(h_nb_));
         std::vector<float> o_fp32(static_cast<size_t>(kRowSliceMaxT) * static_cast<size_t>(latent_dim_));
         uint64_t seen = 0;
 
@@ -455,173 +737,14 @@ private:
             }
             if (cur == seen) {
                 std::unique_lock<std::mutex> lk(mu_);
+                sleeping_.fetch_add(1, std::memory_order_acq_rel);
                 cv_.wait(lk, [&]() { return epoch_.load(std::memory_order_acquire) != seen || stop_; });
+                sleeping_.fetch_sub(1, std::memory_order_acq_rel);
                 cur = epoch_.load(std::memory_order_acquire);
             }
             if (stop_) return;
             seen = cur;
-
-            const size_t w1_row_bytes = static_cast<size_t>(latent_dim_ / 32) * 17;
-            const size_t w2_row_bytes = static_cast<size_t>(ff_dim_ / 32) * 17;
-
-            if (!row_slice_mode_) {
-                const float* xd_ptrs[kBatch];
-                const float* xs_ptrs[kBatch];
-                float* h_ptrs[kBatch];
-                const float* hd_ptrs[kBatch];
-                const float* hs_ptrs[kBatch];
-                float* o_ptrs[kBatch];
-
-                while (true) {
-                    int gi = next_task_.fetch_add(1, std::memory_order_relaxed);
-                    if (gi >= n_groups_) break;
-                    const CpuExpertGroup& cg = groups_[gi];
-                    const uint8_t* blob = layer_base_ + static_cast<uint64_t>(cg.expert_id) * blob_bytes_;
-                    const uint8_t* w1 = blob;
-                    const uint8_t* w2 = blob + w1_bytes_;
-
-                    for (int p = cg.p0; p < cg.p1; p += kBatch) {
-                        int nt = std::min(kBatch, cg.p1 - p);
-                        for (int j = 0; j < nt; ++j) {
-                            int tok = tokens_[p + j];
-                            xd_ptrs[j] = x_deq_.data() + static_cast<size_t>(tok) * latent_dim_;
-                            xs_ptrs[j] = x_scales_.data() + static_cast<size_t>(tok) * x_nb_;
-                            h_ptrs[j] = h_fp32.data() + static_cast<size_t>(j) * ff_dim_;
-                            hd_ptrs[j] = h_deq.data() + static_cast<size_t>(j) * ff_dim_;
-                            hs_ptrs[j] = h_scales.data() + static_cast<size_t>(j) * h_nb_;
-                            o_ptrs[j] = o_fp32.data() + static_cast<size_t>(j) * latent_dim_;
-                        }
-                        mxfp4_mxfp8_deq_rows_cpu(w1, w1_row_bytes, latent_dim_, xd_ptrs, xs_ptrs, nt, h_ptrs, 0,
-                                                 ff_dim_);
-                        for (int j = 0; j < nt; ++j) {
-                            float* hr = h_ptrs[j];
-                            for (int r = 0; r < ff_dim_; ++r) {
-                                float v = hr[r];
-                                if (v > 0.0f) {
-                                    const float c = clamp_s_ * std::tanh(v * inv_clamp_);
-                                    hr[r] = c * c;
-                                } else {
-                                    hr[r] = 0.0f;
-                                }
-                            }
-                            quantize_f32_to_mxfp8_deq_cpu(
-                                hr, ff_dim_, h_deq.data() + static_cast<size_t>(j) * ff_dim_,
-                                h_scales.data() + static_cast<size_t>(j) * h_nb_);
-                        }
-                        mxfp4_mxfp8_deq_rows_cpu(w2, w2_row_bytes, ff_dim_, hd_ptrs, hs_ptrs, nt, o_ptrs, 0,
-                                                 latent_dim_);
-                        for (int j = 0; j < nt; ++j) {
-                            const float* src = o_ptrs[j];
-                            if (out_slots_ != nullptr) {
-                                const int idx = compact_out_ ? (p + j) : pair_slots_[p + j];
-                                std::memcpy(out_slots_ + static_cast<size_t>(idx) * latent_dim_, src,
-                                            static_cast<size_t>(latent_dim_) * sizeof(float));
-                            } else {
-                                int slot = pair_slots_[p + j];
-                                float wt = weights_[p + j];
-                                float* dst = pair_out_.data() + static_cast<size_t>(slot) * latent_dim_;
-                                for (int r = 0; r < latent_dim_; ++r) dst[r] = wt * src[r];
-                            }
-                        }
-                    }
-                }
-            } else {
-                // Row-sliced decode mode (T <= kRowSliceMaxT, n_groups_ < n_workers_): all cores cooperate on W1 then W2!
-                const int w1_slices = (ff_dim_ + kW1SliceRows - 1) / kW1SliceRows;
-                const int w2_slices = (latent_dim_ + kW2SliceRows - 1) / kW2SliceRows;
-                const int total_w1 = n_groups_ * w1_slices;
-                const int total_w2 = n_groups_ * w2_slices;
-                const float* xd_ptrs[kRowSliceMaxT];
-                const float* xs_ptrs[kRowSliceMaxT];
-                float* h_ptrs[kRowSliceMaxT];
-                const float* hd_ptrs[kRowSliceMaxT];
-                const float* hs_ptrs[kRowSliceMaxT];
-                float* o_ptrs[kRowSliceMaxT];
-                const size_t st_t = static_cast<size_t>(shared_h_stride_t_);
-
-                // Phase 1: W1 slices -> inline quantize+decode into shared_h_deq_/shared_h_scales_ (zero gathers in W2!).
-                while (true) {
-                    int task = next_task_.fetch_add(1, std::memory_order_relaxed);
-                    if (task >= total_w1) break;
-                    int gi = task / w1_slices;
-                    int si = task % w1_slices;
-                    int r0 = si * kW1SliceRows;
-                    int r1 = std::min(ff_dim_, r0 + kW1SliceRows);
-                    const CpuExpertGroup& cg = groups_[gi];
-                    int nt = cg.p1 - cg.p0;
-                    const uint8_t* w1 =
-                        layer_base_ + static_cast<uint64_t>(cg.expert_id) * blob_bytes_ + static_cast<size_t>(r0) * w1_row_bytes;
-                    const int nr = r1 - r0;
-                    for (int j = 0; j < nt; ++j) {
-                        int tok = tokens_[cg.p0 + j];
-                        xd_ptrs[j] = x_deq_.data() + static_cast<size_t>(tok) * latent_dim_;
-                        xs_ptrs[j] = x_scales_.data() + static_cast<size_t>(tok) * x_nb_;
-                        h_ptrs[j] = h_fp32.data() + static_cast<size_t>(j) * kW1SliceRows;
-                    }
-                    mxfp4_mxfp8_deq_rows_cpu(w1, w1_row_bytes, latent_dim_, xd_ptrs, xs_ptrs, nt, h_ptrs, 0, nr);
-                    for (int j = 0; j < nt; ++j) {
-                        float* hr = h_ptrs[j];
-                        for (int k = 0; k < nr; ++k) {
-                            float v = hr[k];
-                            if (v > 0.0f) {
-                                const float c = clamp_s_ * std::tanh(v * inv_clamp_);
-                                hr[k] = c * c;
-                            } else {
-                                hr[k] = 0.0f;
-                            }
-                        }
-                        const size_t row_idx = static_cast<size_t>(gi) * st_t + static_cast<size_t>(j);
-                        quantize_f32_to_mxfp8_deq_cpu(
-                            hr, nr,
-                            shared_h_deq_.data() + row_idx * static_cast<size_t>(ff_dim_) + static_cast<size_t>(r0),
-                            shared_h_scales_.data() + row_idx * static_cast<size_t>(h_nb_) +
-                                static_cast<size_t>(r0 / 32));
-                    }
-                    w1_done_.fetch_add(1, std::memory_order_release);
-                }
-
-                // Spin barrier until all W1 slices are written into shared_h_deq_/shared_h_scales_.
-                while (w1_done_.load(std::memory_order_acquire) < total_w1) {
-                    moengine::platform::cpu_relax();
-                }
-
-                // Phase 2: W2 slices
-                while (true) {
-                    int task = next_w2_.fetch_add(1, std::memory_order_relaxed);
-                    if (task >= total_w2) break;
-                    int gi = task / w2_slices;
-                    int si = task % w2_slices;
-                    int r0 = si * kW2SliceRows;
-                    int r1 = std::min(latent_dim_, r0 + kW2SliceRows);
-                    const CpuExpertGroup& cg = groups_[gi];
-                    int nt = cg.p1 - cg.p0;
-                    const uint8_t* w2 = layer_base_ + static_cast<uint64_t>(cg.expert_id) * blob_bytes_ + w1_bytes_ +
-                                        static_cast<size_t>(r0) * w2_row_bytes;
-                    const int nr = r1 - r0;
-                    for (int j = 0; j < nt; ++j) {
-                        const size_t row_idx = static_cast<size_t>(gi) * st_t + static_cast<size_t>(j);
-                        hd_ptrs[j] = shared_h_deq_.data() + row_idx * static_cast<size_t>(ff_dim_);
-                        hs_ptrs[j] = shared_h_scales_.data() + row_idx * static_cast<size_t>(h_nb_);
-                        o_ptrs[j] = o_fp32.data() + static_cast<size_t>(j) * kW2SliceRows;
-                    }
-                    mxfp4_mxfp8_deq_rows_cpu(w2, w2_row_bytes, ff_dim_, hd_ptrs, hs_ptrs, nt, o_ptrs, 0, nr);
-                    for (int j = 0; j < nt; ++j) {
-                        const float* src = o_ptrs[j];
-                        if (out_slots_ != nullptr) {
-                            const int idx = compact_out_ ? (cg.p0 + j) : pair_slots_[cg.p0 + j];
-                            std::memcpy(out_slots_ + static_cast<size_t>(idx) * latent_dim_ + r0, src,
-                                        static_cast<size_t>(nr) * sizeof(float));
-                        } else {
-                            int slot = pair_slots_[cg.p0 + j];
-                            float wt = weights_[cg.p0 + j];
-                            float* dst = pair_out_.data() + static_cast<size_t>(slot) * latent_dim_ + r0;
-                            for (int k = 0; k < nr; ++k) dst[k] = wt * src[k];
-                        }
-                    }
-                }
-            }
-
-            done_workers_.fetch_add(1, std::memory_order_release);
+            run_job(jobs_[cur & (kJobRing - 1)], h_fp32, o_fp32);
         }
     }
 
@@ -632,39 +755,21 @@ private:
     int h_nb_ = 0;
     int shared_h_stride_t_ = 16;
 
-    std::vector<float> x_deq_;
-    std::vector<float> x_scales_;
-    std::vector<float> shared_h_deq_;
-    std::vector<float> shared_h_scales_;
+    std::vector<moengine::kernels::Mxfp4ActBlock32> x_act_;
+    std::vector<float> slice_out_;
+    std::vector<float> host_h_fp32_;
+    std::vector<float> host_o_fp32_;
     std::vector<float> pair_out_;
     std::vector<std::thread> workers_;
 
     std::mutex mu_;
     std::condition_variable cv_;
-    std::atomic<uint64_t> epoch_{0};
+    alignas(64) std::atomic<uint64_t> epoch_{0};
+    alignas(64) std::atomic<int> sleeping_{0};
     bool stop_ = false;
     bool active_ = false;
-
-    const uint8_t* layer_base_ = nullptr;
-    uint64_t blob_bytes_ = 0;
-    size_t w1_bytes_ = 0;
-    float clamp_s_ = 1.0f;
-    float inv_clamp_ = 1.0f;
-    int T_ = 0;
-    int topk_ = 0;
-    const CpuExpertGroup* groups_ = nullptr;
-    int n_groups_ = 0;
-    const int32_t* tokens_ = nullptr;
-    const float* weights_ = nullptr;
-    const int32_t* pair_slots_ = nullptr;
-    float* out_slots_ = nullptr;
-    bool compact_out_ = false;
-    bool row_slice_mode_ = false;
-
-    std::atomic<int> next_task_{0};
-    std::atomic<int> w1_done_{0};
-    std::atomic<int> next_w2_{0};
-    std::atomic<int> done_workers_{0};
+    Job* cur_job_ = nullptr;
+    Job jobs_[kJobRing];
 };
 
 }  // namespace moengine::models::nemochonk

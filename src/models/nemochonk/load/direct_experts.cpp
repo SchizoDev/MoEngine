@@ -36,6 +36,42 @@ void repack_mxfp4_matrix(const uint8_t* weight_u8, const uint8_t* scale_u8, uint
     }
 }
 
+// Bit-exact col-major tiled repack of MXFP4 W2 [rows=n_in, cols=n_ff]:
+// `n_tiles = cols / 32` tiles of `rows * 17` bytes each (exact same byte count as row-major):
+//   [0 .. rows-1]:             UE8M0 scales[r] = scale_u8[r * n_tiles + b]
+//   [rows + c*(rows/2) ..]:    column c (j = 32*b + c), packed in 32-row chunks (lo=r+i, hi=r+16+i) for AVX2/CUDA.
+void repack_mxfp4_w2_colmajor(const uint8_t* weight_u8, const uint8_t* scale_u8, uint8_t* dst_blocks, int rows,
+                              int cols) {
+    const int n_tiles = cols / 32;
+    const size_t in_row_bytes = static_cast<size_t>(cols / 2);
+    const size_t col_bytes = static_cast<size_t>(rows / 2);
+    const size_t tile_bytes = static_cast<size_t>(rows) * 17;
+
+    for (int b = 0; b < n_tiles; ++b) {
+        uint8_t* tile_scales = dst_blocks + static_cast<size_t>(b) * tile_bytes;
+        uint8_t* tile_cols = tile_scales + static_cast<size_t>(rows);
+        for (int r = 0; r < rows; ++r) {
+            tile_scales[r] = scale_u8[static_cast<size_t>(r) * n_tiles + b];
+        }
+        const size_t tile_in_off = static_cast<size_t>(b) * 16;
+        for (int r_blk = 0; r_blk < rows; r_blk += 32) {
+            const size_t out_blk_off = static_cast<size_t>(r_blk >> 1);
+            for (int i = 0; i < 16; ++i) {
+                const uint8_t* src_lo = weight_u8 + static_cast<size_t>(r_blk + i) * in_row_bytes + tile_in_off;
+                const uint8_t* src_hi = weight_u8 + static_cast<size_t>(r_blk + 16 + i) * in_row_bytes + tile_in_off;
+                for (int k = 0; k < 16; ++k) {
+                    const uint8_t b_lo = src_lo[k];
+                    const uint8_t b_hi = src_hi[k];
+                    tile_cols[static_cast<size_t>(2 * k + 0) * col_bytes + out_blk_off + i] =
+                        static_cast<uint8_t>((b_lo & 0x0Fu) | ((b_hi & 0x0Fu) << 4));
+                    tile_cols[static_cast<size_t>(2 * k + 1) * col_bytes + out_blk_off + i] =
+                        static_cast<uint8_t>((b_lo >> 4) | (b_hi & 0xF0u));
+                }
+            }
+        }
+    }
+}
+
 uint64_t direct_expert_layer_bytes(const DirectMeta& meta) {
     return static_cast<uint64_t>(meta.num_experts) * meta.expert_blob_bytes();
 }
@@ -152,8 +188,8 @@ bool build_direct_experts(const safetensors::ShardIndex& index, const DirectMeta
                 uint8_t* dst = arena + static_cast<uint64_t>(tk.moe_idx) * layer_bytes +
                                static_cast<uint64_t>(tk.expert) * blob_bytes;
                 repack_mxfp4_matrix(w1_u8.data(), s1_u8.data(), dst, meta.expert_hidden_dim, meta.expert_latent_dim);
-                repack_mxfp4_matrix(w2_u8.data(), s2_u8.data(), dst + w1_bytes, meta.expert_latent_dim,
-                                    meta.expert_hidden_dim);
+                repack_mxfp4_w2_colmajor(w2_u8.data(), s2_u8.data(), dst + w1_bytes, meta.expert_latent_dim,
+                                         meta.expert_hidden_dim);
                 if (layer_done && tk.moe_idx >= 0 && tk.moe_idx < total_layers) {
                     layer_done[static_cast<size_t>(tk.moe_idx)].fetch_add(1, std::memory_order_relaxed);
                 }

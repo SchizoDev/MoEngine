@@ -411,8 +411,33 @@ wide_residual_write_kernel(float* __restrict__ streams, const float* __restrict_
         ret_s[s] = fmaf(sigmoidf(-retention_logit[s]), -max_forget, 1.0f);
     }
     const int64_t row = static_cast<int64_t>(t) * dim;
-    const int c0 = static_cast<int>(blockIdx.x) * kWriteThreads * kWritePer + static_cast<int>(threadIdx.x);
     float* base = streams + static_cast<int64_t>(t) * n_streams * dim;
+    if ((dim & 3) == 0) {
+        const int dim4 = dim >> 2;
+        const int v = static_cast<int>(blockIdx.x) * kWriteThreads + static_cast<int>(threadIdx.x);
+        if (v >= dim4) return;
+        const float4* u4 = reinterpret_cast<const float4*>(update + row);
+        const float4* e4 = extra_update ? reinterpret_cast<const float4*>(extra_update + row) : nullptr;
+        float4 u = u4[v];
+        if (e4) {
+            const float4 e = e4[v];
+            u.x += e.x;
+            u.y += e.y;
+            u.z += e.z;
+            u.w += e.w;
+        }
+        float4* base4 = reinterpret_cast<float4*>(base);
+        for (int s = 0; s < n_streams; ++s) {
+            float4* p = base4 + static_cast<int64_t>(s) * dim4 + v;
+            const float4 x = *p;
+            const float ws = w_s[s];
+            const float rs = ret_s[s];
+            *p = make_float4(bf16_round(fmaf(u.x, ws, x.x * rs)), bf16_round(fmaf(u.y, ws, x.y * rs)),
+                             bf16_round(fmaf(u.z, ws, x.z * rs)), bf16_round(fmaf(u.w, ws, x.w * rs)));
+        }
+        return;
+    }
+    const int c0 = static_cast<int>(blockIdx.x) * kWriteThreads * kWritePer + static_cast<int>(threadIdx.x);
 #pragma unroll
     for (int k = 0; k < kWritePer; ++k) {
         const int c = c0 + k * kWriteThreads;

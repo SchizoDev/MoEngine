@@ -599,17 +599,44 @@ __device__ __forceinline__ void mx_a8_mmvq_stage(const uint8_t* __restrict__ w_b
         const int64_t sb_off = (int64_t) (u >> 2) * kMxBlock;
         const int sub = u & 3;
         const int code_off = 4 + 32 * sub + 4 * t;
-        uint32_t a0[4], a1[4];
         const uint8_t* ba = wra + sb_off;
         const uint8_t* qa = ba + code_off;
         const uint32_t wa0 = ld_mx_u32<WPB>(qa);
         const uint32_t wa1 = ld_mx_u32<WPB>(qa + 16);
+        const float dwa = mxmma::ue8m0_f32(__ldg(ba + sub));
+        float dwb = 1.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+        uint32_t a8[4] = {wa0, 0u, wa1, 0u};
+        if constexpr (RPB == 16) {
+            const uint8_t* bb = wrb + sb_off;
+            const uint8_t* qb = bb + code_off;
+            a8[1] = ld_mx_u32<WPB>(qb);
+            a8[3] = ld_mx_u32<WPB>(qb + 16);
+            dwb = mxmma::ue8m0_f32(__ldg(bb + sub));
+        }
+#pragma unroll
+        for (int ct = 0; ct < CT; ++ct) {
+            if (ct > 0 && col0 + 8 * ct >= ncols) break;   // block-uniform
+            const uint8_t* xb = xg[ct] ? xg[ct] + sb_off + code_off : nullptr;
+            const uint32_t q0 = xb ? __ldg(reinterpret_cast<const uint32_t*>(xb)) : 0u;
+            const uint32_t q1 = xb ? __ldg(reinterpret_cast<const uint32_t*>(xb + 16)) : 0u;
+            const float d0 = x0[ct] ? mxmma::ue8m0_f32(__ldg(x0[ct] + sb_off + sub)) : 0.0f;
+            const float d1 = x1[ct] ? mxmma::ue8m0_f32(__ldg(x1[ct] + sb_off + sub)) : 0.0f;
+            float c[4];
+            mxmma::mma_e4m3_k32(c, a8, q0, q1, kZero);
+            acc[ct][s][0] = __fmaf_rn(__fmul_rn(d0, dwa), c[0], acc[ct][s][0]);
+            acc[ct][s][1] = __fmaf_rn(__fmul_rn(d1, dwa), c[1], acc[ct][s][1]);
+            if constexpr (RPB == 16) {
+                acc[ct][s][2] = __fmaf_rn(__fmul_rn(d0, dwb), c[2], acc[ct][s][2]);
+                acc[ct][s][3] = __fmaf_rn(__fmul_rn(d1, dwb), c[3], acc[ct][s][3]);
+            }
+        }
+#else
+        uint32_t a0[4], a1[4];
         a0[0] = mxmma::e4m3x2_half2(wa0);
         a0[2] = mxmma::e4m3x2_half2(wa0 >> 16);
         a1[0] = mxmma::e4m3x2_half2(wa1);
         a1[2] = mxmma::e4m3x2_half2(wa1 >> 16);
-        const float dwa = mxmma::ue8m0_f32(__ldg(ba + sub));
-        float dwb = 1.0f;
         if constexpr (RPB == 16) {
             const uint8_t* bb = wrb + sb_off;
             const uint8_t* qb = bb + code_off;
@@ -646,6 +673,7 @@ __device__ __forceinline__ void mx_a8_mmvq_stage(const uint8_t* __restrict__ w_b
                 acc[ct][s][3] = __fmaf_rn(__fmul_rn(d1, dwb), c[3], acc[ct][s][3]);
             }
         }
+#endif
     }
 #pragma unroll
     for (int ct = 0; ct < CT; ++ct) {
@@ -706,6 +734,38 @@ __global__ void __launch_bounds__(32 * WPB) mx_a8_mmvq_kernel(const uint8_t* __r
     const int64_t x_col_bytes = row_bytes<46>(n_in);
     mx_a8_mmvq_stage<CT, WPB, RPB>(W, X, Y, n_in, ncols, x_col_bytes, (int64_t) n_out, (int) blockIdx.x * RPB,
                                    (int) blockIdx.y * 8 * CT, (int) threadIdx.x, s_part);
+}
+
+struct MxA8MultiArgs {
+    const uint8_t* w[3];
+    float* y[3];
+    int rb_end[3];   // cumulative 16-row block offsets
+    int ld_y[3];
+    int n_mats;
+};
+
+template <int CT, int WPB>
+__global__ void __launch_bounds__(32 * WPB) mx_a8_mmvq_multi_kernel(MxA8MultiArgs args,
+                                                                    const uint8_t* __restrict__ X, int n_in,
+                                                                    int ncols) {
+    __shared__ float s_part[8 * 16 * (WPB + 1)];
+    pdl_launch_dependents();
+    pdl_wait();
+    const int bx = static_cast<int>(blockIdx.x);
+    int m = 0;
+    int rb_start = 0;
+    if (bx >= args.rb_end[0]) {
+        m = 1;
+        rb_start = args.rb_end[0];
+        if (args.n_mats > 2 && bx >= args.rb_end[1]) {
+            m = 2;
+            rb_start = args.rb_end[1];
+        }
+    }
+    const int64_t x_col_bytes = row_bytes<46>(n_in);
+    mx_a8_mmvq_stage<CT, WPB, 16>(args.w[m], X, args.y[m], n_in, ncols, x_col_bytes, static_cast<int64_t>(args.ld_y[m]),
+                                  (bx - rb_start) * 16, static_cast<int>(blockIdx.y) * 8 * CT,
+                                  static_cast<int>(threadIdx.x), s_part);
 }
 
 // MXFP8 weight x MXFP8 activation decode MMVQ: 1 warp per output row, reusing each loaded weight superblock across
@@ -851,6 +911,73 @@ void native_mxfp8_a8_mmvq(const void* weights, const void* x_mxfp8, float* y, in
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("native_mxfp8_a8_mmvq launch: ") + cudaGetErrorString(e));
+}
+
+void native_mxfp8_a8_mmvq_multi(const Mxfp8A8MultiDesc& desc, const void* x_mxfp8, int n_in, int ncols, void* stream) {
+    if (desc.n <= 0 || desc.n > 3 || n_in <= 0 || n_in % 128 != 0 || ncols <= 0)
+        throw std::invalid_argument("native_mxfp8_a8_mmvq_multi: invalid shape or matrix count");
+    if (!x_mxfp8) throw std::invalid_argument("native_mxfp8_a8_mmvq_multi: null activation pointer");
+    if (desc.n == 1) {
+        if (desc.ld_y[0] == desc.n_out[0]) {
+            native_mxfp8_a8_mmvq(desc.weights[0], x_mxfp8, desc.y[0], n_in, desc.n_out[0], ncols, stream);
+            return;
+        }
+    }
+    bool all_fast = (reinterpret_cast<uintptr_t>(x_mxfp8) & 3) == 0;
+    MxA8MultiArgs args{};
+    args.n_mats = desc.n;
+    int total_rb = 0;
+    for (int i = 0; i < desc.n; ++i) {
+        if (!desc.weights[i] || !desc.y[i] || desc.n_out[i] <= 0)
+            throw std::invalid_argument("native_mxfp8_a8_mmvq_multi: null matrix or non-positive n_out");
+        const int ld = desc.ld_y[i] > 0 ? desc.ld_y[i] : desc.n_out[i];
+        if (desc.n_out[i] % kRowsPerBlock != 0 || (reinterpret_cast<uintptr_t>(desc.weights[i]) & 7) != 0 ||
+            (reinterpret_cast<uintptr_t>(desc.y[i]) & 3) != 0) {
+            all_fast = false;
+        }
+        args.w[i] = static_cast<const uint8_t*>(desc.weights[i]);
+        args.y[i] = desc.y[i];
+        args.ld_y[i] = ld;
+        total_rb += desc.n_out[i] / kRowsPerBlock;
+        args.rb_end[i] = total_rb;
+    }
+    if (!all_fast) {
+        for (int i = 0; i < desc.n; ++i) {
+            native_mxfp8_a8_mmvq(desc.weights[i], x_mxfp8, desc.y[i], n_in, desc.n_out[i], ncols, stream);
+        }
+        return;
+    }
+    const auto* x = static_cast<const uint8_t*>(x_mxfp8);
+    const auto s = static_cast<cudaStream_t>(stream);
+    const int ct = ncols <= 8 ? 1 : ncols <= 16 ? 2 : 4;
+    const int y_tiles = (ncols + 8 * ct - 1) / (8 * ct);
+    const int nb = n_in / 32;
+    const dim3 grid(static_cast<unsigned>(total_rb), static_cast<unsigned>(y_tiles));
+    const int sms = device_sms(s);
+    const int blocks = total_rb * y_tiles;
+    const bool wide_32w = ct <= 2 && nb >= 128 && sms > 0 && blocks <= sms;
+    const bool mid_16w = ct <= 2 && sms > 0 && ((blocks <= 2 * sms && nb >= 48) || nb >= 96);
+    if (ct == 1) {
+        if (wide_32w) {
+            launch_pdl(mx_a8_mmvq_multi_kernel<1, 32>, grid, dim3(1024), 0, s, args, x, n_in, ncols);
+        } else if (mid_16w) {
+            launch_pdl(mx_a8_mmvq_multi_kernel<1, 16>, grid, dim3(512), 0, s, args, x, n_in, ncols);
+        } else {
+            launch_pdl(mx_a8_mmvq_multi_kernel<1, 8>, grid, dim3(256), 0, s, args, x, n_in, ncols);
+        }
+    } else if (ct == 2) {
+        if (wide_32w) {
+            launch_pdl(mx_a8_mmvq_multi_kernel<2, 32>, grid, dim3(1024), 0, s, args, x, n_in, ncols);
+        } else if (mid_16w) {
+            launch_pdl(mx_a8_mmvq_multi_kernel<2, 16>, grid, dim3(512), 0, s, args, x, n_in, ncols);
+        } else {
+            launch_pdl(mx_a8_mmvq_multi_kernel<2, 8>, grid, dim3(256), 0, s, args, x, n_in, ncols);
+        }
+    } else {
+        launch_pdl(mx_a8_mmvq_multi_kernel<4, 8>, grid, dim3(256), 0, s, args, x, n_in, ncols);
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("native_mxfp8_a8_mmvq_multi launch: ") + cudaGetErrorString(e));
 }
 
 void native_mxfp8_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {

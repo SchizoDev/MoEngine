@@ -191,7 +191,9 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
                 }
             }
             if (!use_mx8_grp) {
-                moengine::kernels::native_quantize_mxfp8(d_latent_in_, d_x_mx8_, m.expert_latent_dim, T, stream_);
+                moengine::kernels::mxfp4_act_quantize(
+                    d_latent_in_, static_cast<moengine::kernels::Mxfp4ActBlock32*>(d_x_mx8_), T, m.expert_latent_dim,
+                    stream_);
             }
 
             int n_pairs = T * m.num_experts_per_tok;
@@ -659,13 +661,15 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
                                     }
                                 }
                             } else {
-                                kernels::mxfp4_expert_w1_grouped_mxfp8(
-                                    d_x_mx8_, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_, d_h_mx8_, gpu_n_groups,
-                                    m.expert_latent_dim, m.expert_hidden_dim, m.squared_relu_clamp, stream_);
-                                kernels::mxfp4_expert_w2_grouped_mxfp8(
-                                    d_h_mx8_, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_, d_grp_weights_,
-                                    d_latent_out_, gpu_n_groups, m.expert_latent_dim, m.expert_hidden_dim, w1_bytes,
-                                    stream_, nullptr, d_grp_slots_, d_prefill_slots_);
+                                auto* x_act = static_cast<const moengine::kernels::Mxfp4ActBlock32*>(d_x_mx8_);
+                                auto* h_fp32 = static_cast<float*>(d_h_mx8_);
+                                moengine::kernels::mxfp4_expert_w1_grouped_fp32(
+                                    x_act, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_, h_fp32, m.expert_latent_dim,
+                                    m.expert_hidden_dim, m.squared_relu_clamp, gpu_n_groups, nullptr, stream_);
+                                moengine::kernels::mxfp4_expert_w2_colmajor_sparse(
+                                    h_fp32, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_, d_grp_weights_, d_latent_out_,
+                                    m.expert_latent_dim, m.expert_hidden_dim, gpu_n_groups, nullptr, d_grp_slots_,
+                                    d_prefill_slots_, stream_);
                             }
                         }
                         moe_prestarted = true;
@@ -786,7 +790,6 @@ void NemochonkSession::record_decode_doorbell_body(int T, bool save_gdp_snaps, b
     const int k_dim = m.gdp_n_qk_heads * m.gdp_num_householder * m.gdp_qk_head_dim;
     const int v_dim = m.gdp_n_v_heads * m.gdp_num_householder * m.gdp_v_head_dim;
     const int gdp_ch = q_dim + k_dim + v_dim;
-    const size_t w1_bytes = static_cast<size_t>(m.expert_w1_bytes());
     const int max_groups = T * m.num_experts_per_tok;
     const void* const* d_tbl = model_.expert_cache().d_expert_table_void();
 
@@ -844,17 +847,19 @@ void NemochonkSession::record_decode_doorbell_body(int T, bool save_gdp_snaps, b
                                             m.num_experts, T, m.num_experts_per_tok, m.expert_latent_dim, d_win_id_,
                                             d_grp_blobs_, d_grp_offsets_, d_grp_tokens_, d_grp_slots_,
                                             d_grp_weights_, d_hit_ng_, d_doorbell_, stream_);
-            moengine::kernels::native_quantize_mxfp8(d_latent_in_, d_x_mx8_, m.expert_latent_dim, T, stream_);
+            auto* x_act = static_cast<moengine::kernels::Mxfp4ActBlock32*>(d_x_mx8_);
+            auto* h_fp32 = static_cast<float*>(d_h_mx8_);
+            moengine::kernels::mxfp4_act_quantize(d_latent_in_, x_act, T, m.expert_latent_dim, stream_);
             cudaMemsetAsync(d_prefill_slots_, 0,
                             static_cast<size_t>(max_groups) * m.expert_latent_dim * sizeof(float),
                             static_cast<cudaStream_t>(stream_));
-            kernels::mxfp4_expert_w1_grouped_mxfp8(d_x_mx8_, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_,
-                                                   d_h_mx8_, max_groups, m.expert_latent_dim, m.expert_hidden_dim,
-                                                   m.squared_relu_clamp, stream_, d_hit_ng_);
-            kernels::mxfp4_expert_w2_grouped_mxfp8(d_h_mx8_, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_,
-                                                   d_grp_weights_, d_latent_out_, max_groups, m.expert_latent_dim,
-                                                   m.expert_hidden_dim, w1_bytes, stream_, d_hit_ng_, d_grp_slots_,
-                                                   d_prefill_slots_);
+            moengine::kernels::mxfp4_expert_w1_grouped_fp32(x_act, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_, h_fp32,
+                                                            m.expert_latent_dim, m.expert_hidden_dim,
+                                                            m.squared_relu_clamp, max_groups, d_hit_ng_, stream_);
+            moengine::kernels::mxfp4_expert_w2_colmajor_sparse(h_fp32, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_,
+                                                               d_grp_weights_, d_latent_out_, m.expert_latent_dim,
+                                                               m.expert_hidden_dim, max_groups, d_hit_ng_, d_grp_slots_,
+                                                               d_prefill_slots_, stream_);
             if (fork_moe) {
                 side_pdl.reset();
                 on_side_stream_ = false;
@@ -868,9 +873,20 @@ void NemochonkSession::record_decode_doorbell_body(int T, bool save_gdp_snaps, b
         kernels::wide_residual_read_rmsnorm(d_streams_, bw.attn_conn.read_logit, bw.attn_norm, d_normed_, T, m.dim,
                                             m.num_residuals, m.norm_eps, stream_, m.residual_in_fp32);
         if (bw.spec.mixer == load::MixerKind::Gdp) {
-            dense_linear3(d_normed_, bw.gdp.wq, d_gdp_qkv_in_, gdp_ch, bw.gdp.wk, d_gdp_qkv_in_ + q_dim, gdp_ch, bw.gdp.wv,
-                       d_gdp_qkv_in_ + q_dim + k_dim, gdp_ch, T);
-            dense_linear_packed(d_normed_, bw.gdp.wo_gate, d_gdp_gate_, T);
+            const uint64_t b0 = static_cast<uint64_t>(bw.gdp.wq.rows) * static_cast<uint64_t>(bw.gdp.wq.cols / 128) * 132ull;
+            const uint64_t b1 = static_cast<uint64_t>(bw.gdp.wk.rows) * static_cast<uint64_t>(bw.gdp.wk.cols / 128) * 132ull;
+            if (!bw.gdp.wq.bf16 && !bw.gdp.wk.bf16 && !bw.gdp.wv.bf16 && !bw.gdp.wo_gate.bf16 &&
+                bw.gdp.wk.planes == bw.gdp.wq.planes + b0 && bw.gdp.wv.planes == bw.gdp.wk.planes + b1 &&
+                bw.gdp.wq.cols == bw.gdp.wo_gate.cols) {
+                DenseMatrix qkv_mat = bw.gdp.wq;
+                qkv_mat.rows = gdp_ch;
+                dense_linear2(d_normed_, qkv_mat, d_gdp_qkv_in_, gdp_ch, bw.gdp.wo_gate, d_gdp_gate_,
+                              bw.gdp.wo_gate.rows, T);
+            } else {
+                dense_linear3(d_normed_, bw.gdp.wq, d_gdp_qkv_in_, gdp_ch, bw.gdp.wk, d_gdp_qkv_in_ + q_dim, gdp_ch,
+                              bw.gdp.wv, d_gdp_qkv_in_ + q_dim + k_dim, gdp_ch, T);
+                dense_linear_packed(d_normed_, bw.gdp.wo_gate, d_gdp_gate_, T);
+            }
             bf16_tiny_linear(d_normed_, bw.gdp.w_decay, d_gdp_decay_, T, m.dim, m.gdp_n_v_heads, stream_);
             bf16_tiny_linear(d_normed_, bw.gdp.w_beta, d_gdp_beta_, T, m.dim, m.gdp_n_v_heads * m.gdp_num_householder,
                              stream_);
@@ -1090,8 +1106,9 @@ void NemochonkSession::flush_pending_promos(int protect_from_layer) {
             return a.second < b.second;
         };
         // A steady-state window promotes at most 8 experts so the async PCIe copies stay hidden behind sampling,
-        // GDP replay and MTP drafting of the same window; while warming up an underfilled cache, admit up to 64.
-        const size_t limit = cache.is_full() ? 8 : 64;
+        // GDP replay and MTP drafting of the same window; while warming up an underfilled cache, admit up to 24
+        // (~1.5 ms H2D, overlapping cleanly with verify head + MTP drafting without stalling the next window).
+        const size_t limit = cache.is_full() ? 8 : 24;
         if (promo.pending_promos.size() > limit) {
             std::partial_sort(promo.pending_promos.begin(),
                               promo.pending_promos.begin() + static_cast<ptrdiff_t>(limit),

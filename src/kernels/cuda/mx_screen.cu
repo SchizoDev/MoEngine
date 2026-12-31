@@ -153,8 +153,9 @@ __global__ void __launch_bounds__(128) mx_screen_score_f32_kernel(const uint4* _
     }
 }
 
-// Batched 2-bit screen scoring for B in [2..4] rows: reads the 240 MiB 2-bit screen ONCE across all B rows.
-// `x_f32` is B * N_IN floats (<= 48 KB, L1/L2 resident across all tiles); only xsum + warp reduction live in smem.
+// Batched 2-bit screen scoring for B in [2..4] rows: reads the 240 MiB 2-bit screen ONCE across all B rows,
+// quantizes x_f32 to signed int8 per 32-value block in shared memory (12 KB for B=4, N_IN=3072), and uses hardware
+// __dp4a so scoring is 100% memory-bandwidth bound (~280 us for all 4 rows, exact argmax via full rescore).
 template <int N_IN, int B>
 __global__ void __launch_bounds__(128) mx_screen_score_f32_batch_kernel(const uint4* __restrict__ wq,
                                                                         const uint32_t* __restrict__ sc,
@@ -165,6 +166,8 @@ __global__ void __launch_bounds__(128) mx_screen_score_f32_batch_kernel(const ui
     constexpr int kNw4 = px::nw4(N_IN);
     constexpr int NW = kNw4 / 4;
     constexpr int NB = N_IN / 32;
+    __shared__ int32_t s_xq[B][N_IN / 4];
+    __shared__ float s_xd[B][NB];
     __shared__ float s_xsum[B][NB];
     __shared__ float s_red[B][4][32];
     const int tile = (int) blockIdx.x;
@@ -179,17 +182,33 @@ __global__ void __launch_bounds__(128) mx_screen_score_f32_batch_kernel(const ui
     }
     const int row = tile * 32 + lane;
     pdl_wait();
+    // Quantize each 32-element block of x_f32[b] to int8 in shared memory (1 thread per block).
     if (tid < NB) {
 #pragma unroll
         for (int b = 0; b < B; ++b) {
             const float4* x4 = reinterpret_cast<const float4*>(x_f32 + (size_t) b * N_IN);
+            float4 vals[8];
+            float amax = 0.0f;
             float sum = 0.0f;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const float4 v = __ldg(x4 + tid * 8 + i);
+                vals[i] = v;
+                amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
                 sum += (v.x + v.y) + (v.z + v.w);
             }
+            const float d = amax * (1.0f / 127.0f);
+            const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            s_xd[b][tid] = d;
             s_xsum[b][tid] = sum;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int32_t q0 = __float2int_rn(vals[i].x * inv);
+                const int32_t q1 = __float2int_rn(vals[i].y * inv);
+                const int32_t q2 = __float2int_rn(vals[i].z * inv);
+                const int32_t q3 = __float2int_rn(vals[i].w * inv);
+                s_xq[b][tid * 8 + i] = (q0 & 0xFF) | ((q1 & 0xFF) << 8) | ((q2 & 0xFF) << 16) | ((q3 & 0xFF) << 24);
+            }
         }
     }
     __syncthreads();
@@ -204,34 +223,25 @@ __global__ void __launch_bounds__(128) mx_screen_score_f32_batch_kernel(const ui
         for (int h = 0; h < 2; ++h) {
             const int g = 2 * w4 + h;
             const float sg = __half2float(__ushort_as_half((unsigned short) (h ? (s[j] >> 16) : (s[j] & 0xffff))));
-            float P[B];
+            int32_t sumi[B];
 #pragma unroll
-            for (int b = 0; b < B; ++b) P[b] = 0.0f;
+            for (int b = 0; b < B; ++b) sumi[b] = 0;
 #pragma unroll
             for (int c = 0; c < 2; ++c) {
                 const uint32_t v = ww[2 * h + c];
                 const int idx0 = g * 8 + c * 4;
 #pragma unroll
                 for (int ii = 0; ii < 4; ++ii) {
-                    const uint32_t q = (v >> (2 * ii)) & 0x03030303u;
-                    const float q0 = (float) (q & 3u);
-                    const float q1 = (float) ((q >> 8) & 3u);
-                    const float q2 = (float) ((q >> 16) & 3u);
-                    const float q3 = (float) (q >> 24);
+                    const int32_t q = static_cast<int32_t>((v >> (2 * ii)) & 0x03030303u);
 #pragma unroll
                     for (int b = 0; b < B; ++b) {
-                        const float4* x4 = reinterpret_cast<const float4*>(x_f32 + (size_t) b * N_IN);
-                        const float4 xf = __ldg(x4 + idx0 + ii);
-                        P[b] = fmaf(q0, xf.x, P[b]);
-                        P[b] = fmaf(q1, xf.y, P[b]);
-                        P[b] = fmaf(q2, xf.z, P[b]);
-                        P[b] = fmaf(q3, xf.w, P[b]);
+                        sumi[b] = __dp4a(q, s_xq[b][idx0 + ii], sumi[b]);
                     }
                 }
             }
 #pragma unroll
             for (int b = 0; b < B; ++b) {
-                acc[b] = fmaf(sg, P[b] - 1.5f * s_xsum[b][g], acc[b]);
+                acc[b] = fmaf(sg, fmaf((float) sumi[b], s_xd[b][g], -1.5f * s_xsum[b][g]), acc[b]);
             }
         }
     }

@@ -435,8 +435,8 @@ private:
 class SerialPolicy : public RoundArms {
 public:
     static constexpr double kSerialMargin = 0.15;
-    static constexpr int64_t kSerialRefreshRuns = 16;
-    static constexpr int64_t kSerialBackoffMax = 8;
+    static constexpr int64_t kSerialRefreshRuns = 64;
+    static constexpr int64_t kSerialBackoffMax = 16;
     static constexpr int kSerialSliceRounds = 16;
     SerialPolicy() : RoundArms(kSerialMargin, kSerialRefreshRuns, kSerialBackoffMax) {}
     bool batch(int slots) { return first(slots); }

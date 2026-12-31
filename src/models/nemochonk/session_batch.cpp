@@ -165,7 +165,6 @@ void NemochonkSession::record_decode_batch_body(const model::BatchView& v) {
     const int k_dim = m.gdp_n_qk_heads * m.gdp_num_householder * m.gdp_qk_head_dim;
     const int v_dim = m.gdp_n_v_heads * m.gdp_num_householder * m.gdp_v_head_dim;
     const int gdp_ch = q_dim + k_dim + v_dim;
-    const size_t w1_bytes = static_cast<size_t>(m.expert_w1_bytes());
     const int max_groups = R * m.num_experts_per_tok;
     const void* const* d_tbl = model_.expert_cache().d_expert_table_void();
 
@@ -226,17 +225,19 @@ void NemochonkSession::record_decode_batch_body(const model::BatchView& v) {
                                             m.num_experts, R, m.num_experts_per_tok, m.expert_latent_dim, d_win_id_,
                                             d_grp_blobs_, d_grp_offsets_, d_grp_tokens_, d_grp_slots_,
                                             d_grp_weights_, d_hit_ng_, d_doorbell_, stream_);
-            moengine::kernels::native_quantize_mxfp8(d_latent_in_, d_x_mx8_, m.expert_latent_dim, R, stream_);
+            auto* x_act = static_cast<moengine::kernels::Mxfp4ActBlock32*>(d_x_mx8_);
+            auto* h_fp32 = static_cast<float*>(d_h_mx8_);
+            moengine::kernels::mxfp4_act_quantize(d_latent_in_, x_act, R, m.expert_latent_dim, stream_);
             cudaMemsetAsync(d_prefill_slots_, 0,
                             static_cast<size_t>(max_groups) * m.expert_latent_dim * sizeof(float),
                             static_cast<cudaStream_t>(stream_));
-            kernels::mxfp4_expert_w1_grouped_mxfp8(d_x_mx8_, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_,
-                                                   d_h_mx8_, max_groups, m.expert_latent_dim, m.expert_hidden_dim,
-                                                   m.squared_relu_clamp, stream_, d_hit_ng_);
-            kernels::mxfp4_expert_w2_grouped_mxfp8(d_h_mx8_, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_,
-                                                   d_grp_weights_, d_latent_out_, max_groups, m.expert_latent_dim,
-                                                   m.expert_hidden_dim, w1_bytes, stream_, d_hit_ng_, d_grp_slots_,
-                                                   d_prefill_slots_);
+            moengine::kernels::mxfp4_expert_w1_grouped_fp32(x_act, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_, h_fp32,
+                                                            m.expert_latent_dim, m.expert_hidden_dim,
+                                                            m.squared_relu_clamp, max_groups, d_hit_ng_, stream_);
+            moengine::kernels::mxfp4_expert_w2_colmajor_sparse(h_fp32, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_,
+                                                               d_grp_weights_, d_latent_out_, m.expert_latent_dim,
+                                                               m.expert_hidden_dim, max_groups, d_hit_ng_, d_grp_slots_,
+                                                               d_prefill_slots_, stream_);
             if (fork_moe) {
                 side_pdl.reset();
                 on_side_stream_ = false;
@@ -250,9 +251,20 @@ void NemochonkSession::record_decode_batch_body(const model::BatchView& v) {
         kernels::wide_residual_read_rmsnorm(d_streams_, bw.attn_conn.read_logit, bw.attn_norm, d_normed_, R, m.dim,
                                             m.num_residuals, m.norm_eps, stream_, m.residual_in_fp32);
         if (bw.spec.mixer == load::MixerKind::Gdp) {
-            dense_linear3(d_normed_, bw.gdp.wq, d_gdp_qkv_in_, gdp_ch, bw.gdp.wk, d_gdp_qkv_in_ + q_dim, gdp_ch,
-                          bw.gdp.wv, d_gdp_qkv_in_ + q_dim + k_dim, gdp_ch, R);
-            dense_linear_packed(d_normed_, bw.gdp.wo_gate, d_gdp_gate_, R);
+            const uint64_t b0 = static_cast<uint64_t>(bw.gdp.wq.rows) * static_cast<uint64_t>(bw.gdp.wq.cols / 128) * 132ull;
+            const uint64_t b1 = static_cast<uint64_t>(bw.gdp.wk.rows) * static_cast<uint64_t>(bw.gdp.wk.cols / 128) * 132ull;
+            if (!bw.gdp.wq.bf16 && !bw.gdp.wk.bf16 && !bw.gdp.wv.bf16 && !bw.gdp.wo_gate.bf16 &&
+                bw.gdp.wk.planes == bw.gdp.wq.planes + b0 && bw.gdp.wv.planes == bw.gdp.wk.planes + b1 &&
+                bw.gdp.wq.cols == bw.gdp.wo_gate.cols) {
+                DenseMatrix qkv_mat = bw.gdp.wq;
+                qkv_mat.rows = gdp_ch;
+                dense_linear2(d_normed_, qkv_mat, d_gdp_qkv_in_, gdp_ch, bw.gdp.wo_gate, d_gdp_gate_,
+                              bw.gdp.wo_gate.rows, R);
+            } else {
+                dense_linear3(d_normed_, bw.gdp.wq, d_gdp_qkv_in_, gdp_ch, bw.gdp.wk, d_gdp_qkv_in_ + q_dim, gdp_ch,
+                              bw.gdp.wv, d_gdp_qkv_in_ + q_dim + k_dim, gdp_ch, R);
+                dense_linear_packed(d_normed_, bw.gdp.wo_gate, d_gdp_gate_, R);
+            }
             bf16_tiny_linear(d_normed_, bw.gdp.w_decay, d_gdp_decay_, R, m.dim, m.gdp_n_v_heads, stream_);
             bf16_tiny_linear(d_normed_, bw.gdp.w_beta, d_gdp_beta_, R, m.dim, m.gdp_n_v_heads * m.gdp_num_householder,
                              stream_);

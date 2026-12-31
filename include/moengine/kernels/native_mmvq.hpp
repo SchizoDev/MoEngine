@@ -87,6 +87,16 @@ void native_quantize_mxfp8(const float* x, void* x_mxfp8, int n_in, int ncols, v
 /// `native_quantize_mxfp8`), accumulating exact E4M3*E4M3*ue8m0(sw)*ue8m0(sx) into FP32 `y[ncols][n_out]`.
 void native_mxfp8_a8_mmvq(const void* weights, const void* x_mxfp8, float* y, int n_in, int n_out, int ncols,
                           void* stream);
+/// Fused multi-output MXFP8 weight x MXFP8 activation decode MMVQ: up to 3 matrices sharing the same `x_mxfp8`
+/// input in a single kernel launch (each `n_out[i]` a multiple of 16, output column stride `ld_y[i]`).
+struct Mxfp8A8MultiDesc {
+    int n = 0;
+    const void* weights[3] = {};
+    float* y[3] = {};
+    int n_out[3] = {};
+    int ld_y[3] = {};
+};
+void native_mxfp8_a8_mmvq_multi(const Mxfp8A8MultiDesc& desc, const void* x_mxfp8, int n_in, int ncols, void* stream);
 /// Two equal-shape MXFP8 matrices sharing one Q8_1 activation buffer in one launch: each output is bitwise equal to its
 /// own native_mxfp8_mmvq call.
 void native_mxfp8_mmvq_pair(const void* weights0, const void* weights1, const void* x_q8_1, float* y0, float* y1,

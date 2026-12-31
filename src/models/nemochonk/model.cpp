@@ -13,6 +13,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <numeric>
 #include <cstring>
 #include <thread>
 
@@ -1275,6 +1276,52 @@ model::Result NemochonkModel::attach(const model::LoadRequest& req,
             .track_shed_keys = false,
         });
         expert_promo_.reset(static_cast<size_t>(tier_layers) * static_cast<size_t>(meta_.num_experts));
+        // Pre-populate VRAM expert cache at load time (~0.3s over PCIe 5.0) using learned router_biases ranking
+        // (highest bias first per layer, zero extra files or SSD writes) so Token #1 starts warm instead of empty.
+        {
+            cudaStream_t prefill_s = nullptr;
+            if (cudaStreamCreateWithFlags(&prefill_s, cudaStreamNonBlocking) == cudaSuccess && prefill_s != nullptr) {
+                const uint64_t layer_b = host_expert_layer_bytes();
+                const int per_layer = slots / tier_layers;
+                int rem = slots - per_layer * tier_layers;
+                std::vector<float> h_bias(static_cast<size_t>(meta_.num_experts));
+                std::vector<int> order(static_cast<size_t>(meta_.num_experts));
+                int preloaded = 0;
+                for (int l = 0; l < tier_layers; ++l) {
+                    const int take = std::min(meta_.num_experts, per_layer + (l < rem ? 1 : 0));
+                    if (take <= 0) continue;
+                    std::iota(order.begin(), order.end(), 0);
+                    const float* d_bias = nullptr;
+                    if (l < meta_.n_moe) {
+                        for (const auto& bw : blocks_) {
+                            if (bw.spec.ffn == load::FfnKind::Moe && bw.spec.moe_idx == l) {
+                                d_bias = bw.moe.router_biases;
+                                break;
+                            }
+                        }
+                    } else if (mtp_enabled_ && meta_.has_mtp && meta_.mtp_is_moe) {
+                        d_bias = mtp_.moe.router_biases;
+                    }
+                    if (d_bias != nullptr &&
+                        cudaMemcpyAsync(h_bias.data(), d_bias,
+                                        static_cast<size_t>(meta_.num_experts) * sizeof(float),
+                                        cudaMemcpyDeviceToHost, prefill_s) == cudaSuccess &&
+                        cudaStreamSynchronize(prefill_s) == cudaSuccess) {  // sync-ok: one-time load bias readback
+                        std::partial_sort(order.begin(), order.begin() + take, order.end(),
+                                          [&](int a, int b) { return h_bias[a] > h_bias[b]; });
+                    }
+                    for (int i = 0; i < take; ++i) {
+                        if (expert_cache_.fetch(l, order[i], host_expert_arena_, layer_b, prefill_s, false) != nullptr) {
+                            ++preloaded;
+                        }
+                    }
+                }
+                expert_cache_.sync_device_table(prefill_s);
+                (void) cudaStreamSynchronize(prefill_s);  // sync-ok: one-time load cache pre-population
+                (void) cudaStreamDestroy(prefill_s);
+                moengine::log::info("moengine nemochonk", "VRAM expert cache preloaded: %d / %d slots", preloaded, slots);
+            }
+        }
         moengine::log::info("moengine nemochonk",
                           "VRAM expert cache: %d / %d experts (%.2f GiB requested, %d slots backed / %.2f GiB, elastic, host-KV spill floor %d slots)",
                           slots, max_experts, static_cast<double>(alloc_b) / (1024.0 * 1024.0 * 1024.0), backed_slots,
