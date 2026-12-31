@@ -1,4 +1,5 @@
 #include "models/nemochonk/kernels/nemochonk_kernels.hpp"
+#include "moengine/core/slot_modifiers.hpp"
 
 #include "moengine/kernels/mxfp4_scale.hpp"
 #include "moengine/kernels/pdl.hpp"
@@ -528,26 +529,50 @@ latent_combine_slots_norm_kernel(const float* __restrict__ experts, const float*
 constexpr int kSteerMaxRank = 16;
 constexpr int kSteerThreads = 256;
 
-__global__ void __launch_bounds__(kSteerThreads) steer_apply_rows_kernel(float* __restrict__ y,
-                                                                         const float* __restrict__ basis, int dim,
-                                                                         int rank, float alpha, bool additive) {
+__global__ void __launch_bounds__(kSteerThreads) steer_apply_rows_kernel(
+    float* __restrict__ y, int dim, int layer, const int32_t* __restrict__ slot_of_row, int32_t uniform_slot,
+    const moengine::core::SlotModifier* __restrict__ d_mods, int max_slots,
+    const SteerBasisDev* __restrict__ d_bases, int max_sets) {
     moengine::kernels::pdl_wait();
-    const int t = blockIdx.x;
-    const int tid = threadIdx.x;
+    const int t = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int32_t slot = (slot_of_row != nullptr) ? slot_of_row[t] : uniform_slot;
+    if (slot < 0 || slot >= max_slots || d_mods == nullptr || d_bases == nullptr) {
+        moengine::kernels::pdl_launch_dependents();
+        return;
+    }
+    const moengine::core::SlotModifier mod = d_mods[slot];
+    if (mod.steer_id < 0 || mod.steer_id >= max_sets || mod.steer_alpha == 0.0f) {
+        moengine::kernels::pdl_launch_dependents();
+        return;
+    }
+    const SteerBasisDev bd = d_bases[mod.steer_id];
+    if (bd.d_basis == nullptr || layer < 0 || layer >= bd.n_layers || bd.rank <= 0 || bd.rank > kSteerMaxRank ||
+        bd.dim != dim) {
+        moengine::kernels::pdl_launch_dependents();
+        return;
+    }
+    const float* basis = bd.d_basis + (static_cast<int64_t>(layer) * bd.rank) * dim;
+    const float alpha = mod.steer_alpha;
+    const uint32_t mode_bits = mod.flags & (moengine::core::kSteerProjectOut | moengine::core::kSteerAdditive);
+    const bool additive = (mode_bits != 0u) ? ((mode_bits & moengine::core::kSteerAdditive) != 0u)
+                                            : ((bd.default_mode & moengine::core::kSteerAdditive) != 0u);
+
     float* row = y + static_cast<int64_t>(t) * dim;
     if (additive) {
         for (int c = tid; c < dim; c += kSteerThreads) {
             float delta = 0.0f;
-            for (int k = 0; k < rank; ++k) delta += basis[static_cast<int64_t>(k) * dim + c];
+            for (int k = 0; k < bd.rank; ++k) delta += basis[static_cast<int64_t>(k) * dim + c];
             row[c] = fmaf(alpha, delta, row[c]);
         }
+        moengine::kernels::pdl_launch_dependents();
         return;
     }
     __shared__ float s_red[kSteerThreads / 32];
     __shared__ float s_dot[kSteerMaxRank];
     const int lane = tid & 31;
     const int wid = tid >> 5;
-    for (int k = 0; k < rank; ++k) {
+    for (int k = 0; k < bd.rank; ++k) {
         const float* v = basis + static_cast<int64_t>(k) * dim;
         float acc = 0.0f;
         for (int c = tid; c < dim; c += kSteerThreads) acc = fmaf(row[c], v[c], acc);
@@ -563,9 +588,10 @@ __global__ void __launch_bounds__(kSteerThreads) steer_apply_rows_kernel(float* 
     }
     for (int c = tid; c < dim; c += kSteerThreads) {
         float delta = 0.0f;
-        for (int k = 0; k < rank; ++k) delta = fmaf(s_dot[k], basis[static_cast<int64_t>(k) * dim + c], delta);
+        for (int k = 0; k < bd.rank; ++k) delta = fmaf(s_dot[k], basis[static_cast<int64_t>(k) * dim + c], delta);
         row[c] = fmaf(-alpha, delta, row[c]);
     }
+    moengine::kernels::pdl_launch_dependents();
 }
 
 __global__ void clamped_relu2_kernel(float* __restrict__ x, int64_t n, float clamp_scale, float inv_scale) {
@@ -1087,11 +1113,13 @@ void doorbell_wait_combine_slots_norm(NemochonkDoorbell* d_doorbell, int db_slot
     check_cuda(cudaGetLastError(), "doorbell_wait_combine_slots_norm");
 }
 
-void steer_apply_rows(float* y, const float* basis, int T, int dim, int rank, float alpha, bool additive, void* stream) {
-    if (T <= 0 || dim <= 0 || rank <= 0 || alpha == 0.0f) return;
-    if (y == nullptr || basis == nullptr) throw std::runtime_error("nemochonk: steer_apply_rows: null pointer");
-    if (rank > kSteerMaxRank) throw std::runtime_error("nemochonk: steer_apply_rows: rank above 16");
-    moengine::kernels::launch_pdl(steer_apply_rows_kernel, T, kSteerThreads, 0, static_cast<cudaStream_t>(stream), y, basis, dim, rank, alpha, additive);
+void steer_apply_rows(float* y, int T, int dim, int layer, const int32_t* slot_of_row, int32_t uniform_slot,
+                      const moengine::core::SlotModifier* d_mods, int max_slots, const SteerBasisDev* d_bases,
+                      int max_sets, void* stream) {
+    if (T <= 0 || dim <= 0 || d_mods == nullptr || d_bases == nullptr || max_slots <= 0 || max_sets <= 0) return;
+    if (y == nullptr) throw std::runtime_error("nemochonk: steer_apply_rows: null y pointer");
+    moengine::kernels::launch_pdl(steer_apply_rows_kernel, T, kSteerThreads, 0, static_cast<cudaStream_t>(stream), y,
+                                  dim, layer, slot_of_row, uniform_slot, d_mods, max_slots, d_bases, max_sets);
     check_cuda(cudaGetLastError(), "steer_apply_rows");
 }
 

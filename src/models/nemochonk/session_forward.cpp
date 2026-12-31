@@ -41,14 +41,6 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
         promo.promo_pending = false;
     }
     const SteeringGpuTable* steer = steer_active() ? steer_table_ : nullptr;
-    const float steer_alpha = steer_mod_.steer_alpha;
-    uint32_t steer_mode = 0;
-    if (steer != nullptr) {
-        const uint32_t mask = core::kSteerProjectOut | core::kSteerAdditive;
-        steer_mode = (steer_mod_.flags & mask) ? (steer_mod_.flags & mask) : steer->mode;
-    }
-    const bool steer_additive = steer != nullptr && !(steer_mode & core::kSteerProjectOut) &&
-                                (steer_mode & core::kSteerAdditive) != 0;
 
     const uint16_t* emb_host = model_.tok_embeddings_host();
     const size_t stream_tok_stride = static_cast<size_t>(m.num_residuals) * m.dim;
@@ -142,8 +134,6 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
         const int layer = bw.spec.block_idx;
         const bool steer_layer = steer != nullptr && layer >= 0 && layer < steer->n_layers &&
                                  steer->layer_active[static_cast<size_t>(layer)] != 0;
-        const float* basis_l = steer_layer ? steer->d_basis + static_cast<size_t>(layer) * steer->rank * steer->dim
-                                           : nullptr;
         int gpu_n_groups = 0;
         int gpu_n_pairs = 0;
         cpu_groups.clear();
@@ -570,8 +560,9 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
                 dense_linear(d_dsa_out_, bw.dsa.wo, d_mixer_out_, st);
             }
             if (steer_layer) {
-                kernels::steer_apply_rows(d_mixer_out_, basis_l, st, m.dim, steer->rank, steer_alpha, steer_additive,
-                                          stream_);
+                kernels::steer_apply_rows(d_mixer_out_, st, m.dim, layer, nullptr, slot_id_, model_.d_slot_mods(),
+                                          NemochonkModel::kMaxSteerSlots, model_.d_steer_bases(),
+                                          NemochonkModel::kMaxSteerSets, stream_);
             }
             kernels::wide_residual_write(s_ptr, d_mixer_out_, nullptr, bw.attn_conn.write_logit,
                                          bw.attn_conn.retention_logit, m.wide_max_forget, st, m.dim, m.num_residuals,
@@ -593,8 +584,9 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
                                                    m.squared_relu_clamp, stream_);
                     dense_linear(d_dense_h_, bw.dense.w2, d_ffn_out_, st);
                     if (steer_layer) {
-                        kernels::steer_apply_rows(d_ffn_out_, basis_l, st, m.dim, steer->rank, steer_alpha,
-                                                  steer_additive, stream_);
+                        kernels::steer_apply_rows(d_ffn_out_, st, m.dim, layer, nullptr, slot_id_, model_.d_slot_mods(),
+                                                  NemochonkModel::kMaxSteerSlots, model_.d_steer_bases(),
+                                                  NemochonkModel::kMaxSteerSets, stream_);
                     }
                     kernels::wide_residual_write(s_ptr, d_ffn_out_, nullptr, bw.ffn_conn.write_logit,
                                                  bw.ffn_conn.retention_logit, m.wide_max_forget, st, m.dim,
@@ -724,8 +716,9 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
                     if (steer_layer) {
                         moengine::kernels::add_scaled(d_ffn_out_, d_shared_out_, nullptr,
                                                     static_cast<int64_t>(st) * m.dim, stream_);
-                        kernels::steer_apply_rows(d_ffn_out_, basis_l, st, m.dim, steer->rank, steer_alpha,
-                                                  steer_additive, stream_);
+                        kernels::steer_apply_rows(d_ffn_out_, st, m.dim, layer, nullptr, slot_id_, model_.d_slot_mods(),
+                                                  NemochonkModel::kMaxSteerSlots, model_.d_steer_bases(),
+                                                  NemochonkModel::kMaxSteerSets, stream_);
                         kernels::wide_residual_write(s_ptr, d_ffn_out_, nullptr, bw.ffn_conn.write_logit,
                                                      bw.ffn_conn.retention_logit, m.wide_max_forget, st, m.dim,
                                                      m.num_residuals, stream_);
@@ -925,6 +918,12 @@ void NemochonkSession::record_decode_doorbell_body(int T, bool save_gdp_snaps, b
             }
             dense_linear(d_dsa_out_, bw.dsa.wo, d_mixer_out_, T);
         }
+        const bool steer_on = model_.any_steering_uploaded();
+        if (steer_on) {
+            kernels::steer_apply_rows(d_mixer_out_, T, m.dim, bw.spec.block_idx, nullptr, slot_id_,
+                                      model_.d_slot_mods(), NemochonkModel::kMaxSteerSlots, model_.d_steer_bases(),
+                                      NemochonkModel::kMaxSteerSets, stream_);
+        }
         kernels::wide_residual_write(d_streams_, d_mixer_out_, nullptr, bw.attn_conn.write_logit,
                                      bw.attn_conn.retention_logit, m.wide_max_forget, T, m.dim, m.num_residuals,
                                      stream_);
@@ -937,6 +936,11 @@ void NemochonkSession::record_decode_doorbell_body(int T, bool save_gdp_snaps, b
                 kernels::clamped_relu2_inplace(d_dense_h_, static_cast<int64_t>(T) * m.hidden_dim,
                                                m.squared_relu_clamp, stream_);
                 dense_linear(d_dense_h_, bw.dense.w2, d_ffn_out_, T);
+                if (steer_on) {
+                    kernels::steer_apply_rows(d_ffn_out_, T, m.dim, bw.spec.block_idx, nullptr, slot_id_,
+                                              model_.d_slot_mods(), NemochonkModel::kMaxSteerSlots,
+                                              model_.d_steer_bases(), NemochonkModel::kMaxSteerSets, stream_);
+                }
                 kernels::wide_residual_write(d_streams_, d_ffn_out_, nullptr, bw.ffn_conn.write_logit,
                                              bw.ffn_conn.retention_logit, m.wide_max_forget, T, m.dim, m.num_residuals,
                                              stream_);
@@ -954,9 +958,20 @@ void NemochonkSession::record_decode_doorbell_body(int T, bool save_gdp_snaps, b
                     bw.moe.routed_norm, T, m.expert_latent_dim, m.num_experts_per_tok, d_win_id_, m.norm_eps,
                     d_latent_norm_, stream_);
                 dense_linear(d_latent_norm_, bw.moe.up_proj, d_ffn_out_, T);
-                kernels::wide_residual_write(d_streams_, d_ffn_out_, d_shared_out_, bw.ffn_conn.write_logit,
-                                             bw.ffn_conn.retention_logit, m.wide_max_forget, T, m.dim, m.num_residuals,
-                                             stream_);
+                if (steer_on) {
+                    moengine::kernels::add_scaled(d_ffn_out_, d_shared_out_, nullptr,
+                                                  static_cast<int64_t>(T) * m.dim, stream_);
+                    kernels::steer_apply_rows(d_ffn_out_, T, m.dim, bw.spec.block_idx, nullptr, slot_id_,
+                                              model_.d_slot_mods(), NemochonkModel::kMaxSteerSlots,
+                                              model_.d_steer_bases(), NemochonkModel::kMaxSteerSets, stream_);
+                    kernels::wide_residual_write(d_streams_, d_ffn_out_, nullptr, bw.ffn_conn.write_logit,
+                                                 bw.ffn_conn.retention_logit, m.wide_max_forget, T, m.dim,
+                                                 m.num_residuals, stream_);
+                } else {
+                    kernels::wide_residual_write(d_streams_, d_ffn_out_, d_shared_out_, bw.ffn_conn.write_logit,
+                                                 bw.ffn_conn.retention_logit, m.wide_max_forget, T, m.dim,
+                                                 m.num_residuals, stream_);
+                }
             }
         }
         if (model_.dflash2_enabled()) capture_dflash2_tap(bw, T, 0, cu);
@@ -1439,11 +1454,15 @@ model::Result NemochonkSession::decode_window(const model::DecodeRequest& r) {
     const auto& m = model_.meta();
     const int snap_idx = save_snaps ? 1 : 0;
     const int bucket = decode_ctx_bucket(r.pos + r.n_tokens, m.dsa_topk);
+    if (model_.any_steering_uploaded() && !steer_graphs_armed_) {
+        invalidate_kv_graphs();
+        steer_graphs_armed_ = true;
+    }
     const bool use_doorbell = model_.expert_cache().is_full() && model_.expert_cache().d_expert_table() != nullptr &&
                               h_doorbell_ != nullptr && m.shortcut_moe && m.n_moe <= kernels::kDoorbellMaxLayers &&
                               m.expert_latent_dim <= kernels::kDoorbellMaxLatentDim && m.num_experts_per_tok <= 32 &&
                               r.n_tokens * m.num_experts_per_tok <= kernels::kDoorbellMaxPairs &&
-                              !graph_capture_failed_[r.n_tokens][snap_idx][bucket] && !steer_active();
+                              !graph_capture_failed_[r.n_tokens][snap_idx][bucket];
     model::Result res = use_doorbell ? run_decode_doorbell(r.tokens, r.n_tokens, r.pos, save_snaps)
                                      : run_tokens(r.tokens, r.n_tokens, r.pos, true, save_snaps, nullptr, 0);
     if (!res.ok()) return res;
@@ -1458,7 +1477,7 @@ model::Result NemochonkSession::decode_window(const model::DecodeRequest& r) {
     }
 
     cudaStream_t cu = static_cast<cudaStream_t>(stream_);
-    if (model_.mtp_enabled() && d_last_hidden_) {
+    if (model_.mtp_enabled() && d_last_hidden_ && (steer_mod_.flags & core::kModifierBypassMtp) == 0u) {
         std::memcpy(last_win_tokens_, r.tokens, static_cast<size_t>(r.n_tokens) * sizeof(int32_t));
         mtp_pending_T_ = r.n_tokens;
     }

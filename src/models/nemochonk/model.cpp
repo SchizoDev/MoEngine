@@ -391,6 +391,14 @@ NemochonkModel::~NemochonkModel() {
         if (kv.second && kv.second->d_basis) cudaFree(kv.second->d_basis);
     }
     steering_tables_.clear();
+    if (d_steer_bases_) {
+        cudaFree(d_steer_bases_);
+        d_steer_bases_ = nullptr;
+    }
+    if (d_slot_mods_) {
+        cudaFree(d_slot_mods_);
+        d_slot_mods_ = nullptr;
+    }
     expert_cache_.set_drain_hook({});
     expert_cache_.free_device_table();
     if (head_screen_) cudaFree(head_screen_);
@@ -398,8 +406,49 @@ NemochonkModel::~NemochonkModel() {
     if (tok_embeddings_host_) cudaFreeHost(tok_embeddings_host_);
 }
 
+model::Result NemochonkModel::ensure_steering_device_tables() {
+    std::lock_guard<std::mutex> lock(steering_mu_);
+    if (d_steer_bases_ != nullptr && d_slot_mods_ != nullptr) return {};
+    if (d_steer_bases_ == nullptr) {
+        if (cudaMalloc(reinterpret_cast<void**>(&d_steer_bases_),
+                       static_cast<size_t>(kMaxSteerSets) * sizeof(kernels::SteerBasisDev)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return {model::Status::Error, "nemochonk: cudaMalloc failed for d_steer_bases_"};
+        }
+        cudaMemset(d_steer_bases_, 0, static_cast<size_t>(kMaxSteerSets) * sizeof(kernels::SteerBasisDev));
+    }
+    if (d_slot_mods_ == nullptr) {
+        if (cudaMalloc(reinterpret_cast<void**>(&d_slot_mods_),
+                       static_cast<size_t>(kMaxSteerSlots) * sizeof(core::SlotModifier)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return {model::Status::Error, "nemochonk: cudaMalloc failed for d_slot_mods_"};
+        }
+        std::vector<core::SlotModifier> defaults(static_cast<size_t>(kMaxSteerSlots));
+        core::device_copy(d_slot_mods_, defaults.data(), defaults.size() * sizeof(core::SlotModifier),
+                          cudaMemcpyHostToDevice);
+    }
+    return {};
+}
+
+model::Result NemochonkModel::update_slot_modifier_device(int32_t slot, const core::SlotModifier& mod, void* stream) {
+    if (slot < 0 || slot >= kMaxSteerSlots) {
+        return {model::Status::Error, "nemochonk: slot index exceeds kMaxSteerSlots"};
+    }
+    if (model::Result r = ensure_steering_device_tables(); !r.ok()) return r;
+    if (cudaMemcpyAsync(d_slot_mods_ + slot, &mod, sizeof(core::SlotModifier), cudaMemcpyHostToDevice,
+                        static_cast<cudaStream_t>(stream)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return {model::Status::Error, "nemochonk: SlotModifier upload failed"};
+    }
+    return {};
+}
+
 model::Result NemochonkModel::ensure_steering_gpu(int32_t steer_id, const core::SteeringBank& bank) {
     if (steer_id < 0) return {};
+    if (steer_id >= kMaxSteerSets) {
+        return {model::Status::Error, "nemochonk: steer_id exceeds kMaxSteerSets (64)"};
+    }
+    if (model::Result r = ensure_steering_device_tables(); !r.ok()) return r;
     const core::SteeringVectorSet* set = bank.get(steer_id);
     if (set == nullptr) return {model::Status::Error, "nemochonk: the steering set this slot names is not loaded"};
     std::lock_guard<std::mutex> lock(steering_mu_);
@@ -446,7 +495,26 @@ model::Result NemochonkModel::ensure_steering_gpu(int32_t steer_id, const core::
         table->d_basis = nullptr;
         return {model::Status::Error, "nemochonk: the steering basis did not reach the card"};
     }
+    kernels::SteerBasisDev dev_desc{};
+    dev_desc.d_basis = table->d_basis;
+    dev_desc.n_layers = table->n_layers;
+    dev_desc.rank = table->rank;
+    dev_desc.dim = table->dim;
+    dev_desc.default_mode = table->mode;
+    if (core::device_copy(d_steer_bases_ + steer_id, &dev_desc, sizeof(kernels::SteerBasisDev),
+                          cudaMemcpyHostToDevice) != cudaSuccess) {
+        (void) cudaGetLastError();
+        cudaFree(table->d_basis);
+        table->d_basis = nullptr;
+        return {model::Status::Error, "nemochonk: SteerBasisDev descriptor upload failed"};
+    }
+    const bool first_upload = steering_tables_.empty();
     steering_tables_.emplace(steer_id, std::move(table));
+    any_steering_uploaded_.store(true, std::memory_order_release);
+    if (first_upload) {
+        batch_shared_.graphs.clear();
+        batch_shared_.seen.clear();
+    }
     return {};
 }
 

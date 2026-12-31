@@ -3,7 +3,23 @@
 #include <cstddef>
 #include <cstdint>
 
+namespace moengine::core {
+struct SlotModifier;
+}
+
 namespace moengine::models::nemochonk::kernels {
+
+/// Device-side descriptor for one uploaded steering set (`[n_layers, rank, dim]` FP32 basis).
+struct SteerBasisDev {
+    const float* d_basis = nullptr;
+    int32_t n_layers = 0;
+    int32_t rank = 0;
+    int32_t dim = 0;
+    uint32_t default_mode = 0;
+};
+
+constexpr int kMaxSteerSets = 64;
+constexpr int kMaxSteerSlots = 64;
 
 /// Replicate BF16 embedding rows `[T, dim]` into FP32 wide residual streams `[T, n_streams, dim]`.
 void wide_residual_init(const uint16_t* emb_bf16, float* streams, int T, int dim, int n_streams, void* stream);
@@ -45,11 +61,15 @@ void latent_combine_norm(const float* base, const float* extra, const float* nor
 void latent_combine_slots_norm(const float* experts, const float* weights, const float* extra, const float* norm,
                                int rows, int width, int k, float eps, float* out, void* stream);
 
-/// Per-slot runtime steering of one residual update `y` [T, dim] against `basis` [rank, dim]:
+/// Per-row runtime steering of one residual update `y` [T, dim] using fixed-address device tables
+/// (`d_mods[max_slots]` and `d_bases[max_sets]`) for CUDA-graph-compatible batched and solo decode:
 ///   project-out: y' = y - alpha * sum_k (y . v_k) v_k
 ///   additive:    y' = y + alpha * sum_k v_k
-/// `basis` is `rank` consecutive vectors of `dim` floats.  `rank` must be in [1, 16].
-void steer_apply_rows(float* y, const float* basis, int T, int dim, int rank, float alpha, bool additive, void* stream);
+/// When `slot_of_row != nullptr`, row `t` reads `slot_of_row[t]`; otherwise every row uses `uniform_slot`.
+/// Inactive rows (`slot < 0`, `steer_id < 0`, `steer_alpha == 0`) exit immediately with PDL launch.
+void steer_apply_rows(float* y, int T, int dim, int layer, const int32_t* slot_of_row, int32_t uniform_slot,
+                      const moengine::core::SlotModifier* d_mods, int max_slots, const SteerBasisDev* d_bases,
+                      int max_sets, void* stream);
 
 /// In-place `relu(clamp_scale * tanh(x / clamp_scale))^2`.
 void clamped_relu2_inplace(float* x, int64_t n, float clamp_scale, void* stream);

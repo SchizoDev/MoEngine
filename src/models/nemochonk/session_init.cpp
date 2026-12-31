@@ -329,7 +329,7 @@ model::Result NemochonkSession::set_slot_modifier(int32_t b, const core::SlotMod
                                                   float lora_scale) {
     (void)loras;
     (void)lora_scale;
-    if (b < 0 || b >= table.capacity()) {
+    if (b < 0 || b >= table.capacity() || b >= NemochonkModel::kMaxSteerSlots) {
         return {model::Status::Error, "nemochonk: a modifier of a slot this model does not have"};
     }
     if (mod.lora_id >= 0) {
@@ -347,6 +347,9 @@ model::Result NemochonkSession::set_slot_modifier(int32_t b, const core::SlotMod
             return {model::Status::Error, "nemochonk: the steering set did not reach the card"};
         }
     }
+    table.set_slot(b, mod);
+    if (model::Result r = model_.update_slot_modifier_device(b, mod, stream_); !r.ok()) return r;
+    slot_id_ = b;
     steer_mod_ = mod;
     steer_table_ = table_ptr;
     return {};
@@ -706,6 +709,8 @@ model::Result NemochonkSession::init(NemochonkSession* shared_owner) {
             const size_t o_row0 = carve((static_cast<size_t>(kMaxBatchSegs) + 1) * sizeof(int32_t));
             const size_t o_keep = carve(static_cast<size_t>(kMaxBatchSegs) * sizeof(uint8_t));
             off = (off + 7u) & ~size_t(7u);
+            const size_t o_slot_of_row = carve(static_cast<size_t>(kMaxBatchRows) * sizeof(int32_t));
+            off = (off + 7u) & ~size_t(7u);
             const size_t mtp_slots = static_cast<size_t>(kMaxMtpDrafts) * kMaxBatchSegs;
             const size_t o_mtp_idx_k = carve(mtp_slots * sizeof(uint8_t*));
             const size_t o_mtp_kv = carve(mtp_slots * sizeof(uint8_t*));
@@ -740,6 +745,9 @@ model::Result NemochonkSession::init(NemochonkSession* shared_owner) {
                 d_batch_row0_ = reinterpret_cast<int32_t*>(db + o_row0);
                 h_batch_keep_ssm_ = reinterpret_cast<uint8_t*>(hb + o_keep);
                 d_batch_keep_ssm_ = reinterpret_cast<uint8_t*>(db + o_keep);
+                h_slot_of_row_ = reinterpret_cast<int32_t*>(hb + o_slot_of_row);
+                d_slot_of_row_ = reinterpret_cast<int32_t*>(db + o_slot_of_row);
+                for (int r = 0; r < kMaxBatchRows; ++r) h_slot_of_row_[r] = -1;
                 h_mtp_idx_k_ptrs_ = reinterpret_cast<uint8_t**>(hb + o_mtp_idx_k);
                 h_mtp_kv_ptrs_ = reinterpret_cast<uint8_t**>(hb + o_mtp_kv);
                 h_mtp_seg_pos_ = reinterpret_cast<int32_t*>(hb + o_mtp_pos);

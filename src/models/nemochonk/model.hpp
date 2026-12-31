@@ -185,6 +185,15 @@ public:
     model::Result ensure_steering_gpu(int32_t steer_id, const core::SteeringBank& bank);
     /// The cached device table for `steer_id`, or null when it has not been uploaded.
     const SteeringGpuTable* steering_gpu(int32_t steer_id) const;
+    /// Allocates fixed-address device steering descriptor and slot-modifier tables once (idempotent).
+    model::Result ensure_steering_device_tables();
+    /// Mirrors slot `slot`'s 16-byte SlotModifier to the fixed device table (outside graph replay).
+    model::Result update_slot_modifier_device(int32_t slot, const core::SlotModifier& mod, void* stream);
+    const core::SlotModifier* d_slot_mods() const { return d_slot_mods_; }
+    const kernels::SteerBasisDev* d_steer_bases() const { return d_steer_bases_; }
+    bool any_steering_uploaded() const { return any_steering_uploaded_.load(std::memory_order_acquire); }
+    static constexpr int kMaxSteerSets = kernels::kMaxSteerSets;
+    static constexpr int kMaxSteerSlots = kernels::kMaxSteerSlots;
 
     uint64_t vram_reserve() const { return vram_reserve_; }
     void register_kv_session(NemochonkSession* session);
@@ -278,6 +287,9 @@ private:
 
     mutable std::mutex steering_mu_;
     std::unordered_map<int32_t, std::unique_ptr<SteeringGpuTable>> steering_tables_;
+    kernels::SteerBasisDev* d_steer_bases_ = nullptr;
+    core::SlotModifier* d_slot_mods_ = nullptr;
+    std::atomic<bool> any_steering_uploaded_{false};
 };
 
 }  // namespace moengine::models::nemochonk

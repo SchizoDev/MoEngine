@@ -354,6 +354,7 @@ private:
     uint8_t** d_dsa_kv_ptrs_ = nullptr;        // [n_dsa * kMaxBatchSegs]
     int32_t* d_batch_row0_ = nullptr;          // [kMaxBatchSegs + 1]
     uint8_t* d_batch_keep_ssm_ = nullptr;      // [kMaxBatchSegs]
+    int32_t* d_slot_of_row_ = nullptr;         // [kMaxBatchRows]
     uint8_t** d_mtp_idx_k_ptrs_ = nullptr;     // [kMaxMtpDrafts * kMaxBatchSegs]
     uint8_t** d_mtp_kv_ptrs_ = nullptr;        // [kMaxMtpDrafts * kMaxBatchSegs]
     int32_t* d_mtp_seg_pos_ = nullptr;         // [kMaxMtpDrafts * kMaxBatchSegs]
@@ -367,6 +368,7 @@ private:
     uint8_t** h_dsa_kv_ptrs_ = nullptr;
     int32_t* h_batch_row0_ = nullptr;
     uint8_t* h_batch_keep_ssm_ = nullptr;
+    int32_t* h_slot_of_row_ = nullptr;
     uint8_t** h_mtp_idx_k_ptrs_ = nullptr;
     uint8_t** h_mtp_kv_ptrs_ = nullptr;
     int32_t* h_mtp_seg_pos_ = nullptr;
@@ -499,8 +501,10 @@ private:
     bool gdp_replay_failed_[2][kMaxSpecWindow + 1] = {};
 
     // Per-slot runtime steering (abliteration / thinking level) for this session's windows.
+    int32_t slot_id_ = -1;
     core::SlotModifier steer_mod_{};
     const SteeringGpuTable* steer_table_ = nullptr;
+    bool steer_graphs_armed_ = false;
 
     // Leader-side state staged by batch_stage for batch_forward.
     model::GraphLru<core::CapturedGraph>::Key batch_graph_key_;

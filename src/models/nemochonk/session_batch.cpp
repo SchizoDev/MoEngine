@@ -14,7 +14,6 @@ bool NemochonkSession::batch_ready() const {
     else if (m.num_experts_per_tok > 32) reason = "num_experts_per_tok > 32";
     else if (kMaxBatchRows * m.num_experts_per_tok > kernels::kDoorbellMaxPairs)
         reason = "kMaxBatchRows * num_experts_per_tok > kDoorbellMaxPairs";
-    else if (steer_active()) reason = "steer_active() is true";
     if (reason != nullptr) {
         static std::atomic<bool> logged_once{false};
         if (!logged_once.exchange(true, std::memory_order_relaxed)) {
@@ -96,6 +95,9 @@ bool NemochonkSession::batch_stage(const model::BatchView& v, model::GraphLru<co
         batch_seg_buckets_[i] = bucket_i;
         h_batch_row0_[i] = seg.row0;
         h_batch_keep_ssm_[i] = save_snaps_i ? 1 : 0;
+        for (int r_idx = 0; r_idx < seg.rows; ++r_idx) {
+            h_slot_of_row_[seg.row0 + r_idx] = si->slot_id_;
+        }
         batch_graph_key_.push_back(static_cast<uint64_t>(seg.rows));
         batch_graph_key_.push_back(static_cast<uint64_t>(save_snaps_i ? 1 : 0));
         batch_graph_key_.push_back(static_cast<uint64_t>(bucket_i));
@@ -362,6 +364,12 @@ void NemochonkSession::record_decode_batch_body(const model::BatchView& v) {
             }
             dense_linear(d_dsa_out_, bw.dsa.wo, d_mixer_out_, R);
         }
+        const bool steer_on = model_.any_steering_uploaded();
+        if (steer_on) {
+            kernels::steer_apply_rows(d_mixer_out_, R, m.dim, bw.spec.block_idx, d_slot_of_row_, -1,
+                                      model_.d_slot_mods(), NemochonkModel::kMaxSteerSlots, model_.d_steer_bases(),
+                                      NemochonkModel::kMaxSteerSets, stream_);
+        }
         kernels::wide_residual_write(d_streams_, d_mixer_out_, nullptr, bw.attn_conn.write_logit,
                                      bw.attn_conn.retention_logit, m.wide_max_forget, R, m.dim, m.num_residuals,
                                      stream_);
@@ -374,6 +382,11 @@ void NemochonkSession::record_decode_batch_body(const model::BatchView& v) {
                 kernels::clamped_relu2_inplace(d_dense_h_, static_cast<int64_t>(R) * m.hidden_dim,
                                                m.squared_relu_clamp, stream_);
                 dense_linear(d_dense_h_, bw.dense.w2, d_ffn_out_, R);
+                if (steer_on) {
+                    kernels::steer_apply_rows(d_ffn_out_, R, m.dim, bw.spec.block_idx, d_slot_of_row_, -1,
+                                              model_.d_slot_mods(), NemochonkModel::kMaxSteerSlots,
+                                              model_.d_steer_bases(), NemochonkModel::kMaxSteerSets, stream_);
+                }
                 kernels::wide_residual_write(d_streams_, d_ffn_out_, nullptr, bw.ffn_conn.write_logit,
                                              bw.ffn_conn.retention_logit, m.wide_max_forget, R, m.dim, m.num_residuals,
                                              stream_);
@@ -390,9 +403,20 @@ void NemochonkSession::record_decode_batch_body(const model::BatchView& v) {
                     bw.moe.routed_norm, R, m.expert_latent_dim, m.num_experts_per_tok, d_win_id_, m.norm_eps,
                     d_latent_norm_, stream_);
                 dense_linear(d_latent_norm_, bw.moe.up_proj, d_ffn_out_, R);
-                kernels::wide_residual_write(d_streams_, d_ffn_out_, d_shared_out_, bw.ffn_conn.write_logit,
-                                             bw.ffn_conn.retention_logit, m.wide_max_forget, R, m.dim, m.num_residuals,
-                                             stream_);
+                if (steer_on) {
+                    moengine::kernels::add_scaled(d_ffn_out_, d_shared_out_, nullptr,
+                                                  static_cast<int64_t>(R) * m.dim, stream_);
+                    kernels::steer_apply_rows(d_ffn_out_, R, m.dim, bw.spec.block_idx, d_slot_of_row_, -1,
+                                              model_.d_slot_mods(), NemochonkModel::kMaxSteerSlots,
+                                              model_.d_steer_bases(), NemochonkModel::kMaxSteerSets, stream_);
+                    kernels::wide_residual_write(d_streams_, d_ffn_out_, nullptr, bw.ffn_conn.write_logit,
+                                                 bw.ffn_conn.retention_logit, m.wide_max_forget, R, m.dim,
+                                                 m.num_residuals, stream_);
+                } else {
+                    kernels::wide_residual_write(d_streams_, d_ffn_out_, d_shared_out_, bw.ffn_conn.write_logit,
+                                                 bw.ffn_conn.retention_logit, m.wide_max_forget, R, m.dim,
+                                                 m.num_residuals, stream_);
+                }
             }
         }
         if (model_.dflash2_enabled()) capture_dflash2_tap(bw, R, 0, cu);
@@ -512,7 +536,8 @@ void NemochonkSession::batch_take(const model::BatchView& v, int i) {
             moengine::log::error("moengine nemochonk", "batch_take: logits D2H copy failed");
         }
     }
-    if (model_.mtp_enabled() && d_last_hidden_ && d_batch_last_hidden_ && Ti <= model_.spec_window()) {
+    if (model_.mtp_enabled() && d_last_hidden_ && d_batch_last_hidden_ && Ti <= model_.spec_window() &&
+        (steer_mod_.flags & core::kModifierBypassMtp) == 0u) {
         if (cudaMemcpyAsync(d_last_hidden_, d_batch_last_hidden_ + static_cast<size_t>(r0) * m.dim,
                             static_cast<size_t>(Ti) * m.dim * sizeof(float), cudaMemcpyDeviceToDevice, cu) != cudaSuccess) {
             moengine::log::error("moengine nemochonk", "batch_take: hidden D2D copy failed");
