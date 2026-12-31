@@ -280,8 +280,8 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
         const float y0 = two ? sm.sp[h1][lane] : 0.0f, y1 = two ? sm.sp[h1][lane + 32] : 0.0f;
         const float m = warp_max(fmaxf(x0, x1));
         const float n = warp_max(fmaxf(y0, y1));
-        const float e0 = ok0 ? __expf(x0 - m) : 0.0f, e1 = ok1 ? __expf(x1 - m) : 0.0f;
-        const float f0 = ok0 ? __expf(y0 - n) : 0.0f, f1 = ok1 ? __expf(y1 - n) : 0.0f;
+        const float e0 = ok0 ? expf(x0 - m) : 0.0f, e1 = ok1 ? expf(x1 - m) : 0.0f;
+        const float f0 = ok0 ? expf(y0 - n) : 0.0f, f1 = ok1 ? expf(y1 - n) : 0.0f;
         sm.spt[lane][h0] = e0;
         sm.spt[lane + 32][h0] = e1;
         if (two) {
@@ -401,7 +401,7 @@ __device__ __forceinline__ void attn_merge_dev(const AttnArgs& a, int h, int qi,
     for (int w = 1; w < WARPS; ++w) M = fmaxf(M, s_red[w]);
     for (int c = d; c < nc; c += THREADS) {
         const float m = s_w[c];
-        s_w[c] = m == -FLT_MAX ? -1.0f : __expf(m - M);   // -1: a chunk the reference skips
+        s_w[c] = m == -FLT_MAX ? -1.0f : expf(m - M);   // -1: a chunk the reference skips
     }
     __syncthreads();
     float L = 0.0f, acc = 0.0f;
@@ -597,8 +597,8 @@ __global__ void __launch_bounds__(DTHREADS) draft_attn_chunk(AttnArgs a) {
             const bool v0 = base + lane < n_here && sm.row[base + lane] >= 0;
             const bool v1 = base + lane + 32 < n_here && sm.row[base + lane + 32] >= 0;
             const float m_new = fmaxf(m_run[j], warp_max(fmaxf(x0, x1)));
-            const float p0 = v0 ? __expf(x0 - m_new) : 0.0f, p1 = v1 ? __expf(x1 - m_new) : 0.0f;
-            const float alpha = __expf(m_run[j] - m_new);
+            const float p0 = v0 ? expf(x0 - m_new) : 0.0f, p1 = v1 ? expf(x1 - m_new) : 0.0f;
+            const float alpha = expf(m_run[j] - m_new);
             l_run[j] = l_run[j] * alpha + warp_sum(p0 + p1);
             m_run[j] = m_new;
             sm.p[h][lane] = __float2half(p0);
@@ -688,7 +688,7 @@ __global__ void __launch_bounds__(THREADS) draft_merge(AttnArgs a) {
     for (int w = 1; w < WARPS; ++w) M = fmaxf(M, s_red[w]);
     for (int c = t; c < nc; c += THREADS) {
         const float m = s_w[c];
-        s_w[c] = m == -FLT_MAX ? -1.0f : __expf(m - M);
+        s_w[c] = m == -FLT_MAX ? -1.0f : expf(m - M);
     }
     __syncthreads();
     const int dg = t & 63, cg = t >> 6;

@@ -20,7 +20,7 @@ export const EXTRA_RULES = [
   {
     id: "no-unconditional-fast-math-extended",
     severity: "BLOCK",
-    filePattern: /^(?!tests\/|.*\/tests\/).*(\.(cu|cuh|hpp|cpp)|CMakeLists\.txt|\.cmake)$/,
+    filePattern: /^(?!tests\/|.*\/tests\/).*(\.(cu|cuh|inc|hpp|cpp)|CMakeLists\.txt|\.cmake)$/,
     linePattern: /(--?use_fast_math|\b__(expf|logf|powf|sinf|cosf|fdividef)\s*\()/,
     reason: "Fast-math intrinsic or --use_fast_math violates Pillar 3 (Quality First) unless allowlisted in tools/fast_math.allow.",
   },

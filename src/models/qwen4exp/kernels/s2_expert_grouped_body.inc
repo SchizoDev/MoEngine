@@ -139,7 +139,7 @@ __global__ void swiglu_kernel(float* __restrict__ gate_up, long long n_pairs) {
     if (i >= n_pairs) return;
     const float g = gate_up[i];
     const float u = gate_up[n_pairs + i];
-    gate_up[i] = (g / (1.0f + __expf(-g))) * u;
+    gate_up[i] = (g / (1.0f + expf(-g))) * u;
 }
 
 /// DOWN, ONE WARP PER ROW, reading the quantized intermediate the caller produced.

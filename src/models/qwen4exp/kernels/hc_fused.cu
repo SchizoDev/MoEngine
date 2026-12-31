@@ -322,13 +322,10 @@ __device__ __forceinline__ float max_ftz(float a, float b) {
     asm("max.ftz.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b));
     return d;
 }
-__device__ __forceinline__ float ex2_ftz(float a) {
-    return exp2f(a);
-}
 __device__ __forceinline__ float rcp_ftz(float a) {
     return 1.0f / a;
 }
-__device__ __forceinline__ float expf_fast(float x) { return ex2_ftz(mul_ftz(x, 1.4426950216293335f)); }
+__device__ __forceinline__ float expf_fast(float x) { return expf(x); }
 __device__ __forceinline__ float warp_sum_ftz(float v) {
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v = add_ftz(v, __shfl_xor_sync(0xffffffffu, v, o, 32));
