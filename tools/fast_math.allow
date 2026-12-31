@@ -1,12 +1,13 @@
-# Allowlisted fast-math intrinsics verified by Blackwell (sm_120) bitwise parity tests (#298).
-# Each file listed here has explicit // ptx-ok: annotations on the specific intrinsics required
-# to match the reference kernels bit-for-bit on sm_120 (0 ULP).
-# All other active kernels (gqa_attn.cu, moe_mxfp8.cu, moe_ffn.cu, quantize_swiglu.cu, vision.cu)
-# use IEEE math.
-include/moengine/kernels/gdn_commit.cuh
-src/kernels/cuda/dense_ops.cu
-src/kernels/cuda/gdn_prompt.cu
-src/kernels/cuda/gdn_window.cu
+# Allowlisted fast-math intrinsics strictly restricted to plugin-only / GGUF i-quant & dp4a paths.
+# Unreachable on default `-DMOENGINE_PLUGINS=""` direct `.safetensors` serving.
+# All default-path kernels (GDN, dense_ops, gqa_attn, moe_mxfp8, moe_ffn, qwen4exp, nemochonk,
+# muse_glimmer, hy4flash, inkling2, vision) use standard IEEE math.
+
+# Plugin-only GGUF i-quant grouped gate/up (IQ1_S..IQ4_XS, Q2_0); only dispatched for GGML i-quant expert blobs
 src/kernels/cuda/gu2.cuh
+# Plugin-only GGUF i-quant / legacy dp4a MoE kernels; unreachable on direct .safetensors checkpoints (BF16/FP8/MXFP8/MXFP4/NVFP4)
 src/kernels/cuda/iq_kernels.cu
+# Plugin-only GGUF / Q8_1 dp4a MMVQ; unreachable on direct .safetensors serving
 src/kernels/cuda/native_mmvq.cu
+# Plugin-only GGUF i-quant fused prefill MoE (only dispatched for GGML i-quant expert blobs in qwen4exp packs)
+src/models/qwen4exp/prefill/moe_fused_iq.cu

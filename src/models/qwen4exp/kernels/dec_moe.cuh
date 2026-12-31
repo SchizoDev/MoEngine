@@ -791,7 +791,7 @@ __device__ __forceinline__ void dm_swiglu_q8(const float* __restrict__ gate, con
     const size_t base = (size_t) e0 * n_ff;
     for (int i = tid; i < nv; i += kDmThreads) {   // n_ff is a multiple of 32: whole warps
         const float g = __ldcg(gate + base + i);   // written by other blocks of this launch
-        const float h = __fmul_rn(g / (1.0f + __expf(-g)), __ldcg(up + base + i));
+        const float h = __fmul_rn(g / (1.0f + expf(-g)), __ldcg(up + base + i));
         q8_1_store(h, s_hq, i);
     }
 }

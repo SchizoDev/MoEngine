@@ -40,9 +40,7 @@ struct Q81 {
 };
 
 __device__ __forceinline__ float div_approx_ftz(float a, float b) {
-    float r;
-    asm("div.approx.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));  // ptx-ok: verified bitwise by dec_gdn_parity
-    return r;
+    return a / b;
 }
 
 // q8_1_quant with native_mmvq.cu's division
@@ -64,7 +62,7 @@ __device__ __forceinline__ float conv_silu(const float (&hist)[3], const float (
     }
     const float v0 = win[0], v1 = win[1], v2 = win[2], x = xv[t];
     float sum = v0 * w[0] + v1 * w[1] + v2 * w[2] + x * w[3];
-    return sum / (1.0f + __expf(-sum));  // ptx-ok: verified bitwise by dec_gdn_parity & mid_chain_parity
+    return sum / (1.0f + expf(-sum));
 }
 
 template<int MAXT>
@@ -77,7 +75,7 @@ __device__ __forceinline__ float conv_silu_tree(const float (&hist)[3], const fl
     const float v1 = p2 >= 0 ? xv[p2] : (p1 >= 0 ? hist[2] : hist[1]);
     const float v0 = p3 >= 0 ? xv[p3] : (p2 >= 0 ? hist[2] : (p1 >= 0 ? hist[1] : hist[0]));
     float sum = v0 * w[0] + v1 * w[1] + v2 * w[2] + xv[t] * w[3];
-    return sum / (1.0f + __expf(-sum));  // ptx-ok: verified bitwise by dec_gdn_parity & mid_chain_parity
+    return sum / (1.0f + expf(-sum));
 }
 
 // per-phase %globaltimer of each block's thread 0 (a bench hook; null in the engine)
@@ -141,9 +139,9 @@ __device__ __forceinline__ void ab_pair(const DecRecArgs& a, const uint4 (&w_sm)
         u += __shfl_xor_sync(0xffffffffu, u, o);
         v += __shfl_xor_sync(0xffffffffu, v, o);
     }
-    beta = 1.0f / (1.0f + __expf(-v));  // ptx-ok: verified bitwise by dec_gdn_parity & mid_chain_parity
+    beta = 1.0f / (1.0f + expf(-v));
     const float g = u + dt;
-    const float sp = g > 20.0f ? g : log1pf(__expf(g));  // ptx-ok: verified bitwise by dec_gdn_parity & mid_chain_parity
+    const float sp = g > 20.0f ? g : log1pf(expf(g));
     alpha = sp * sa;
 }
 
@@ -170,7 +168,7 @@ __device__ __forceinline__ void norm_q8(const DecRecArgs& a, int t, int head, in
                                         float ss, float gam, float z) {
     const int value_dim = S * nvl, col = rank * 32 + lane;
     const float scale = rsqrtf(ss / (float) S + a.eps);
-    const float act = a.gate_act == GdnGate::Silu ? z / (1.0f + __expf(-z)) : 1.0f / (1.0f + __expf(-z));  // ptx-ok: verified bitwise by dec_gdn_parity
+    const float act = a.gate_act == GdnGate::Silu ? z / (1.0f + expf(-z)) : 1.0f / (1.0f + expf(-z));
     const float yv = oc * scale * gam * act;
     if (a.y) a.y[(size_t) t * value_dim + head * S + col] = yv;
     if (a.y16) a.y16[(size_t) t * value_dim + head * S + col] = __bfloat16_as_ushort(__float2bfloat16_rn(yv));
@@ -381,15 +379,15 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
                 const float gt = gp + sm.g[t];
                 // The L2 partials are dead here; each consumed value row becomes its update delta.
                 if (lane == 0) sm.part[0][t][0] = gt;
-                const float exp_g = __expf(sm.g[t]);  // ptx-ok: verified bitwise by dec_gdn_parity
-                const float exp_gp = p >= 0 ? __expf(gp) : 1.0f;  // ptx-ok: verified bitwise by dec_gdn_parity
+                const float exp_g = expf(sm.g[t]);
+                const float exp_gp = p >= 0 ? expf(gp) : 1.0f;
                 const float kv_base = sm.red_kv[0][lane] + sm.red_kv[1][lane] + sm.red_kv[2][lane] + sm.red_kv[3][lane];
                 const float o_base = sm.red_o[0][lane] + sm.red_o[1][lane] + sm.red_o[2][lane] + sm.red_o[3][lane];
                 float kv_col = exp_gp * kv_base;
                 float o_col = exp_gp * o_base;
                 for (int u = p; u >= 0; u = a.tree_parent[u]) {
                     const float gu = sm.part[0][u][0];
-                    const float dec = (isfinite(gp) && isfinite(gu)) ? __expf(gp - gu) : 0.0f;  // ptx-ok: verified bitwise by dec_gdn_parity
+                    const float dec = (isfinite(gp) && isfinite(gu)) ? expf(gp - gu) : 0.0f;
                     const float kk = dot128(sm.kn[u], sm.kn[t]);
                     const float kq = dot128(sm.kn[u], sm.qn[t]);
                     const float du = dec * sm.v[u][lane];
@@ -413,7 +411,7 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
         }
     } else {
     for (int t = 0; t < T; ++t) {
-        const float g = __expf(sm.g[t]);  // ptx-ok: verified bitwise by dec_gdn_parity & dec_commit_parity
+        const float g = expf(sm.g[t]);
         float kv = 0.0f;
 #pragma unroll
         for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sm.kn[t][rg * RPG + r], kv);

@@ -85,7 +85,7 @@ __device__ __forceinline__ void commit_pre_run(const GdnCommitLayers& a, int per
 #pragma unroll
     for (int t = 0; t < MAXT; ++t) {
         if (t >= n) break;
-        const float gt = __expf(p.g[t]);  // ptx-ok: verified bitwise by dec_commit_parity/finisher/lazy
+        const float gt = expf(p.g[t]);
         float kv = 0.0f;
 #pragma unroll
         for (int r = 0; r < RPG; ++r) kv = fmaf(p.s[r], sk[t][rg * RPG + r], kv);

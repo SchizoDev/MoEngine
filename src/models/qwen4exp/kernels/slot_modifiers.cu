@@ -66,7 +66,7 @@ bool grow(int32_t want, int32_t& have, void** ptr, size_t bytes) {
 // ---- the kernels
 
 // the fused hyper-connection read's gate (fused_gr.cu), so a write done here is bitwise the one it would have folded
-__device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + __expf(-x)); }
+__device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + expf(-x)); }
 
 // Layer `layer`'s steering on one residual row of `hc` streams per block.  Both modes are fused: the block reads the
 // row's slot's descriptor and picks project-out (`h - alpha (h . r) r`) or additive (`h + alpha v`); a base slot returns
