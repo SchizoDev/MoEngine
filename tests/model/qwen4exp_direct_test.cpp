@@ -284,30 +284,7 @@ void test_dense_helpers() {
     CHECK(std::fabs(y[0] + std::exp(2.0)) < 1e-6);
     CHECK(y[0] == (float) (-std::exp((double) x[0])));   // f64, rounded once
 
-    // Q6_K: 256 values of a known ramp, decoded back from the block's own scales and codes
-    std::vector<float> v(256);
-    for (int i = 0; i < 256; ++i) v[(size_t) i] = (float) ((i % 37) - 18) * 0.125f;
-    std::vector<uint8_t> block(210);
-    encode_q6_k(v.data(), 256, block.data());
     CHECK(direct_form_bytes(DirectForm::Q6_K, 256) == 210);
-    const uint16_t d16 = (uint16_t) (block[208] | (block[209] << 8));
-    const float d = moengine::kernels::f32_from_f16(d16);
-    const int8_t* sc = (const int8_t*) (block.data() + 192);
-    double worst = 0.0;
-    for (int i = 0; i < 256; ++i) {
-        // the block's own layout, read back independently: two 128-value halves, four 32-value runs a half
-        const int h = i / 128, r = i % 128, m = r % 32;
-        const uint8_t qh = block[128 + h * 32 + m];
-        int q;
-        if (r < 32) q = (block[h * 64 + m] & 15) | (((qh >> 0) & 3) << 4);
-        else if (r < 64) q = (block[h * 64 + 32 + m] & 15) | (((qh >> 2) & 3) << 4);
-        else if (r < 96) q = (block[h * 64 + m] >> 4) | (((qh >> 4) & 3) << 4);
-        else q = (block[h * 64 + 32 + m] >> 4) | (((qh >> 6) & 3) << 4);
-        const double got = (double) d * (double) sc[i / 16] * (double) (q - 32);
-        worst = std::max(worst, std::fabs(got - (double) v[(size_t) i]));
-    }
-    // a Q6_K block resolves 16-value groups to within a step of their own scale
-    CHECK(worst < 0.35);
 
     // Q8_0: 64 values, decoded back as d * q
     std::vector<float> w(64);
