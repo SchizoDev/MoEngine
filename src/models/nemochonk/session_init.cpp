@@ -598,6 +598,7 @@ model::Result NemochonkSession::init(NemochonkSession* shared_owner) {
         d_dsa_kv_ptrs_ = shared_owner->d_dsa_kv_ptrs_;
         d_batch_row0_ = shared_owner->d_batch_row0_;
         d_batch_keep_ssm_ = shared_owner->d_batch_keep_ssm_;
+        d_slot_of_row_ = shared_owner->d_slot_of_row_;
         d_mtp_idx_k_ptrs_ = shared_owner->d_mtp_idx_k_ptrs_;
         d_mtp_kv_ptrs_ = shared_owner->d_mtp_kv_ptrs_;
         d_mtp_seg_pos_ = shared_owner->d_mtp_seg_pos_;
@@ -611,6 +612,7 @@ model::Result NemochonkSession::init(NemochonkSession* shared_owner) {
         h_dsa_kv_ptrs_ = shared_owner->h_dsa_kv_ptrs_;
         h_batch_row0_ = shared_owner->h_batch_row0_;
         h_batch_keep_ssm_ = shared_owner->h_batch_keep_ssm_;
+        h_slot_of_row_ = shared_owner->h_slot_of_row_;
         h_mtp_idx_k_ptrs_ = shared_owner->h_mtp_idx_k_ptrs_;
         h_mtp_kv_ptrs_ = shared_owner->h_mtp_kv_ptrs_;
         h_mtp_seg_pos_ = shared_owner->h_mtp_seg_pos_;
