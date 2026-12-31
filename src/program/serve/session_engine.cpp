@@ -772,7 +772,12 @@ public:
             size_t meta_est = session().running_bytes() + live.size() * sizeof(int32_t) +
                               live_imgs.size() * sizeof(ImgKey) + session().cells_bytes(positions % B);
             for (const ConvCheckpoint& c : checks) meta_est += c.bytes();
-            if (!conversations->make_room(meta_est, held)) return true;
+            if (!conversations->make_room(meta_est, held)) {
+                moengine::log::warn("moengine serve",
+                                    "conversation cache: skipped parking (paged) %zu tokens (need %zu MiB > budget %zu MiB)",
+                                    live.size(), (meta_est + (size_t(1) << 20) - 1) >> 20, conversations->budget() >> 20);
+                return true;
+            }
 
             const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20,
                                                       disk.enabled() ? disk_floor : 0);
@@ -856,7 +861,14 @@ public:
         const bool ram_room = !to_disk && conversations->make_room(estimate, held);
         if (!to_disk && !ram_room && disk_wants) to_disk = true;
         if (to_disk && !disk.fits(estimate)) return true;   // a full disk: no copy off the card that the writer drops
-        if (to_disk ? disk.queued_bytes() + estimate > kDiskQueueCap : !ram_room) return true;
+        if (to_disk ? disk.queued_bytes() + estimate > kDiskQueueCap : !ram_room) {
+            if (!to_disk && !ram_room) {
+                moengine::log::warn("moengine serve",
+                                    "conversation cache: skipped parking %zu tokens (need %zu MiB > budget %zu MiB)",
+                                    live.size(), (estimate + (size_t(1) << 20) - 1) >> 20, conversations->budget() >> 20);
+            }
+            return true;
+        }
         const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, disk.enabled() ? disk_floor : 0);
         if (!admit_parking(estimate, floor, "parking", live.size(), estimate)) return true;
         moengine::core::SavedConversation image;

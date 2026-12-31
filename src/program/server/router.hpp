@@ -157,8 +157,8 @@ private:
                              EngineClient*& out_engine, std::string& out_err, ResolvedModifier* out_modifier);
     bool park_or_unload_swap_locked(int idx, std::string& out_err);
     void evict_lru_parked_swap_locked(int64_t needed_free_mib, int64_t budget_cap_mib, int exclude_idx);
-    void recompute_active_cache_budget_swap_locked();
-    void reap_dead_parked_locked();
+    bool recompute_active_cache_budget_swap_locked();
+    size_t reap_dead_parked_locked();
     EngineStartOptions build_start_opts(const ModelEntryConfig& m) const;
 
     bool external_mode_ = false;
@@ -178,6 +178,7 @@ private:
     std::atomic<uint64_t> arbitrator_evictions_{0};
     std::function<int64_t()> avail_ram_fn_;
 
+    std::atomic<bool> budget_recompute_pending_{false};
     std::atomic<bool> guard_running_{false};
     std::thread guard_thread_;
 };

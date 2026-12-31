@@ -2677,7 +2677,7 @@ def log(msg):
     with open(ev, "a") as f:
         f.write(f"{name}:{msg}\n")
 log("START")
-sys.stdout.write("INFO context=4096 batch_slots=1 text_prompt=1 dialect=chatml eos_ids=0 ram_experts_bytes=4294967296\n")
+sys.stdout.write("INFO context=4096 batch_slots=1 text_prompt=1 dialect=chatml eos_ids=0 ram_experts_bytes=4294967296 host_kv_budget_mib=2399\n")
 sys.stdout.write("READY 4096\n")
 sys.stdout.flush()
 for line in sys.stdin:
@@ -2698,7 +2698,10 @@ for line in sys.stdin:
         sys.stdout.write("CACHE conversations=0 ram_mib=0 prefix_mib=0\n")
         sys.stdout.flush()
     elif s.startswith("CACHE BUDGET"):
-        sys.stdout.write("CACHE budget_mib=4096\n")
+        parts = s.split()
+        mib = parts[2] if len(parts) >= 3 else "0"
+        log(f"CACHE_BUDGET:{mib}")
+        sys.stdout.write(f"CACHE budget_mib={mib}\n")
         sys.stdout.flush()
     elif s.startswith("GENT "):
         parts = s.split()
@@ -2779,7 +2782,8 @@ for line in sys.stdin:
               "issue16 drained swap to beta failed: status=%d body=%s", swap_r.status, swap_r.body.c_str());
         CHECK(router.parked_count() == 1, "issue16 expected alpha parked after swap, got %zu", router.parked_count());
 
-        // 2. While beta holds an active ModelLease (pre-generate/ENC), busy RAM guard evicts parked alpha at ram_floor_mib!
+        // 2. While beta holds an active ModelLease (pre-generate/ENC), busy RAM guard evicts parked alpha at ram_floor_mib
+        //    and defers CACHE BUDGET recompute until beta is idle (even once avail RAM recovers above ram_floor_mib).
         {
             ModelLease lease;
             std::string lerr;
@@ -2788,6 +2792,21 @@ for line in sys.stdin:
             router.guard_once();
             CHECK(router.parked_count() == 0,
                   "issue16 expected parked alpha evicted immediately while beta is busy below ram_floor_mib");
+            // Simulate RAM reclaimed by evicting alpha while beta is still leased: still must not send CACHE BUDGET yet.
+            sim_avail_ram.store(20000);
+            router.guard_once();
+        }
+        // Now beta is idle and avail RAM is comfortably above ram_floor_mib: next guard_once() must flush the deferred
+        // CACHE BUDGET recompute (min(20000 - 4096, model_cache_mib=16384) = 15904 MiB).
+        router.guard_once();
+        {
+            std::ifstream ef(events_path);
+            std::stringstream ss;
+            ss << ef.rdbuf();
+            const std::string ev = ss.str();
+            CHECK(ev.find("beta:CACHE_BUDGET:15904") != std::string::npos,
+                  "expected deferred beta:CACHE_BUDGET:15904 after busy eviction -> idle transition, got:\n%s",
+                  ev.c_str());
         }
         sim_avail_ram.store(32768);
 

@@ -169,13 +169,17 @@ int ModelRouter::find_index_locked(const std::string& name, ResolvedModifier* ou
     return -1;
 }
 
-void ModelRouter::reap_dead_parked_locked() {
+size_t ModelRouter::reap_dead_parked_locked() {
+    size_t reaped = 0;
     for (auto& e : entries_) {
         if (e.parked && (!e.ptr || !e.ptr->alive())) {
             e.parked = false;
             e.parked_mib = 0;
+            ++reaped;
         }
     }
+    if (reaped > 0) budget_recompute_pending_.store(true);
+    return reaped;
 }
 
 bool ModelRouter::start_default(std::string& err) {
@@ -201,31 +205,53 @@ bool ModelRouter::start_default(std::string& err) {
     return true;
 }
 
-void ModelRouter::recompute_active_cache_budget_swap_locked() {
-    if (external_mode_ || cfg_.ram_floor_mib <= 0) return;
+bool ModelRouter::recompute_active_cache_budget_swap_locked() {
+    if (external_mode_ || cfg_.ram_floor_mib <= 0) {
+        budget_recompute_pending_.store(false);
+        return true;
+    }
     EngineClient* act_ptr = nullptr;
+    bool act_has_leases = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (active_idx_ < 0 || static_cast<size_t>(active_idx_) >= entries_.size()) return;
-        act_ptr = entries_[static_cast<size_t>(active_idx_)].ptr;
+        if (active_idx_ < 0 || static_cast<size_t>(active_idx_) >= entries_.size()) {
+            budget_recompute_pending_.store(false);
+            return true;
+        }
+        const auto& act = entries_[static_cast<size_t>(active_idx_)];
+        act_ptr = act.ptr;
+        act_has_leases = act.in_flight_leases > 0;
     }
-    if (!act_ptr || !act_ptr->alive() || !act_ptr->ready() || act_ptr->asleep()) return;
-    if (act_ptr->is_busy()) return;
+    if (!act_ptr || !act_ptr->alive() || act_ptr->asleep()) {
+        budget_recompute_pending_.store(false);
+        return true;
+    }
+    if (!act_ptr->ready() || act_has_leases || act_ptr->is_busy()) {
+        budget_recompute_pending_.store(true);
+        return false;
+    }
     const EngineInfo snap = act_ptr->info_snapshot();
     if (snap.raw.find("ram_ledger_usable_mib") == snap.raw.end() &&
         snap.raw.find("host_kv_budget_mib") == snap.raw.end()) {
-        return;
+        budget_recompute_pending_.store(false);
+        return true;
     }
     const int64_t avail = query_avail_ram_mib();
-    if (avail <= 0) return;
+    if (avail <= 0) return false;
     const int64_t headroom = std::max<int64_t>(0, avail - cfg_.ram_floor_mib);
     const int64_t used_host = std::max<int64_t>(0, snap.host_kv_used_mib + snap.swap_preempt_mib);
     int64_t new_cap = used_host + headroom;
     if (cfg_.model_cache_mib > 0) new_cap = std::min<int64_t>(new_cap, cfg_.model_cache_mib);
     std::map<std::string, std::string> kv;
     std::string cerr;
-    (void) act_ptr->run_control_command("CACHE BUDGET " + std::to_string(std::max<int64_t>(0, new_cap)),
-                                        "CACHE ", kv, cerr, 5000);
+    const auto rc = act_ptr->run_control_command("CACHE BUDGET " + std::to_string(std::max<int64_t>(0, new_cap)),
+                                                 "CACHE ", kv, cerr, 5000);
+    if (rc == EngineClient::ControlResult::Busy) {
+        budget_recompute_pending_.store(true);
+        return false;
+    }
+    budget_recompute_pending_.store(false);
+    return rc == EngineClient::ControlResult::Ok;
 }
 
 void ModelRouter::stop_all() {
@@ -335,11 +361,17 @@ void ModelRouter::guard_once() {
         }
     }
 
-    int64_t avail = query_avail_ram_mib();
-    if (avail >= cfg_.ram_floor_mib) return;
-
     const bool has_active = act_ptr && act_ptr->alive();
     const bool act_busy = has_active && (act_has_leases || act_ptr->is_busy());
+
+    // Flush any deferred CACHE BUDGET recompute (e.g. after evicting or reaping a parked model while active was busy)
+    // as soon as the active model is idle, even when available RAM is now comfortably above `ram_floor_mib`.
+    if (budget_recompute_pending_.load() && has_active && !act_busy && act_ptr->ready() && !act_ptr->asleep()) {
+        (void) recompute_active_cache_budget_swap_locked();
+    }
+
+    int64_t avail = query_avail_ram_mib();
+    if (avail >= cfg_.ram_floor_mib) return;
 
     // 1. KV-last step: try batch-safe CACHE TRIM on active idle model first (zero disk writes).
     if (has_active && !act_busy && act_ptr->ready() && !act_ptr->asleep()) {
@@ -373,7 +405,8 @@ void ModelRouter::guard_once() {
             for (const auto& e : entries_) if (e.parked && e.ptr && e.ptr->alive()) ++after_parked;
         }
         if (after_parked < before_parked) {
-            recompute_active_cache_budget_swap_locked();
+            budget_recompute_pending_.store(true);
+            (void) recompute_active_cache_budget_swap_locked();
         }
     }
 }
@@ -816,10 +849,16 @@ bool ModelRouter::unload_model(const std::string& name, std::string& out_err) {
     SwapBarrierGuard swap_guard{mu_, swapping_, lease_cv_};
     auto& e = entries_[static_cast<size_t>(idx)];
     if (!e.ptr->unload(out_err)) return false;
+    bool unloaded_non_active = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
         e.parked = false;
         e.parked_mib = 0;
+        unloaded_non_active = (idx != active_idx_);
+    }
+    if (unloaded_non_active) {
+        budget_recompute_pending_.store(true);
+        (void) recompute_active_cache_budget_swap_locked();
     }
     return true;
 }
@@ -931,6 +970,7 @@ bool ModelRouter::wake_model(const std::string& name, std::map<std::string, std:
         e.parked_mib = 0;
         active_idx_ = idx;
     }
+    (void) recompute_active_cache_budget_swap_locked();
     return true;
 }
 
