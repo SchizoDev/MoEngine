@@ -18,7 +18,7 @@ fi
 # When CMakeCache.txt exists, verify MOENGINE_PLUGINS is empty for the Core gate.
 if [[ -f "${build_dir}/CMakeCache.txt" ]]; then
   for _key in MOENGINE_PLUGINS; do
-    plugins_val=$(grep -E "^${_key}:STRING=" "${build_dir}/CMakeCache.txt" | head -n 1 | cut -d= -f2- || true)
+    plugins_val=$(grep -E "^${_key}:(STRING|UNINITIALIZED)=" "${build_dir}/CMakeCache.txt" | head -n 1 | cut -d= -f2- || true)
     if [[ -n "${plugins_val}" && "${plugins_val}" != "\"\"" ]]; then
       echo "core symbols: ${build_dir}/CMakeCache.txt has ${_key}='${plugins_val}' (expected empty Core gate)" >&2
       exit 1
@@ -26,13 +26,18 @@ if [[ -f "${build_dir}/CMakeCache.txt" ]]; then
   done
 fi
 
-forbidden_re='(ggml_|ggml::|exl3_|exl3::|basalt_pack|basalt_format_plugin_|moengine_format_plugin_|VirtualGguf|gguf_register_virtual|register_gguf_view|q8_1|block_q8_1|native_q8_1|dp4a|mmq)'
+forbidden_re='(ggml_|ggml::|exl3_|exl3::|basalt_pack|basalt_format_plugin_|moengine_format_plugin_|VirtualGguf|gguf_register_virtual|register_gguf_view|q8_1|block_q8_1|native_q8_1|dp4a|mmq|iq_kernels|moe_fused_iq|s2_gemv_q8|q80_screen|q6_k|q5_k|q4_k|q2_0)'
 core_libs=(
   libcore.a
   libmodel_file.a
   libmoengine_safetensors.a
   libmoengine_plugins.a
   libmoengine_slot_modifiers.a
+  libmodel_hy4flash.a
+  libhy4flash_kernels.a
+  libmodel_muse_glimmer.a
+  libnemochonk_kernels.a
+  libinkling2_kernels.a
 )
 
 checked=0

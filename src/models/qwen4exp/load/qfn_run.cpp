@@ -147,8 +147,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                 std::string herr;
                 KvHybridPolicy plan;
                 KvPrecision base_prec = KvPrecision::Bf16;
-                if (!parse_kv_precision_flag(o.kv, base_prec, herr) ||
-                    !parse_kv_hybrid(o.kv_hybrid, gm.n_qsa_layers(), base_prec, plan, herr)) {
+                const bool hybrid_on = !o.kv_hybrid.empty() && o.kv_hybrid != "off";
+                if (hybrid_on && (!parse_kv_precision_flag(o.kv, base_prec, herr) ||
+                                  !parse_kv_hybrid(o.kv_hybrid, gm.n_qsa_layers(), base_prec, plan, herr))) {
                     moengine::log::error("moengine generate", "%s", herr.c_str());
                     return 2;
                 }

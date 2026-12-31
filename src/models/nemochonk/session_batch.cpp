@@ -199,14 +199,14 @@ void NemochonkSession::record_decode_batch_body(const model::BatchView& v) {
                                             m.num_experts, R, m.num_experts_per_tok, m.expert_latent_dim, d_win_id_,
                                             d_grp_blobs_, d_grp_offsets_, d_grp_tokens_, d_grp_slots_,
                                             d_grp_weights_, d_hit_ng_, d_doorbell_, stream_);
-            moengine::kernels::native_quantize_mxfp8(d_latent_in_, d_x_q8_1_, m.expert_latent_dim, R, stream_);
+            moengine::kernels::native_quantize_mxfp8(d_latent_in_, d_x_mx8_, m.expert_latent_dim, R, stream_);
             cudaMemsetAsync(d_prefill_slots_, 0,
                             static_cast<size_t>(max_groups) * m.expert_latent_dim * sizeof(float),
                             static_cast<cudaStream_t>(stream_));
-            kernels::mxfp4_expert_w1_grouped_mxfp8(d_x_q8_1_, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_,
-                                                   d_h_q8_1_, max_groups, m.expert_latent_dim, m.expert_hidden_dim,
+            kernels::mxfp4_expert_w1_grouped_mxfp8(d_x_mx8_, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_,
+                                                   d_h_mx8_, max_groups, m.expert_latent_dim, m.expert_hidden_dim,
                                                    m.squared_relu_clamp, stream_, d_hit_ng_);
-            kernels::mxfp4_expert_w2_grouped_mxfp8(d_h_q8_1_, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_,
+            kernels::mxfp4_expert_w2_grouped_mxfp8(d_h_mx8_, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_,
                                                    d_grp_weights_, d_latent_out_, max_groups, m.expert_latent_dim,
                                                    m.expert_hidden_dim, w1_bytes, stream_, d_hit_ng_, d_grp_slots_,
                                                    d_prefill_slots_);

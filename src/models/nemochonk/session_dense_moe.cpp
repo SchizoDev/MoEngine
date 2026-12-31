@@ -268,7 +268,7 @@ bool NemochonkSession::run_moe_mmq_batch(const void* const* d_w1_ptrs, const voi
     err = "nemochonk: MXFP8 prefill expert path unavailable (built=" +
           std::to_string(static_cast<int>(moengine::prefill::mxfp8::built())) +
           ", ff_dim=" + std::to_string(ff_dim) + ", latent_dim=" + std::to_string(latent_dim) +
-          ", blk=" + std::to_string(d_mxfp8_blk_ != nullptr ? 1 : 0) + "): refusing silent Q8_1 MMQ fallback";
+          ", blk=" + std::to_string(d_mxfp8_blk_ != nullptr ? 1 : 0) + "): refusing silent Q8_1 MMQ fallback"; // qquant-ok: error message refusing legacy fallback
     moengine::log::error("moengine nemochonk", "%s", err.c_str());
     return false;
 }

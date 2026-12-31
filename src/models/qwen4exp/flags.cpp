@@ -173,13 +173,16 @@ std::optional<int> finish_flags(Options& o) {
         }
         o.lossy.push_back({flag, effect});
     };
-    if (o.kv == "int8" || o.kv == "q4_0" || o.kv == "nvfp4" || o.kv == "k8v4" || o.kv == "k8v5") {
+    if (o.kv == "nvfp4") {
+        record_lossy("--kv-cache-dtype nvfp4",
+                     "QAT-trained uniform NVFP4 QSA KV cache (E2M1 + per-16 E4M3, paired with fp8_e4m3 indexer) vs bf16 serving default");
+    } else if (o.kv == "int8" || o.kv == "q4_0" || o.kv == "k8v4" || o.kv == "k8v5") {
         record_lossy("--kv-cache-dtype " + o.kv,
-                     "--kv-cache-dtype " + o.kv + " quantizes QSA KV cache relative to the faithful baseline");
+                     "non-native PTQ --kv-cache-dtype " + o.kv + " quantizes QSA KV cache relative to bf16 serving default");
     }
     if (!o.kv_hybrid.empty() && o.kv_hybrid != "off") {
         record_lossy("--kv-hybrid " + o.kv_hybrid,
-                     "--kv-hybrid " + o.kv_hybrid + " applies per-layer quantized QSA KV cache");
+                     "MoEngine heuristic --kv-hybrid " + o.kv_hybrid + " applies per-layer quantized QSA KV cache");
     }
     return std::nullopt;
 }

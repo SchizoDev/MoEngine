@@ -116,7 +116,7 @@ void NemochonkSession::release_host_kv_staging() {
         return;
     }
     if (host_kv_stage_.kv == nullptr) return;
-    if (cudaDeviceSynchronize() != cudaSuccess) {
+    if (cudaDeviceSynchronize() != cudaSuccess) {  // sync-ok: host KV stage release teardown
         (void) cudaGetLastError();
     }
     model_.invalidate_all_kv_graphs();
@@ -147,7 +147,7 @@ NemochonkSession::~NemochonkSession() {
     sync_stream_quiet(copy_stream_);
     sync_stream_quiet(moe_stream_);
     sync_stream_quiet(side_stream_);
-    if (owns_shared_ && cudaDeviceSynchronize() != cudaSuccess) {
+    if (owns_shared_ && cudaDeviceSynchronize() != cudaSuccess) {  // sync-ok: session destructor drain
         (void) cudaGetLastError();
     }
     invalidate_kv_graphs();
@@ -244,22 +244,14 @@ NemochonkSession::~NemochonkSession() {
     dev_free(d_latent_out_);
     dev_free(d_latent_cpu_);
     dev_free(d_latent_norm_);
-    if (d_x_q8_1_) cudaFree(d_x_q8_1_);
-    if (d_h_q8_1_) cudaFree(d_h_q8_1_);
+    if (d_x_mx8_) cudaFree(d_x_mx8_);
+    if (d_h_mx8_) cudaFree(d_h_mx8_);
     dev_free(d_grp_blobs_);
     dev_free(d_grp_w2_blobs_);
     dev_free(d_grp_offsets_);
     dev_free(d_grp_tokens_);
     dev_free(d_grp_slots_);
     dev_free(d_grp_weights_);
-    dev_free(d_exp_plan_ptr_);
-    dev_free(d_exp_plan_start_);
-    dev_free(d_exp_plan_ng_);
-    dev_free(d_exp_plan_dst_);
-    dev_free(d_exp_plan_tok_);
-    if (d_exp_scratch_) cudaFree(d_exp_scratch_);
-    d_exp_scratch_ = nullptr;
-    dev_free(d_experts_out_);
     dev_free(d_prefill_slots_);
     if (d_mmq_xq_) cudaFree(d_mmq_xq_);
     dev_free(d_mmq_h_);
@@ -520,22 +512,14 @@ model::Result NemochonkSession::init(NemochonkSession* shared_owner) {
         d_latent_out_ = shared_owner->d_latent_out_;
         d_latent_cpu_ = shared_owner->d_latent_cpu_;
         d_latent_norm_ = shared_owner->d_latent_norm_;
-        d_x_q8_1_ = shared_owner->d_x_q8_1_;
-        d_h_q8_1_ = shared_owner->d_h_q8_1_;
+        d_x_mx8_ = shared_owner->d_x_mx8_;
+        d_h_mx8_ = shared_owner->d_h_mx8_;
         d_grp_blobs_ = shared_owner->d_grp_blobs_;
         d_grp_w2_blobs_ = shared_owner->d_grp_w2_blobs_;
         d_grp_offsets_ = shared_owner->d_grp_offsets_;
         d_grp_tokens_ = shared_owner->d_grp_tokens_;
         d_grp_slots_ = shared_owner->d_grp_slots_;
         d_grp_weights_ = shared_owner->d_grp_weights_;
-        max_staged_pairs_ = shared_owner->max_staged_pairs_;
-        d_exp_plan_ptr_ = shared_owner->d_exp_plan_ptr_;
-        d_exp_plan_start_ = shared_owner->d_exp_plan_start_;
-        d_exp_plan_ng_ = shared_owner->d_exp_plan_ng_;
-        d_exp_plan_dst_ = shared_owner->d_exp_plan_dst_;
-        d_exp_plan_tok_ = shared_owner->d_exp_plan_tok_;
-        d_exp_scratch_ = shared_owner->d_exp_scratch_;
-        d_experts_out_ = shared_owner->d_experts_out_;
         d_prefill_slots_ = shared_owner->d_prefill_slots_;
         mmq_ok_ = shared_owner->mmq_ok_;
         d_mmq_xq_ = shared_owner->d_mmq_xq_;
@@ -687,7 +671,8 @@ model::Result NemochonkSession::init(NemochonkSession* shared_owner) {
         (void) dsa_q;
         (void) dsa_idx_q;
         int64_t max_k = std::max({2 * m.dim, max_ff, m.n_heads * m.head_dim, gdp_out, m.expert_latent_dim});
-        const size_t act_b = moengine::kernels::native_q8_1_bytes(static_cast<int>(max_k), 16);
+        const int aligned_max_k = static_cast<int>((max_k + 127) & ~int64_t{127});
+        const size_t act_b = moengine::kernels::native_mxfp8_act_bytes(aligned_max_k, 16);
         ok = ok && (cudaMalloc(&d_wgemm_act_, act_b) == cudaSuccess);
         if (model_.dflash2_enabled()) {
             ok = ok && dev_alloc(d_tap_tmp_, static_cast<size_t>(Dflash2Drafter::kTapRows) * m.dim);
@@ -813,28 +798,16 @@ model::Result NemochonkSession::init(NemochonkSession* shared_owner) {
         ok = ok && dev_alloc(d_router_logits_, static_cast<size_t>(kSubChunk) * m.num_experts);
         ok = ok && dev_alloc(d_latent_norm_, static_cast<size_t>(kSubChunk) * m.expert_latent_dim);
 
-        const size_t dp4a_pairs = static_cast<size_t>(kDp4aMaxChunk) * m.num_experts_per_tok;
-        ok = ok && (cudaMalloc(&d_x_q8_1_, static_cast<size_t>(kDp4aMaxChunk) * (m.expert_latent_dim / 32) * 36) ==
-                    cudaSuccess);
-        ok = ok && (cudaMalloc(&d_h_q8_1_, dp4a_pairs * (m.expert_hidden_dim / 32) * 36) == cudaSuccess);
+        const int mx8_pairs = kGroupedMx8MaxChunk * m.num_experts_per_tok;
+        const int aligned_latent = (m.expert_latent_dim + 127) & ~127;
+        const int aligned_hidden = (m.expert_hidden_dim + 127) & ~127;
+        ok = ok && (cudaMalloc(&d_x_mx8_, moengine::kernels::native_mxfp8_act_bytes(
+                                              aligned_latent, kGroupedMx8MaxChunk)) == cudaSuccess);
+        ok = ok && (cudaMalloc(&d_h_mx8_, moengine::kernels::native_mxfp8_act_bytes(
+                                              aligned_hidden, mx8_pairs)) == cudaSuccess);
         ok = ok && dev_alloc(d_grp_blobs_, static_cast<size_t>(m.num_experts));
         ok = ok && dev_alloc(d_grp_w2_blobs_, static_cast<size_t>(m.num_experts));
         ok = ok && dev_alloc(d_grp_offsets_, static_cast<size_t>(m.num_experts) + 1);
-        max_staged_pairs_ = kMaxBatchRows * m.num_experts_per_tok;
-        if (ok && staged_expert_shape_ok(m, max_staged_pairs_)) {
-            const auto L = staged_expert_layout(m);
-            const size_t scratch_b = moengine::kernels::native_expert_scratch_bytes(L, max_staged_pairs_);
-            ok = ok && dev_alloc(d_exp_plan_ptr_, static_cast<size_t>(max_staged_pairs_));
-            ok = ok && dev_alloc(d_exp_plan_start_, static_cast<size_t>(max_staged_pairs_) + 2);
-            ok = ok && dev_alloc(d_exp_plan_ng_, 1);
-            ok = ok && dev_alloc(d_exp_plan_dst_, static_cast<size_t>(max_staged_pairs_));
-            ok = ok && dev_alloc(d_exp_plan_tok_, static_cast<size_t>(max_staged_pairs_));
-            ok = ok && (cudaMalloc(&d_exp_scratch_, scratch_b) == cudaSuccess);
-            ok = ok && dev_alloc(d_experts_out_, static_cast<size_t>(max_staged_pairs_) * m.expert_latent_dim);
-            if (!ok) max_staged_pairs_ = 0;
-        } else {
-            max_staged_pairs_ = 0;
-        }
         ok = ok && host_alloc(h_grp_blobs_, static_cast<size_t>(m.num_experts));
         ok = ok && host_alloc(h_grp_w2_blobs_, static_cast<size_t>(m.num_experts));
         ok = ok && host_alloc(h_grp_offsets_, static_cast<size_t>(m.num_experts) + 1);
@@ -967,7 +940,7 @@ model::Result NemochonkSession::init(NemochonkSession* shared_owner) {
                 const size_t cap = static_cast<size_t>(prefill_cap_);
                 const size_t pairs = cap * static_cast<size_t>(m.num_experts_per_tok);
                 const size_t cpu_lat_rows =
-                    std::max(cap, static_cast<size_t>(kDp4aMaxChunk) * static_cast<size_t>(m.num_experts_per_tok));
+                    std::max(cap, static_cast<size_t>(kGroupedMx8MaxChunk) * static_cast<size_t>(m.num_experts_per_tok));
                 bool lok = true;
                 lok = lok && dev_alloc(d_streams_, cap * m.num_residuals * m.dim);
                 lok = lok && dev_alloc(d_router_ids_, pairs);

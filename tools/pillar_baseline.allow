@@ -39,14 +39,10 @@ no-silent-onload-ptq src/models/qwen4exp/load/direct_dense.cpp
 
 # Pre-existing legacy q8_1 / dp4a / mmq backlog (ratcheting baseline for no-legacy-qquant-in-models; zero new leaks allowed)
 no-legacy-qquant-in-models src/models/qwen4exp/
+no-legacy-qquant-in-models include/moengine/models/qwen4exp/
 no-legacy-qquant-in-models src/dense/
 no-legacy-qquant-in-models src/models/inkling2/model.hpp
 no-legacy-qquant-in-models src/models/inkling2/session_internal.hpp
 no-legacy-qquant-in-models src/models/inkling2/session_moe.cpp
-no-legacy-qquant-in-models src/models/nemochonk/session.hpp
-no-legacy-qquant-in-models src/models/nemochonk/session_internal.hpp
 no-legacy-qquant-in-models src/models/nemochonk/session_init.cpp
-no-legacy-qquant-in-models src/models/nemochonk/session_dense_moe.cpp
-no-legacy-qquant-in-models src/models/nemochonk/session_forward.cpp
-no-legacy-qquant-in-models src/models/nemochonk/session_batch.cpp
 no-legacy-qquant-in-models src/models/nemochonk/session_spec.cpp

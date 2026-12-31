@@ -264,8 +264,20 @@ class PillarGateContractTests(unittest.TestCase):
     def test_blocks_legacy_qquant_in_models_and_dense(self):
         out = self._scan_js("src/models/hy4flash/model.cpp", "native_quantize_q8_1(x, xq, dim, T, s);")
         self.assertIn("no-legacy-qquant-in-models:BLOCK", out)
+        out_compound = self._scan_js("src/models/nemochonk/session.hpp", "void* d_x_q8_1_ = nullptr;")
+        self.assertIn("no-legacy-qquant-in-models:BLOCK", out_compound)
+        out_dp4a_compound = self._scan_js("src/models/hy4flash/model.cpp", "bool use_dp4a = true;")
+        self.assertIn("no-legacy-qquant-in-models:BLOCK", out_dp4a_compound)
+        out_hdr = self._scan_js("include/moengine/models/hy4flash/meta.hpp", "void* d_x_q8_1 = nullptr;")
+        self.assertIn("no-legacy-qquant-in-models:BLOCK", out_hdr)
         out_mmq = self._scan_js("src/dense/forward.cpp", "prefill::mmq::run(ctx, s);")
         self.assertIn("no-legacy-qquant-in-models:BLOCK", out_mmq)
+        out_dp4a_macro = self._scan_js("src/models/hy4flash/model.cpp", "int v = DP4A(a, b, c);")
+        self.assertIn("no-legacy-qquant-in-models:BLOCK", out_dp4a_macro)
+        out_kdp4a = self._scan_js("src/models/nemochonk/session.hpp", "static constexpr int kDp4aMaxChunk = 64;")
+        self.assertIn("no-legacy-qquant-in-models:BLOCK", out_kdp4a)
+        out_kq8 = self._scan_js("src/models/nemochonk/session.hpp", "constexpr int kQ8_1 = 1;")
+        self.assertIn("no-legacy-qquant-in-models:BLOCK", out_kq8)
         out_ok = self._scan_js("src/models/hy4flash/model.cpp", "native_quantize_q8_1(x, xq, dim, T, s); // qquant-ok: test")
         self.assertNotIn("no-legacy-qquant-in-models", out_ok)
 
@@ -274,6 +286,16 @@ class PillarGateContractTests(unittest.TestCase):
         self.assertIn("no-silent-onload-ptq:BLOCK", out_q8)
         out_q6 = self._scan_js("src/models/qwen4exp/load/direct_dense.cpp", "if (f == DirectForm::Q6_K) return;")
         self.assertIn("no-silent-onload-ptq:BLOCK", out_q6)
+        out_hdr = self._scan_js("include/moengine/models/hy4flash/direct_checkpoint.hpp", "case DirectForm::Q8_0: break;")
+        self.assertIn("no-silent-onload-ptq:BLOCK", out_hdr)
+        out_dense_q4 = self._scan_js("include/moengine/dense/foo.hpp", "case DirectForm::Q4_0: break;")
+        self.assertIn("no-silent-onload-ptq:BLOCK", out_dense_q4)
+        out_dense_q5 = self._scan_js("include/moengine/dense/foo.hpp", "case DirectForm::Q5_K: break;")
+        self.assertIn("no-silent-onload-ptq:BLOCK", out_dense_q5)
+
+    def test_quality_gate_wires_core_symbols_check(self):
+        src = (ROOT / "tools/run_quality_gate.py").read_text(encoding="utf-8")
+        self.assertIn("tools/check_core_symbols.sh", src)
 
     def test_blocks_device_sync_in_per_model_kernels(self):
         out = self._scan_js("src/models/hy4flash/kernels/foo.cu", "cudaDeviceSynchronize();")

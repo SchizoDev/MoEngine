@@ -95,7 +95,12 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
     const int gdp_ch = q_dim + k_dim + v_dim;
     const size_t w1_bytes = static_cast<size_t>(m.expert_w1_bytes());
     const uint64_t layer_bytes = model_.host_expert_layer_bytes();
-    const bool use_mmq = (T >= kDp4aMaxChunk) && mmq_ok_;
+    const bool use_mmq = (T >= kGroupedMx8MaxChunk) && mmq_ok_;
+    if (!use_mmq && T > kGroupedMx8MaxChunk) {
+        return {model::Status::Error,
+                "nemochonk: chunk T=" + std::to_string(T) + " exceeds kGroupedMx8MaxChunk=" +
+                    std::to_string(kGroupedMx8MaxChunk) + " without prefill::mxfp8"};
+    }
     // The MMQ prefill path streams misses through the PCIe ring on the GPU. Offloading a capped slice to the CPU pool
     // was slower than the ring: it serialized host quantization of all T rows, full-T partial accumulation, and
     // wait-for-pool stalls per layer. Short prefill chunks (> kMaxSpecWindow) still use the CPU pool for misses, while
@@ -170,7 +175,7 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
                                                   m.num_experts, m.num_experts_per_tok, m.routed_scale, stream_);
             }
             if (!use_mmq) {
-                moengine::kernels::native_quantize_mxfp8(d_latent_in_, d_x_q8_1_, m.expert_latent_dim, T, stream_);
+                moengine::kernels::native_quantize_mxfp8(d_latent_in_, d_x_mx8_, m.expert_latent_dim, T, stream_);
             }
 
             int n_pairs = T * m.num_experts_per_tok;
@@ -637,10 +642,10 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
                                 }
                             } else {
                                 kernels::mxfp4_expert_w1_grouped_mxfp8(
-                                    d_x_q8_1_, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_, d_h_q8_1_, gpu_n_groups,
+                                    d_x_mx8_, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_, d_h_mx8_, gpu_n_groups,
                                     m.expert_latent_dim, m.expert_hidden_dim, m.squared_relu_clamp, stream_);
                                 kernels::mxfp4_expert_w2_grouped_mxfp8(
-                                    d_h_q8_1_, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_, d_grp_weights_,
+                                    d_h_mx8_, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_, d_grp_weights_,
                                     d_latent_out_, gpu_n_groups, m.expert_latent_dim, m.expert_hidden_dim, w1_bytes,
                                     stream_, nullptr, d_grp_slots_, d_prefill_slots_);
                             }
@@ -768,7 +773,7 @@ void NemochonkSession::record_decode_doorbell_body(int T, bool save_gdp_snaps, b
 
     for (const auto& bw : model_.blocks()) {
         const bool is_moe = (bw.spec.ffn == load::FfnKind::Moe && m.shortcut_moe);
-        // The routed-expert routing + grouped dp4a run on side_stream_ beside the mixer and the shared expert. The
+        // The routed-expert routing + grouped MXFP8xMXFP4 run on side_stream_ beside the mixer and the shared expert. The
         // gate/down_proj projections must stay off d_wgemm_act_ (the mixer quantizes into it concurrently), which
         // holds because both are BF16; any other layout keeps the serial path.
         const bool fork_moe = is_moe && bw.moe.gate.bf16 && bw.moe.down_proj.bf16 && fork_moe_ok_;
@@ -795,14 +800,14 @@ void NemochonkSession::record_decode_doorbell_body(int T, bool save_gdp_snaps, b
                                             m.num_experts, T, m.num_experts_per_tok, m.expert_latent_dim, d_win_id_,
                                             d_grp_blobs_, d_grp_offsets_, d_grp_tokens_, d_grp_slots_,
                                             d_grp_weights_, d_hit_ng_, d_doorbell_, stream_);
-            moengine::kernels::native_quantize_mxfp8(d_latent_in_, d_x_q8_1_, m.expert_latent_dim, T, stream_);
+            moengine::kernels::native_quantize_mxfp8(d_latent_in_, d_x_mx8_, m.expert_latent_dim, T, stream_);
             cudaMemsetAsync(d_prefill_slots_, 0,
                             static_cast<size_t>(max_groups) * m.expert_latent_dim * sizeof(float),
                             static_cast<cudaStream_t>(stream_));
-            kernels::mxfp4_expert_w1_grouped_mxfp8(d_x_q8_1_, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_,
-                                                   d_h_q8_1_, max_groups, m.expert_latent_dim, m.expert_hidden_dim,
+            kernels::mxfp4_expert_w1_grouped_mxfp8(d_x_mx8_, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_,
+                                                   d_h_mx8_, max_groups, m.expert_latent_dim, m.expert_hidden_dim,
                                                    m.squared_relu_clamp, stream_, d_hit_ng_);
-            kernels::mxfp4_expert_w2_grouped_mxfp8(d_h_q8_1_, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_,
+            kernels::mxfp4_expert_w2_grouped_mxfp8(d_h_mx8_, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_,
                                                    d_grp_weights_, d_latent_out_, max_groups, m.expert_latent_dim,
                                                    m.expert_hidden_dim, w1_bytes, stream_, d_hit_ng_, d_grp_slots_,
                                                    d_prefill_slots_);
@@ -1240,8 +1245,9 @@ model::Result NemochonkSession::prefill_chunk(const model::PrefillRequest& r) {
     const auto release_staging = [&]() { release_prefill_staging(); };
     int done = 0;
     while (done < r.n_tokens) {
-        const int chunk = windows ? std::min(kMaxSpecWindow, r.n_tokens - done)
-                                  : std::min(prefill_cap_, r.n_tokens - done);
+        const int max_chunk =
+            windows ? kMaxSpecWindow : (mmq_ok_ ? prefill_cap_ : std::min(prefill_cap_, kGroupedMx8MaxChunk));
+        const int chunk = std::min(max_chunk, r.n_tokens - done);
         const int64_t chunk_pos = r.pos + done;
         model::Result res = run_tokens(r.tokens + done, chunk, chunk_pos, false, false, nullptr, 1);
         if (!res.ok()) {
@@ -1314,7 +1320,7 @@ model::Result NemochonkSession::encode_image(const uint8_t* data, size_t bytes, 
     if (!token_embedding(m.vision.image_break_token_id, brk) || !token_embedding(m.vision.image_end_token_id, end))
         return {model::Status::Error, "nemochonk: reading the image tokens' embeddings failed"};
 
-    if (cudaDeviceSynchronize() != cudaSuccess) {
+    if (cudaDeviceSynchronize() != cudaSuccess) {  // sync-ok: settle device before vision encoder
         (void) cudaGetLastError();
         return {model::Status::Error, "nemochonk: the device did not settle before the image encoder"};
     }
@@ -1374,7 +1380,9 @@ model::Result NemochonkSession::prefill_embeddings(const float* rows, int n_rows
     }
     int done = 0;
     while (done < n_rows) {
-        const int chunk = windows ? std::min(kMaxSpecWindow, n_rows - done) : std::min(prefill_cap_, n_rows - done);
+        const int max_chunk =
+            windows ? kMaxSpecWindow : (mmq_ok_ ? prefill_cap_ : std::min(prefill_cap_, kGroupedMx8MaxChunk));
+        const int chunk = std::min(max_chunk, n_rows - done);
         const int64_t chunk_pos = pos + done;
         model::Result res = run_tokens(nullptr, chunk, chunk_pos, false, false,
                                        rows + static_cast<size_t>(done) * m.dim, 1);

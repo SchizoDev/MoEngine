@@ -1,7 +1,8 @@
 #pragma once
 
-#include "moengine/kernels/dp4a.hpp"
+#include "moengine/kernels/spin_pause.cuh"
 
+#include <cstdint>
 #include <cuda/atomic>
 
 namespace moengine::kernels {

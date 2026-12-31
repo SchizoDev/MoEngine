@@ -112,7 +112,7 @@ bool parse_kv_precision_flag(const std::string& kv, KvPrecision& out, std::strin
         out = KvPrecision::Int8;
         return true;
     }
-    if (kv == "nvfp4" || kv == "fp4" || kv == "q4_0" || kv == "q4") {
+    if (kv == "nvfp4" || kv == "fp4") {
         out = KvPrecision::Nvfp4;
         return true;
     }

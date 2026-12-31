@@ -55,7 +55,10 @@ int mmq_tile(int T) { return T <= kNarrow ? kNarrow : kBatch; }
 // the vocabulary rows the block drafter's head scores: the first kDraftVocab when the head is in planes or F8, else all
 int64_t draft_vocab(const Model& m) {
     const Linear& hd = m.w.head;
-    return (hd.type == kTypeNvfp4Planes || hd.type == kTypeF8) && hd.rows > kDraftVocab ? kDraftVocab : m.g.n_vocab;
+    return (hd.type == kTypeNvfp4Planes || hd.type == kTypeNvfp4PlanesW4A16 || hd.type == kTypeF8) &&
+                   hd.rows > kDraftVocab
+               ? kDraftVocab
+               : m.g.n_vocab;
 }
 
 // rows 0..T-1 of x readied for products of `type`
@@ -2259,7 +2262,8 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
         wg::Call c = wcall(hd);
         c.m[0] = wmat(hd, b.hl);
         c.m[0].rows = c.m[0].ld_y = nv;
-        if (hd.type == kTypeNvfp4Planes) c.m[0].scales = (const uint8_t*) hd.w + kernels::nvfp4p::scale_offset(hd.rows, hd.cols);
+        if (hd.type == kTypeNvfp4Planes || hd.type == kTypeNvfp4PlanesW4A16)
+            c.m[0].scales = (const uint8_t*) hd.w + kernels::nvfp4p::scale_offset(hd.rows, hd.cols);
         wg::gemm(c, hq, Rh, m.ws.w8, s);
     } else {
         prod(m, m.w.head, hq, b.hl, Rh, s);
@@ -2410,7 +2414,7 @@ void mtp_body(Model& m, SessionState& st, const float* hid, const int32_t* tok, 
         const int64_t nv = mtp_vocab(m);
         const Linear& hd = m.mtp_head.w ? m.mtp_head : m.w.head;   // (its NVFP4 copy has the nv rows alone)
         const void* hq = wnorm(m, b.x, d.norm, b.xn, hd.type, H, n, g.eps, s);
-        if (hd.type == kTypeNvfp4Planes && nv < hd.rows) {   // NVFP4 planes keep one scale plane behind all the rows
+        if ((hd.type == kTypeNvfp4Planes || hd.type == kTypeNvfp4PlanesW4A16) && nv < hd.rows) {   // NVFP4 planes keep one scale plane behind all the rows
             wg::Call c = wcall(hd);
             c.m[0] = wmat(hd, b.hl);
             c.m[0].rows = c.m[0].ld_y = nv;
@@ -2477,7 +2481,7 @@ bool mtp_batch(Model& m, const MtpRow* rows, int S, cudaStream_t s, std::string&
         const int64_t nv = mtp_vocab(m);
         const Linear& hd = m.mtp_head.w ? m.mtp_head : m.w.head;
         const void* hq = wnorm(m, b.x, d.norm, b.xn, hd.type, H, S, g.eps, s);
-        if (hd.type == kTypeNvfp4Planes && nv < hd.rows) {
+        if ((hd.type == kTypeNvfp4Planes || hd.type == kTypeNvfp4PlanesW4A16) && nv < hd.rows) {
             wg::Call c = wcall(hd);
             c.m[0] = wmat(hd, b.hl);
             c.m[0].rows = c.m[0].ld_y = nv;

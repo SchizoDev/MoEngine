@@ -652,14 +652,16 @@ bool populate_layer(const st::ShardIndex& idx, const Stager& stg, Cursor& cur, c
     dense::Layer& L = L_out ? *L_out : scratch;
     L.kind = dense::Mixer::Attention;
     const std::string p = "model.language_model.layers." + std::to_string(i);
-    if (!load_planes(idx, stg, cur, p + ".self_attn.q_proj", Q, H, L.q, err) ||
-        !load_planes(idx, stg, cur, p + ".self_attn.k_proj", KV, H, L.k, err) ||
-        !load_planes(idx, stg, cur, p + ".self_attn.v_proj", KV, H, L.v, err) ||
-        !load_planes(idx, stg, cur, p + ".self_attn.o_proj", H, Q, L.o, err) ||
-        !load_planes(idx, stg, cur, p + ".self_attn.gate_proj", Q, H, L.attn_gate, err) ||
-        !load_planes(idx, stg, cur, p + ".mlp.gate_proj", F, H, L.gate, err) ||
-        !load_planes(idx, stg, cur, p + ".mlp.up_proj", F, H, L.up, err) ||
-        !load_planes(idx, stg, cur, p + ".mlp.down_proj", H, F, L.down, err))
+    // Official Muse-Glimmer-1.5-30B-NVFP4 qat_quantization_spec.json / hf_quant_config.json:
+    // attention projections & lm_head are W4A16_NVFP4 (BF16 activations); MLP is NVFP4 W4A4.
+    if (!load_planes(idx, stg, cur, p + ".self_attn.q_proj", Q, H, L.q, err, kTypeNvfp4PlanesW4A16) ||
+        !load_planes(idx, stg, cur, p + ".self_attn.k_proj", KV, H, L.k, err, kTypeNvfp4PlanesW4A16) ||
+        !load_planes(idx, stg, cur, p + ".self_attn.v_proj", KV, H, L.v, err, kTypeNvfp4PlanesW4A16) ||
+        !load_planes(idx, stg, cur, p + ".self_attn.o_proj", H, Q, L.o, err, kTypeNvfp4PlanesW4A16) ||
+        !load_planes(idx, stg, cur, p + ".self_attn.gate_proj", Q, H, L.attn_gate, err, kTypeNvfp4PlanesW4A16) ||
+        !load_planes(idx, stg, cur, p + ".mlp.gate_proj", F, H, L.gate, err, kTypeNvfp4Planes) ||
+        !load_planes(idx, stg, cur, p + ".mlp.up_proj", F, H, L.up, err, kTypeNvfp4Planes) ||
+        !load_planes(idx, stg, cur, p + ".mlp.down_proj", H, F, L.down, err, kTypeNvfp4Planes))
         return false;
     L.attn_norm = load_norm(idx, stg, cur, p + ".input_layernorm.weight", H, 1.0f, err);
     L.attn_post_norm = load_norm(idx, stg, cur, p + ".post_attention_layernorm.weight", H, 1.0f, err);
@@ -672,7 +674,7 @@ bool populate_tail(const st::ShardIndex& idx, const Stager& stg, Cursor& cur, co
                    dense::Weights* w_out, std::string& err, bool host_embd = false, Cursor* embd_cur = nullptr) {
     const int64_t H = cfg.hidden, V = cfg.vocab;
     dense::Linear head;
-    if (!load_planes(idx, stg, cur, "lm_head", V, H, head, err)) return false;
+    if (!load_planes(idx, stg, cur, "lm_head", V, H, head, err, kTypeNvfp4PlanesW4A16)) return false;
 
     uint8_t* edev = nullptr;
     uint8_t* esdev = nullptr;
@@ -828,7 +830,7 @@ MuseGlimmerModel::~MuseGlimmerModel() {
     const int dev = device_;
     if (dev >= 0) {
         (void) cudaSetDevice(dev);
-        (void) cudaDeviceSynchronize();
+        (void) cudaDeviceSynchronize();  // sync-ok: model destructor drain
     }
     dense_.reset();
     if (plugin_vtable_ != nullptr && plugin_repo_ != nullptr) {
@@ -1109,7 +1111,7 @@ uint64_t MuseGlimmerModel::shed_dense(uint64_t bytes, std::string& err) {
         return 0;
     }
     const core::OnDevice on(device_);
-    (void) cudaDeviceSynchronize();
+    (void) cudaDeviceSynchronize();  // sync-ok: VMM weight slab shed barrier
     return weight_slab_.shed(bytes, err);
 }
 
