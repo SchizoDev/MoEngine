@@ -160,7 +160,6 @@ NemochonkSession::~NemochonkSession() {
         }
     }
     cpu_pool_.reset();
-    mmq_ctx_.reset();
     if (shared_owner_ != nullptr && shared_owner_->gdp_ssm_win_owner_ == this) {
         shared_owner_->gdp_ssm_win_owner_ = nullptr;
     }
@@ -266,7 +265,6 @@ NemochonkSession::~NemochonkSession() {
     dev_free(d_mmq_h_);
     if (d_mmq_hq_) cudaFree(d_mmq_hq_);
     dev_free(d_mmq_out_);
-    dev_free(d_mmq_iota_);
     dev_free(d_mmq_bounds_);
     dev_free(d_mxfp8_blk_);
     host_free(h_mmq_bounds_);
@@ -539,13 +537,11 @@ model::Result NemochonkSession::init(NemochonkSession* shared_owner) {
         d_exp_scratch_ = shared_owner->d_exp_scratch_;
         d_experts_out_ = shared_owner->d_experts_out_;
         d_prefill_slots_ = shared_owner->d_prefill_slots_;
-        mmq_ctx_ = shared_owner->mmq_ctx_;
         mmq_ok_ = shared_owner->mmq_ok_;
         d_mmq_xq_ = shared_owner->d_mmq_xq_;
         d_mmq_h_ = shared_owner->d_mmq_h_;
         d_mmq_hq_ = shared_owner->d_mmq_hq_;
         d_mmq_out_ = shared_owner->d_mmq_out_;
-        d_mmq_iota_ = shared_owner->d_mmq_iota_;
         d_mmq_bounds_ = shared_owner->d_mmq_bounds_;
         d_mxfp8_blk_ = shared_owner->d_mxfp8_blk_;
         h_mmq_bounds_ = shared_owner->h_mmq_bounds_;
@@ -851,27 +847,18 @@ model::Result NemochonkSession::init(NemochonkSession* shared_owner) {
             emb_stage_ev_[i] = ev;
         }
 
-        mmq_ok_ = mmq::built() && mmq::supported(kGgmlTypeMxfp4) && mmq::fits(kGgmlTypeMxfp4, m.expert_hidden_dim) &&
-                  mmq::fits(kGgmlTypeMxfp4, m.expert_latent_dim);
+        mmq_ok_ = moengine::prefill::mxfp8::built() && (m.expert_hidden_dim % 128 == 0) &&
+                  (m.expert_latent_dim % 128 == 0);
         if (mmq_ok_) {
-            mmq_ctx_ = std::make_shared<mmq::Context>();
-            mmq::load(kGgmlTypeMxfp4, m.expert_hidden_dim);
-            mmq::load(kGgmlTypeMxfp4, m.expert_latent_dim);
-            const size_t xq_bytes = std::max(mmq::q8_bytes(kMmqMaxRows, m.expert_latent_dim),
-                                             moengine::prefill::mxfp8::act_bytes(kMmqMaxRows, m.expert_latent_dim));
-            const size_t hq_bytes = std::max(mmq::q8_bytes(kMmqMaxRows, m.expert_hidden_dim),
-                                             moengine::prefill::mxfp8::act_bytes(kMmqMaxRows, m.expert_hidden_dim));
+            const size_t xq_bytes = moengine::prefill::mxfp8::act_bytes(kMmqMaxRows, m.expert_latent_dim);
+            const size_t hq_bytes = moengine::prefill::mxfp8::act_bytes(kMmqMaxRows, m.expert_hidden_dim);
             ok = ok && (cudaMalloc(&d_mmq_xq_, xq_bytes) == cudaSuccess);
             ok = ok && dev_alloc(d_mmq_h_, static_cast<size_t>(kMmqMaxRows) * m.expert_hidden_dim);
             ok = ok && (cudaMalloc(&d_mmq_hq_, hq_bytes) == cudaSuccess);
             ok = ok && dev_alloc(d_mmq_out_, static_cast<size_t>(kMmqMaxRows) * m.expert_latent_dim);
-            ok = ok && dev_alloc(d_mmq_iota_, static_cast<size_t>(kMmqMaxRows));
             ok = ok && dev_alloc(d_mmq_bounds_, static_cast<size_t>(m.num_experts) + 256);
             ok = ok && dev_alloc(d_mxfp8_blk_, static_cast<size_t>(m.num_experts) + 64);
             ok = ok && host_alloc(h_mmq_bounds_, static_cast<size_t>(m.num_experts) + 256);
-            if (ok) {
-                mmq::iota(d_mmq_iota_, kMmqMaxRows, stream_);
-            }
         }
         {
             cublasHandle_t h = nullptr;
