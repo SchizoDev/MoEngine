@@ -54,38 +54,10 @@ void steer_apply_rows(float* y, const float* basis, int T, int dim, int rank, fl
 /// In-place `relu(clamp_scale * tanh(x / clamp_scale))^2`.
 void clamped_relu2_inplace(float* x, int64_t n, float clamp_scale, void* stream);
 
-/// Fused clamped ReLU^2 + Q8_1 quantization of `x` `[n]` (n a multiple of 32) into `n / 32` 36-byte Q8_1 blocks,
-/// bit-identical to `clamped_relu2_inplace(x, n, ...)` followed by `native_quantize_q8_1(x, q8_1_out, n, 1, ...)`:
-/// the same `relu(clamp_scale * tanh(x / clamp_scale))^2` transform quantized with `native_quantize_q8_1`'s exact
-/// fast-math instructions (`moengine/kernels/q8_1_fm.cuh`), so a dense MXFP8 w2 can be multiplied from it directly.
-void clamped_relu2_to_q8_1(const float* x, void* q8_1_out, int64_t n, float clamp_scale, void* stream);
-
 /// Sigmoid routing with load-balancing bias in score space (`keys = sigmoid(logits) + bias`), selecting `topk`
 /// experts per token and renormalizing `sigmoid(logits[topk])` to sum to `routed_scale`.
 void sigmoid_bias_topk_router(const float* logits, const float* bias, int32_t* topk_ids, float* topk_weights,
                               int T, int n_experts, int topk, float routed_scale, void* stream);
-
-/// Quantize FP32 rows `[rows, cols]` (cols a multiple of 32) to `q8_1` blocks (36 bytes per 32 floats: half2 ds + int8 qs[32]).
-void quantize_f32_to_q8_1(const float* x, void* q8_1_out, int rows, int cols, void* stream);
-
-/// Grouped hardware-`dp4a` MXFP4 W1 + clamped ReLU^2 + fused Q8_1 quantization:
-/// Each group `g in 0..n_groups-1` shares one unique expert blob `group_blobs[g]` across pairs
-/// `p in [group_offsets[g], group_offsets[g+1])`, where token index is `group_tokens[p]`.
-/// Writes `h_q8_1[p, n_ff / 32]` directly (eliminating the FP32 intermediate buffer and quantize launch).
-/// When `d_n_groups` is non-null, `n_groups` is the static max grid bound and blocks with `g >= *d_n_groups` exit early.
-void mxfp4_expert_w1_grouped_dp4a(const void* x_q8_1, const void* const* group_blobs, const int32_t* group_offsets,
-                                  const int32_t* group_tokens, void* h_q8_1, int n_groups, int n_in, int n_ff,
-                                  float clamp_scale, void* stream, const int32_t* d_n_groups = nullptr);
-
-/// Grouped hardware-`dp4a` MXFP4 W2 + weighted atomic accumulation into `out_latent[T, n_in]` (caller zeroes `out_latent` first):
-/// `h_q8_1` holds `n_pairs` quantized rows of length `n_ff`; each group `g` reads `w2` at `group_blobs[g] + w1_bytes` ONCE
-/// across all pairs `p in [group_offsets[g], group_offsets[g+1])` and accumulates `group_weights[p] * dot` into
-/// `out_latent[group_tokens[p], r]`.
-/// When `d_n_groups` is non-null, `n_groups` is the static max grid bound and blocks with `g >= *d_n_groups` exit early.
-void mxfp4_expert_w2_grouped_dp4a(const void* h_q8_1, const void* const* group_blobs, const int32_t* group_offsets,
-                                  const int32_t* group_tokens, const float* group_weights, float* out_latent,
-                                  int n_groups, int n_in, int n_ff, size_t w1_bytes, void* stream,
-                                  const int32_t* d_n_groups = nullptr);
 
 /// Grouped MXFP4 W1 x MXFP8 dynamic activations (`block_mxfp8`: 4 UE8M0 + 128 E4M3 per 128 elements) + IEEE
 /// clamped ReLU^2 + fused `block_mxfp8` quantization of `h_mxfp8` (`[n_pairs, n_ff / 128]` superblocks).

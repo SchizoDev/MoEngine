@@ -217,6 +217,7 @@ bool DirectMeta::from_json(const std::string& params_json, std::string& err) {
 
 std::string DirectMeta::validate() const {
     if (dim <= 0 || vocab_size <= 0 || n_sublayers <= 0) return "missing dim, vocab_size, or n_layers";
+    if (dim % 128 != 0) return "dim must be a multiple of 128 for MXFP8 projections";
     if (static_cast<int>(hybrid_layer_pattern.size()) != n_sublayers)
         return "hybrid_layer_pattern length does not match n_layers";
     if (blocks.empty()) return "no decoder blocks parsed from hybrid_layer_pattern";

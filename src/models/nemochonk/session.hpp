@@ -199,12 +199,6 @@ private:
     bool run_moe_mmq_batch(const void* const* d_w1_ptrs, const void* const* d_w2_ptrs, const int32_t* d_bounds,
                            const int32_t* d_tokens, const int32_t* d_slots, int ng, int np, int max_rows,
                            void* stream, std::string& err);
-    /// Whether this session has the staged MXFP4 decode expert workspace and T fits it.
-    bool use_staged_decode_experts(int T);
-    /// Quantize latent_in (Q8_1), plan the on-card experts via d_expert_table (moe_plan) and run native_expert_grouped
-    /// into per-(token, slot) rows d_experts_out_ on `stream` (caller zeroes the rows first and combines afterwards).
-    void launch_staged_decode_experts(const int32_t* router_ids, const float* latent_in, int T, int moe_idx,
-                                      void* stream);
 
     NemochonkModel& model_;
     int64_t max_ctx_ = 0;

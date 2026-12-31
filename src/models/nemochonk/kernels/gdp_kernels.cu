@@ -1,7 +1,6 @@
 #include "models/nemochonk/kernels/gdp_kernels.hpp"
 
 #include "moengine/kernels/pdl.hpp"
-#include "moengine/kernels/q8_1_fm.cuh"
 
 #include <cuda_runtime.h>
 
@@ -640,40 +639,6 @@ __global__ void __launch_bounds__(256) gdp_gate_norm_warp_kernel(const float* __
     float* orow = out + (static_cast<int64_t>(r) * n_heads + h) * kV;
 #pragma unroll
     for (int i = 0; i < 2; ++i) orow[lane + 32 * i] = t[i] * inv * wn[i];
-}
-
-// gdp_gate_norm_warp_kernel's norm, quantized straight into Q8_1 blocks: each (row, head) is 64 values = 2 blocks of
-// 32, and lane l holds value l of block 0 and value l of block 1, so q8_1_store_fm writes native_quantize_q8_1's
-// exact bits without an FP32 round-trip through memory.
-__global__ void __launch_bounds__(256) gdp_gate_norm_q8_1_warp_kernel(const float* __restrict__ y,
-                                                                     const float* __restrict__ gate,
-                                                                     const float* __restrict__ weight,
-                                                                     moengine::kernels::Q81Fm* __restrict__ out,
-                                                                     int n_heads, float eps) {
-    moengine::kernels::pdl_wait();
-    constexpr int kV = kGdpPromptV;
-    const int lane = threadIdx.x & 31;
-    const int r = blockIdx.y;
-    const int h = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
-    if (h >= n_heads) return;
-    float wn[2];
-    wn[0] = weight[h * kV + lane];
-    wn[1] = weight[h * kV + lane + 32];
-    const float* yr = y + (static_cast<int64_t>(r) * n_heads + h) * kV;
-    const float* gr = gate + (static_cast<int64_t>(r) * n_heads + h) * kV;
-    float t[2], ss = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 2; ++i) {
-        const float g = gr[lane + 32 * i];
-        t[i] = yr[lane + 32 * i] * (g / (1.0f + expf(-g)));
-        ss += t[i] * t[i];
-    }
-    const float inv = 1.0f / sqrtf(warp_sum(ss) / static_cast<float>(kV) + eps);
-    const size_t blk = static_cast<size_t>(r) * static_cast<size_t>(n_heads) * 2 + static_cast<size_t>(h) * 2;
-#pragma unroll
-    for (int i = 0; i < 2; ++i) {
-        moengine::kernels::q8_1_store_fm(t[i] * inv * wn[i], out, blk + static_cast<size_t>(i), lane);
-    }
 }
 
 constexpr int kGdpQkDim = 128;
@@ -1504,17 +1469,6 @@ void gdp_gated_rmsnorm(const float* y, const float* gate, const float* weight, f
     dim3 grid(n_heads, T);
     moengine::kernels::launch_pdl(gdp_gated_rmsnorm_kernel, grid, threads, 0, cu, y, gate, weight, out, n_heads, v_dim, eps);
     check_cuda(cudaGetLastError(), "gdp_gated_rmsnorm");
-}
-
-void gdp_gated_rmsnorm_to_q8_1(const float* y, const float* gate, const float* weight, void* q8_1_out, int T,
-                               int n_heads, int v_dim, float eps, void* stream) {
-    if (T <= 0 || n_heads <= 0) return;
-    if (v_dim != kGdpPromptV) throw std::runtime_error("nemochonk gdp_gated_rmsnorm_to_q8_1: v_dim must be 64");
-    cudaStream_t cu = static_cast<cudaStream_t>(stream);
-    dim3 grid((n_heads + 7) / 8, T);
-    moengine::kernels::launch_pdl(gdp_gate_norm_q8_1_warp_kernel, grid, 256, 0, cu, y, gate, weight,
-                                                         static_cast<moengine::kernels::Q81Fm*>(q8_1_out), n_heads, eps);
-    check_cuda(cudaGetLastError(), "gdp_gated_rmsnorm_to_q8_1");
 }
 
 int gdp_prompt_ab_stride(int n_heads, int num_householder) {

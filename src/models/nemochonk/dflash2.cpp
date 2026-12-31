@@ -42,7 +42,7 @@ uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, int64_t n_embd, int6
     uint64_t bytes = spec::Dflash2Drafter::plan_bytes(c, geom_of(n_embd, n_layers), sessions, section_bytes, wf);
     if (n_vocab > 0 && n_embd > 0 && c.block > 0) {
         bytes += static_cast<uint64_t>(c.block) * static_cast<uint64_t>(n_vocab) * sizeof(float);
-        bytes += moengine::kernels::native_q8_1_bytes(static_cast<int>(n_embd), c.block);
+        bytes += moengine::kernels::native_mxfp8_act_bytes(static_cast<int>(n_embd), c.block);
         bytes += static_cast<uint64_t>(
                      moengine::kernels::row_logprobs_scratch_floats(c.block, static_cast<int>(n_vocab))) *
                  sizeof(float);
@@ -78,7 +78,7 @@ bool Dflash2Drafter::bind(const DenseMatrix* head, const uint16_t* tok_embedding
 
     bool ok = true;
     const int B = core_.config().block;
-    hq_ = dev(moengine::kernels::native_q8_1_bytes(static_cast<int>(n_embd_), B), ok);
+    hq_ = dev(moengine::kernels::native_mxfp8_act_bytes(static_cast<int>(n_embd_), B), ok);
     logits_ = static_cast<float*>(dev(static_cast<size_t>(B) * static_cast<size_t>(n_vocab) * sizeof(float), ok));
     lp_scr_ = static_cast<float*>(
         dev(static_cast<size_t>(
@@ -110,9 +110,9 @@ bool Dflash2Drafter::bind(const DenseMatrix* head, const uint16_t* tok_embedding
                     static_cast<int>(n_embd_), static_cast<int>(head_->rows), T, s);
             }
         } else {
-            moengine::kernels::native_quantize_q8_1(d_xn, hq_, static_cast<int>(n_embd_), T, s);
-            moengine::kernels::native_mxfp8_mmvq(head_->planes, hq_, logits_, static_cast<int>(n_embd_),
-                                                static_cast<int>(head_->rows), T, s);
+            moengine::kernels::native_quantize_mxfp8(d_xn, hq_, static_cast<int>(n_embd_), T, s);
+            moengine::kernels::native_mxfp8_a8_mmvq(head_->planes, hq_, logits_, static_cast<int>(n_embd_),
+                                                   static_cast<int>(head_->rows), T, s);
         }
         moengine::kernels::row_logprobs(logits_, T, static_cast<int>(head_->rows), picks_, top_k, d_lp, lp_scr_, s);
     };

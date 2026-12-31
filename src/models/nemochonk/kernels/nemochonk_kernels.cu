@@ -2,8 +2,6 @@
 
 #include "moengine/kernels/mxfp4_scale.hpp"
 #include "moengine/kernels/pdl.hpp"
-#include "moengine/kernels/q8_1_finite.hpp"
-#include "moengine/kernels/q8_1_fm.cuh"
 
 #include <cuda/atomic>
 #include <cuda_bf16.h>
@@ -17,7 +15,6 @@
 #include <string>
 
 namespace moengine::models::nemochonk::kernels {
-using moengine::kernels::q8_1_finite;
 namespace {
 
 inline void check_cuda(cudaError_t err, const char* what) {
@@ -88,19 +85,6 @@ __device__ __forceinline__ float warp_max(float v) {
     return v;
 }
 
-// Q8_1 block: 36 bytes per 32 elements (half2 ds + 32 int8 qs).
-struct Q81 {
-    __half2 ds;
-    int8_t qs[32];
-};
-static_assert(sizeof(Q81) == 36, "Q81 size mismatch");
-
-// Staged Q8_1 block in nibble order (x[0], x[16], x[1], x[17], ...) for dp4a against GGML block_mxfp4.
-struct XBlock {
-    int4 lo, hi;
-    float d;
-};
-
 constexpr uint32_t kPos0 = 0x03020100u, kPos1 = 0x0c080604u;  //  0  1  2  3 |  4  6  8  12
 constexpr uint32_t kNeg0 = 0xfdfeff00u, kNeg1 = 0xf4f8fafcu;  //  0 -1 -2 -3 | -4 -6 -8 -12
 
@@ -108,22 +92,6 @@ __device__ __forceinline__ int e2m1x4(uint32_t q) {
     const uint32_t pos = __byte_perm(kPos0, kPos1, q);
     const uint32_t neg = __byte_perm(kNeg0, kNeg1, q);
     return static_cast<int>(__byte_perm(pos, neg, 0x3210u | ((q & 0x8888u) >> 1)));
-}
-
-__device__ __forceinline__ XBlock load_xblock(const Q81& xb) {
-    const int* q = reinterpret_cast<const int*>(xb.qs);
-    int w[8];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int a = q[i], c = q[i + 4];
-        w[2 * i] = static_cast<int>(__byte_perm(a, c, 0x5140));
-        w[2 * i + 1] = static_cast<int>(__byte_perm(a, c, 0x7362));
-    }
-    XBlock out;
-    out.lo = make_int4(w[0], w[1], w[2], w[3]);
-    out.hi = make_int4(w[4], w[5], w[6], w[7]);
-    out.d = __low2float(xb.ds);
-    return out;
 }
 
 template <int ITERS>
@@ -137,30 +105,6 @@ __device__ __forceinline__ void mxfp4_row_load(const uint8_t* row, int nb, int l
             for (int k = 0; k < 5; ++k) w[it][k] = __ldg(p + k);
         }
     }
-}
-
-template <int ITERS>
-__device__ __forceinline__ float mxfp4_row_dot_dp4a(const uint32_t (&w)[ITERS][5], const Q81* __restrict__ x_row,
-                                                    int nb, int lane) {
-    float acc = 0.0f;
-#pragma unroll
-    for (int it = 0; it < ITERS; ++it) {
-        const int b = lane + 32 * it;
-        if (b >= nb) continue;
-        const int sh = (b & 3) * 8;
-        const float scale = mxfp4_scale(static_cast<uint8_t>((w[it][0] >> sh) & 0xffu));
-        const XBlock xb = load_xblock(x_row[b]);
-        const int xw[8] = {xb.lo.x, xb.lo.y, xb.lo.z, xb.lo.w, xb.hi.x, xb.hi.y, xb.hi.z, xb.hi.w};
-        int s = 0;
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const uint32_t n = __funnelshift_rc(w[it][k], w[it][k + 1], sh + 8);
-            s = __dp4a(e2m1x4(n), xw[2 * k], s);
-            s = __dp4a(e2m1x4(n >> 16), xw[2 * k + 1], s);
-        }
-        acc = fmaf(scale * xb.d, static_cast<float>(s), acc);
-    }
-    return warp_sum(acc);
 }
 
 // block_mxfp8 superblock: 4 UE8M0 scales + 128 E4M3 codes = 132 bytes per 128 elements.
@@ -754,137 +698,6 @@ __global__ void sigmoid_bias_topk_router_kernel(const float* __restrict__ logits
     }
 }
 
-// One warp quantizes one 32-element block to Q8_1.
-__global__ void quantize_f32_to_q8_1_kernel(const float* __restrict__ x, Q81* __restrict__ out, int total_blocks) {
-    moengine::kernels::pdl_wait();
-    int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    int lane = threadIdx.x & 31;
-    if (warp_id >= total_blocks) return;
-
-    float v = x[static_cast<int64_t>(warp_id) * 32 + lane];
-    float amax = warp_max(fabsf(v));
-    float d = q8_1_finite(amax / 127.0f);
-    float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-    int q = __float2int_rn(v * inv_d);
-    q = max(-127, min(127, q));
-    float sum = warp_sum(static_cast<float>(q)) * d;
-    out[warp_id].qs[lane] = static_cast<int8_t>(q);
-    if (lane == 0) {
-        out[warp_id].ds = __halves2half2(__float2half(d), __float2half(q8_1_finite(sum)));
-    }
-}
-
-// Grouped MXFP4 W1 (n_in = 768 -> nb = 24 <= 32, ITERS = 1) + clamped ReLU^2 + fused Q8_1 quantize:
-// Each block has 8 warps (256 threads) covering 32 consecutive n_ff rows (4 rows per warp -> 1 Q8_1 block).
-// Loads each expert's 4 W1 rows ONCE into registers, dots against every token in the group, and writes Q8_1 directly!
-template <int ITERS>
-__global__ void mxfp4_expert_w1_grouped_dp4a_kernel(const Q81* __restrict__ x_q8_1,
-                                                    const void* const* __restrict__ group_blobs,
-                                                    const int32_t* __restrict__ group_offsets,
-                                                    const int32_t* __restrict__ group_tokens,
-                                                    Q81* __restrict__ h_q8_1, int n_in, int n_ff,
-                                                    float clamp_scale, float inv_scale,
-                                                    const int32_t* __restrict__ d_n_groups) {
-    moengine::kernels::pdl_wait();
-    int g = blockIdx.y;
-    if (d_n_groups && g >= *d_n_groups) return;
-    int blk32 = blockIdx.x;  // 0 .. (n_ff / 32 - 1)
-    int tid = threadIdx.x;
-    int warp_in_blk = tid >> 5;  // 0..7
-    int lane = tid & 31;
-    int r_base = blk32 * 32 + warp_in_blk * 4;
-    if (r_base >= n_ff) return;
-
-    int p0 = group_offsets[g];
-    int p1 = group_offsets[g + 1];
-    if (p0 >= p1) return;
-
-    int nb = n_in / 32;
-    int nb_ff = n_ff / 32;
-    const uint8_t* w1 = static_cast<const uint8_t*>(group_blobs[g]);
-    const size_t row_bytes = static_cast<size_t>(nb) * 17;
-
-    uint32_t w[4][ITERS][5];
-    #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        mxfp4_row_load<ITERS>(w1 + static_cast<size_t>(r_base + k) * row_bytes, nb, lane, w[k]);
-    }
-
-    __shared__ float s_h[32];
-
-    for (int p = p0; p < p1; ++p) {
-        int tok = group_tokens[p];
-        const Q81* x_row = x_q8_1 + static_cast<int64_t>(tok) * nb;
-        #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            float dot = mxfp4_row_dot_dp4a<ITERS>(w[k], x_row, nb, lane);
-            if (lane == 0) {
-                float val = 0.0f;
-                if (dot > 0.0f) {
-                    float c = static_cast<float>(static_cast<double>(clamp_scale) *
-                                                 tanh(static_cast<double>(dot) * static_cast<double>(inv_scale)));
-                    val = c * c;
-                }
-                s_h[warp_in_blk * 4 + k] = val;
-            }
-        }
-        __syncthreads();
-        if (warp_in_blk == 0) {
-            float v = s_h[lane];
-            float amax = warp_max(fabsf(v));
-            float d = q8_1_finite(amax / 127.0f);
-            float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-            int q = __float2int_rn(v * inv_d);
-            q = max(-127, min(127, q));
-            float sum = warp_sum(static_cast<float>(q)) * d;
-            Q81& dst = h_q8_1[static_cast<int64_t>(p) * nb_ff + blk32];
-            dst.qs[lane] = static_cast<int8_t>(q);
-            if (lane == 0) {
-                dst.ds = __halves2half2(__float2half(d), __float2half(q8_1_finite(sum)));
-            }
-        }
-        __syncthreads();
-    }
-}
-
-// Grouped MXFP4 W2 (n_ff = 4096 -> nb = 128, ITERS = 4) + weighted atomicAdd into out_latent[tok, r]:
-// Loads each expert's W2 row ONCE into registers and dots against every pair in the group!
-template <int ITERS>
-__global__ void mxfp4_expert_w2_grouped_dp4a_kernel(const Q81* __restrict__ h_q8_1,
-                                                    const void* const* __restrict__ group_blobs,
-                                                    const int32_t* __restrict__ group_offsets,
-                                                    const int32_t* __restrict__ group_tokens,
-                                                    const float* __restrict__ group_weights,
-                                                    float* __restrict__ out_latent, int n_in, int n_ff,
-                                                    size_t w1_bytes, const int32_t* __restrict__ d_n_groups) {
-    moengine::kernels::pdl_wait();
-    int g = blockIdx.y;
-    if (d_n_groups && g >= *d_n_groups) return;
-    int warp_in_blk = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
-    int r = blockIdx.x * (blockDim.x >> 5) + warp_in_blk;
-    if (r >= n_in) return;
-
-    int p0 = group_offsets[g];
-    int p1 = group_offsets[g + 1];
-    if (p0 >= p1) return;
-
-    int nb = n_ff / 32;
-    const uint8_t* w2 = static_cast<const uint8_t*>(group_blobs[g]) + w1_bytes;
-    const uint8_t* row_ptr = w2 + static_cast<size_t>(r) * static_cast<size_t>(nb) * 17;
-
-    uint32_t w[ITERS][5];
-    mxfp4_row_load<ITERS>(row_ptr, nb, lane, w);
-
-    for (int p = p0; p < p1; ++p) {
-        int tok = group_tokens[p];
-        float dot = mxfp4_row_dot_dp4a<ITERS>(w, h_q8_1 + static_cast<int64_t>(p) * nb, nb, lane);
-        if (lane == 0) {
-            atomicAdd(out_latent + static_cast<int64_t>(tok) * n_in + r, group_weights[p] * dot);
-        }
-    }
-}
-
 // Grouped MXFP4 W1 x MXFP8 activations + IEEE clamped ReLU^2 + fused block_mxfp8 quantization of H.
 // Each block covers 32 consecutive n_ff rows (1 of 4 sub-blocks inside a 128-element BlockMxfp8 superblock).
 template <int ITERS>
@@ -1290,91 +1103,11 @@ void clamped_relu2_inplace(float* x, int64_t n, float clamp_scale, void* stream)
     check_cuda(cudaGetLastError(), "clamped_relu2_inplace");
 }
 
-// One warp per 32-element block: transform each lane's value exactly as clamped_relu2_kernel does, then write the
-// block with native_quantize_q8_1's fast-math instructions (q8_1_fm.cuh). ReLU^2 keeps every value >= 0 and finite.
-__global__ void clamped_relu2_to_q8_1_kernel(const float* __restrict__ x, moengine::kernels::Q81Fm* __restrict__ out,
-                                             int64_t total_blocks, float clamp_scale, float inv_scale) {
-    moengine::kernels::pdl_wait();
-    const int64_t block = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
-    const int lane = threadIdx.x & 31;
-    if (block >= total_blocks) return;
-    const float v = x[block * 32 + lane];
-    const float c = clamp_scale * tanhf(v * inv_scale);
-    const float r = fmaxf(0.0f, c);
-    moengine::kernels::q8_1_store_fm(r * r, out, static_cast<size_t>(block), lane);
-}
-
-void clamped_relu2_to_q8_1(const float* x, void* q8_1_out, int64_t n, float clamp_scale, void* stream) {
-    if (n <= 0) return;
-    const int64_t total_blocks = n / 32;
-    if (total_blocks <= 0) return;
-    constexpr int kWarpsPerBlock = 8;
-    const int threads = kWarpsPerBlock * 32;
-    const int blocks = static_cast<int>((total_blocks + kWarpsPerBlock - 1) / kWarpsPerBlock);
-    moengine::kernels::launch_pdl(clamped_relu2_to_q8_1_kernel, blocks, threads, 0, static_cast<cudaStream_t>(stream), x, static_cast<moengine::kernels::Q81Fm*>(q8_1_out), total_blocks, clamp_scale, 1.0f / clamp_scale);
-    check_cuda(cudaGetLastError(), "clamped_relu2_to_q8_1");
-}
-
 void sigmoid_bias_topk_router(const float* logits, const float* bias, int32_t* topk_ids, float* topk_weights,
                               int T, int n_experts, int topk, float routed_scale, void* stream) {
     if (T <= 0) return;
     moengine::kernels::launch_pdl(sigmoid_bias_topk_router_kernel, T, 32, 0, static_cast<cudaStream_t>(stream), logits, bias, topk_ids, topk_weights, n_experts, topk, routed_scale);
     check_cuda(cudaGetLastError(), "sigmoid_bias_topk_router");
-}
-
-void quantize_f32_to_q8_1(const float* x, void* q8_1_out, int rows, int cols, void* stream) {
-    if (rows <= 0 || cols <= 0) return;
-    int total_blocks = rows * (cols / 32);
-    constexpr int kWarpsPerBlock = 8;
-    int threads = kWarpsPerBlock * 32;
-    int blocks = (total_blocks + kWarpsPerBlock - 1) / kWarpsPerBlock;
-    moengine::kernels::launch_pdl(quantize_f32_to_q8_1_kernel, blocks, threads, 0, static_cast<cudaStream_t>(stream), x, static_cast<Q81*>(q8_1_out), total_blocks);
-    check_cuda(cudaGetLastError(), "quantize_f32_to_q8_1");
-}
-
-void mxfp4_expert_w1_grouped_dp4a(const void* x_q8_1, const void* const* group_blobs, const int32_t* group_offsets,
-                                  const int32_t* group_tokens, void* h_q8_1, int n_groups, int n_in, int n_ff,
-                                  float clamp_scale, void* stream, const int32_t* d_n_groups) {
-    if (n_groups <= 0) return;
-    constexpr int kWarpsPerBlock = 8;
-    dim3 block(kWarpsPerBlock * 32);
-    dim3 grid(n_ff / 32, n_groups);
-    int nb = n_in / 32;
-    cudaStream_t cu = static_cast<cudaStream_t>(stream);
-    if (nb <= 32) {
-        moengine::kernels::launch_pdl(mxfp4_expert_w1_grouped_dp4a_kernel<1>, grid, block, 0, cu, static_cast<const Q81*>(x_q8_1), group_blobs, group_offsets, group_tokens, static_cast<Q81*>(h_q8_1), n_in,
-            n_ff, clamp_scale, 1.0f / clamp_scale, d_n_groups);
-    } else if (nb <= 64) {
-        moengine::kernels::launch_pdl(mxfp4_expert_w1_grouped_dp4a_kernel<2>, grid, block, 0, cu, static_cast<const Q81*>(x_q8_1), group_blobs, group_offsets, group_tokens, static_cast<Q81*>(h_q8_1), n_in,
-            n_ff, clamp_scale, 1.0f / clamp_scale, d_n_groups);
-    } else {
-        moengine::kernels::launch_pdl(mxfp4_expert_w1_grouped_dp4a_kernel<4>, grid, block, 0, cu, static_cast<const Q81*>(x_q8_1), group_blobs, group_offsets, group_tokens, static_cast<Q81*>(h_q8_1), n_in,
-            n_ff, clamp_scale, 1.0f / clamp_scale, d_n_groups);
-    }
-    check_cuda(cudaGetLastError(), "mxfp4_expert_w1_grouped_dp4a");
-}
-
-void mxfp4_expert_w2_grouped_dp4a(const void* h_q8_1, const void* const* group_blobs, const int32_t* group_offsets,
-                                  const int32_t* group_tokens, const float* group_weights, float* out_latent,
-                                  int n_groups, int n_in, int n_ff, size_t w1_bytes, void* stream,
-                                  const int32_t* d_n_groups) {
-    if (n_groups <= 0) return;
-    constexpr int kWarpsPerBlock = 8;
-    dim3 block(kWarpsPerBlock * 32);
-    dim3 grid((n_in + kWarpsPerBlock - 1) / kWarpsPerBlock, n_groups);
-    int nb = n_ff / 32;
-    cudaStream_t cu = static_cast<cudaStream_t>(stream);
-    if (nb <= 64) {
-        moengine::kernels::launch_pdl(mxfp4_expert_w2_grouped_dp4a_kernel<2>, grid, block, 0, cu, static_cast<const Q81*>(h_q8_1), group_blobs, group_offsets, group_tokens, group_weights, out_latent, n_in,
-            n_ff, w1_bytes, d_n_groups);
-    } else if (nb <= 128) {
-        moengine::kernels::launch_pdl(mxfp4_expert_w2_grouped_dp4a_kernel<4>, grid, block, 0, cu, static_cast<const Q81*>(h_q8_1), group_blobs, group_offsets, group_tokens, group_weights, out_latent, n_in,
-            n_ff, w1_bytes, d_n_groups);
-    } else {
-        moengine::kernels::launch_pdl(mxfp4_expert_w2_grouped_dp4a_kernel<8>, grid, block, 0, cu, static_cast<const Q81*>(h_q8_1), group_blobs, group_offsets, group_tokens, group_weights, out_latent, n_in,
-            n_ff, w1_bytes, d_n_groups);
-    }
-    check_cuda(cudaGetLastError(), "mxfp4_expert_w2_grouped_dp4a");
 }
 
 void mxfp4_expert_w1_grouped_mxfp8(const void* x_mxfp8, const void* const* group_blobs, const int32_t* group_offsets,

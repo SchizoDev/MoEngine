@@ -87,13 +87,6 @@ void gdp_recurrence(float* ssm_state, const float* qkv, const float* decay_logit
 void gdp_gated_rmsnorm(const float* y, const float* gate, const float* weight, float* out, int T, int n_heads,
                        int v_dim, float eps, void* stream);
 
-/// Fused gated RMSNorm (`v_dim == 64`) + Q8_1 quantization into `q8_1_out` (`[T][n_heads * 2]` 36-byte blocks),
-/// bit-identical to `gdp_gated_rmsnorm(y, gate, weight, tmp, ...)` followed by
-/// `native_quantize_q8_1(tmp, q8_1_out, n_heads * v_dim, T, ...)`: the same warp norm as `gdp_gated_rmsnorm`'s
-/// 64-wide path, quantized with `native_quantize_q8_1`'s exact fast-math instructions (`q8_1_fm.cuh`).
-void gdp_gated_rmsnorm_to_q8_1(const float* y, const float* gate, const float* weight, void* q8_1_out, int T,
-                               int n_heads, int v_dim, float eps, void* stream);
-
 /// Floats per row of `gdp_conv_prep`/`gdp_gram`/`gdp_scan_prompt` record scratch: the prepared decays and betas
 /// (`n_heads * (1 + num_householder)`) plus one 16-float record per head for the prompt scan's inner products.
 int gdp_prompt_ab_stride(int n_heads, int num_householder);

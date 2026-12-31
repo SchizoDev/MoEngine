@@ -101,7 +101,6 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
     // wait-for-pool stalls per layer. Short prefill chunks (> kMaxSpecWindow) still use the CPU pool for misses, while
     // decode windows (T <= kMaxSpecWindow) populate the VRAM expert cache so the CUDA-graphed doorbell path engages.
     const bool cpu_miss_offload = (T > kMaxSpecWindow) && !use_mmq;
-    const bool staged = use_staged_decode_experts(T);
     // Ensure host-KV VRAM staging BEFORE the block loop so any lend_vram_for_kv() expert-cache shrink
     // happens before per-layer h_grp_blobs_ / d_expert_table_ pointers are gathered for the GPU.
     const kernels::DsaHostKvStage* host_stage = kv_on_host_ ? ensure_host_kv_staging() : nullptr;
@@ -170,7 +169,7 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
                                                   d_router_w_ + static_cast<size_t>(t0) * m.num_experts_per_tok, st,
                                                   m.num_experts, m.num_experts_per_tok, m.routed_scale, stream_);
             }
-            if (!use_mmq && !staged) {
+            if (!use_mmq) {
                 moengine::kernels::native_quantize_mxfp8(d_latent_in_, d_x_q8_1_, m.expert_latent_dim, T, stream_);
             }
 
@@ -179,7 +178,7 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
                             cudaMemcpyDeviceToHost, cu);
             cudaMemcpyAsync(h_router_w_, d_router_w_, static_cast<size_t>(n_pairs) * sizeof(float),
                             cudaMemcpyDeviceToHost, cu);
-            if (!use_mmq || staged) {
+            if (!use_mmq) {
                 cudaMemcpyAsync(h_latent_in_, d_latent_in_,
                                 static_cast<size_t>(T) * m.expert_latent_dim * sizeof(float), cudaMemcpyDeviceToHost,
                                 cu);
@@ -344,7 +343,6 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
                 cudaMemcpyAsync(d_grp_weights_, h_grp_weights_, static_cast<size_t>(gpu_n_pairs) * sizeof(float),
                                 cudaMemcpyHostToDevice, copy_cu);
             }
-            if (staged) model_.expert_cache().sync_device_table(copy_cu);
             cudaEventRecord(copy_ev, copy_cu);
 
             // Launch persistent CPU worker pool RIGHT NOW so RAM-resident experts run in parallel with
@@ -611,26 +609,18 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
                 }
                 if (moe_block && overlap_moe) {
                     if (!moe_prestarted) {
-                        if (!staged) {
-                            cudaMemsetAsync(d_latent_out_, 0,
-                                            static_cast<size_t>(T) * m.expert_latent_dim * sizeof(float), mcu);
-                            if (!use_mmq) {
-                                cudaMemsetAsync(d_prefill_slots_, 0,
-                                                static_cast<size_t>(T) * m.num_experts_per_tok *
-                                                    m.expert_latent_dim * sizeof(float),
-                                                mcu);
-                            }
+                        cudaMemsetAsync(d_latent_out_, 0,
+                                        static_cast<size_t>(T) * m.expert_latent_dim * sizeof(float), mcu);
+                        if (!use_mmq) {
+                            cudaMemsetAsync(d_prefill_slots_, 0,
+                                            static_cast<size_t>(T) * m.num_experts_per_tok *
+                                                m.expert_latent_dim * sizeof(float),
+                                            mcu);
                         }
                         if (concurrent_moe) cudaStreamWaitEvent(mcu, copy_ev, 0);
                         else cudaStreamWaitEvent(cu, copy_ev, 0);
                         if (!ring_batches.empty()) enqueue_ring_batch(0);
-                        if (staged) {
-                            cudaMemsetAsync(d_experts_out_, 0,
-                                            static_cast<size_t>(T) * m.num_experts_per_tok * m.expert_latent_dim *
-                                                sizeof(float),
-                                            cu);
-                            launch_staged_decode_experts(d_router_ids_, d_latent_in_, T, bw.spec.moe_idx, stream_);
-                        } else if (gpu_n_groups > 0) {
+                        if (gpu_n_groups > 0) {
                             if (use_mmq) {
                                 std::string mmq_err;
                                 for (const auto& hb : hit_batches) {
@@ -675,7 +665,7 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
                         }
                         cudaEventRecord(static_cast<cudaEvent_t>(ring_comp_ev_[slot]), mcu);
                     }
-                } else if (!staged) {
+                } else {
                     cudaMemsetAsync(d_latent_out_, 0, static_cast<size_t>(T) * m.expert_latent_dim * sizeof(float),
                                     cu);
                     if (!use_mmq) {
@@ -703,7 +693,7 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
                     cudaMemcpyAsync(d_ring_slots_[0], h_ring_slots_[0],
                                     static_cast<size_t>(cpu_n_pairs) * sizeof(int32_t), cudaMemcpyHostToDevice, cu);
                     kernels::scatter_rows_to_slots(d_latent_cpu_, d_ring_slots_[0],
-                                                   staged ? d_experts_out_ : d_prefill_slots_, cpu_n_pairs,
+                                                   d_prefill_slots_, cpu_n_pairs,
                                                    m.expert_latent_dim, stream_);
                 }
 
@@ -719,21 +709,12 @@ model::Result NemochonkSession::run_tokens(const int32_t* tokens, int T, int64_t
                                                        m.squared_relu_clamp, stream_);
                         dense_linear(d_dense_h_, bw.moe.shared_w2, d_shared_out_, st);
                     }
-                    if (staged) {
-                        kernels::latent_combine_slots_norm(
-                            d_experts_out_ + static_cast<size_t>(t0) * m.num_experts_per_tok *
-                                                 m.expert_latent_dim,
-                            d_router_w_ + static_cast<size_t>(t0) * m.num_experts_per_tok, nullptr,
-                            bw.moe.routed_norm, st, m.expert_latent_dim, m.num_experts_per_tok, m.norm_eps,
-                            d_latent_norm_, stream_);
-                    } else {
-                        kernels::latent_combine_slots_norm(
-                            d_prefill_slots_ + static_cast<size_t>(t0) * m.num_experts_per_tok *
-                                                   m.expert_latent_dim,
-                            d_router_w_ + static_cast<size_t>(t0) * m.num_experts_per_tok, nullptr,
-                            bw.moe.routed_norm, st, m.expert_latent_dim, m.num_experts_per_tok, m.norm_eps,
-                            d_latent_norm_, stream_);
-                    }
+                    kernels::latent_combine_slots_norm(
+                        d_prefill_slots_ + static_cast<size_t>(t0) * m.num_experts_per_tok *
+                                               m.expert_latent_dim,
+                        d_router_w_ + static_cast<size_t>(t0) * m.num_experts_per_tok, nullptr,
+                        bw.moe.routed_norm, st, m.expert_latent_dim, m.num_experts_per_tok, m.norm_eps,
+                        d_latent_norm_, stream_);
                     dense_linear(d_latent_norm_, bw.moe.up_proj, d_ffn_out_, st);
                     if (steer_layer) {
                         moengine::kernels::add_scaled(d_ffn_out_, d_shared_out_, nullptr,
@@ -784,7 +765,6 @@ void NemochonkSession::record_decode_doorbell_body(int T, bool save_gdp_snaps, b
     const size_t w1_bytes = static_cast<size_t>(m.expert_w1_bytes());
     const int max_groups = T * m.num_experts_per_tok;
     const void* const* d_tbl = model_.expert_cache().d_expert_table_void();
-    const bool staged = use_staged_decode_experts(T);
 
     for (const auto& bw : model_.blocks()) {
         const bool is_moe = (bw.spec.ffn == load::FfnKind::Moe && m.shortcut_moe);
@@ -798,10 +778,6 @@ void NemochonkSession::record_decode_doorbell_body(int T, bool save_gdp_snaps, b
             kernels::wide_residual_read_rmsnorm(d_streams_, bw.moe.shortcut_read_logit, bw.moe.shortcut_norm,
                                                 d_shortcut_normed_, T, m.dim, m.num_residuals, m.norm_eps, stream_,
                                                 m.residual_in_fp32);
-            if (staged) {
-                cudaMemsetAsync(d_experts_out_, 0,
-                                static_cast<size_t>(max_groups) * m.expert_latent_dim * sizeof(float), cu);
-            }
             cudaStream_t side = static_cast<cudaStream_t>(side_stream_);
             std::unique_ptr<moengine::kernels::PdlScope> side_pdl;
             if (fork_moe) {
@@ -819,21 +795,17 @@ void NemochonkSession::record_decode_doorbell_body(int T, bool save_gdp_snaps, b
                                             m.num_experts, T, m.num_experts_per_tok, m.expert_latent_dim, d_win_id_,
                                             d_grp_blobs_, d_grp_offsets_, d_grp_tokens_, d_grp_slots_,
                                             d_grp_weights_, d_hit_ng_, d_doorbell_, stream_);
-            if (staged) {
-                launch_staged_decode_experts(d_router_ids_, d_latent_in_, T, bw.spec.moe_idx, stream_);
-            } else {
-                moengine::kernels::native_quantize_mxfp8(d_latent_in_, d_x_q8_1_, m.expert_latent_dim, T, stream_);
-                cudaMemsetAsync(d_prefill_slots_, 0,
-                                static_cast<size_t>(max_groups) * m.expert_latent_dim * sizeof(float),
-                                static_cast<cudaStream_t>(stream_));
-                kernels::mxfp4_expert_w1_grouped_mxfp8(d_x_q8_1_, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_,
-                                                       d_h_q8_1_, max_groups, m.expert_latent_dim, m.expert_hidden_dim,
-                                                       m.squared_relu_clamp, stream_, d_hit_ng_);
-                kernels::mxfp4_expert_w2_grouped_mxfp8(d_h_q8_1_, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_,
-                                                       d_grp_weights_, d_latent_out_, max_groups, m.expert_latent_dim,
-                                                       m.expert_hidden_dim, w1_bytes, stream_, d_hit_ng_, d_grp_slots_,
-                                                       d_prefill_slots_);
-            }
+            moengine::kernels::native_quantize_mxfp8(d_latent_in_, d_x_q8_1_, m.expert_latent_dim, T, stream_);
+            cudaMemsetAsync(d_prefill_slots_, 0,
+                            static_cast<size_t>(max_groups) * m.expert_latent_dim * sizeof(float),
+                            static_cast<cudaStream_t>(stream_));
+            kernels::mxfp4_expert_w1_grouped_mxfp8(d_x_q8_1_, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_,
+                                                   d_h_q8_1_, max_groups, m.expert_latent_dim, m.expert_hidden_dim,
+                                                   m.squared_relu_clamp, stream_, d_hit_ng_);
+            kernels::mxfp4_expert_w2_grouped_mxfp8(d_h_q8_1_, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_,
+                                                   d_grp_weights_, d_latent_out_, max_groups, m.expert_latent_dim,
+                                                   m.expert_hidden_dim, w1_bytes, stream_, d_hit_ng_, d_grp_slots_,
+                                                   d_prefill_slots_);
             if (fork_moe) {
                 side_pdl.reset();
                 on_side_stream_ = false;
@@ -973,7 +945,7 @@ void NemochonkSession::record_decode_doorbell_body(int T, bool save_gdp_snaps, b
                 // Join the side stream's routed experts before their latent is consumed.
                 if (moe_join_ev != nullptr) cudaStreamWaitEvent(cu, moe_join_ev, 0);
                 kernels::doorbell_wait_combine_slots_norm(
-                    d_doorbell_, bw.spec.moe_idx, staged ? d_experts_out_ : d_prefill_slots_, d_router_w_,
+                    d_doorbell_, bw.spec.moe_idx, d_prefill_slots_, d_router_w_,
                     bw.moe.routed_norm, T, m.expert_latent_dim, m.num_experts_per_tok, d_win_id_, m.norm_eps,
                     d_latent_norm_, stream_);
                 dense_linear(d_latent_norm_, bw.moe.up_proj, d_ffn_out_, T);

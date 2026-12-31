@@ -69,7 +69,7 @@ void write_dflash2_dir(const fs::path& dir) {
       "architectures": ["DFlash2DraftModel"],
       "model_type": "qwen3",
       "num_hidden_layers": 5,
-      "hidden_size": 64,
+      "hidden_size": 128,
       "vocab_size": 16,
       "hidden_act": "silu",
       "sliding_window": 4096,
@@ -94,7 +94,7 @@ void write_dflash2_dir(const fs::path& dir) {
         "target_layer_ids": [0, 10, 19, 29, 39]
       }
     })");
-    const int64_t N = 64, AQ = 256, KV = 128, FF = 128, groups = N / 16, conv_rows = 2 * 4 * groups;
+    const int64_t N = 128, AQ = 256, KV = 128, FF = 128, groups = N / 16, conv_rows = 2 * 4 * groups;
     std::vector<SynthTensor> tensors = {
         {"fc.weight", {N, N * 5}, static_cast<uint64_t>(N * N * 5 * 2)},
         {"hidden_norm.weight", {N}, static_cast<uint64_t>(N * 2)},
@@ -128,10 +128,10 @@ void write_target_dir(const fs::path& dir) {
     fs::create_directories(dir);
     std::string pattern(40, 'M');
     write_text(dir / "params.json", std::string(R"({
-      "dim": 64,
+      "dim": 128,
       "n_layers": 40,
       "head_dim": 128,
-      "hidden_dim": 64,
+      "hidden_dim": 128,
       "n_heads": 2,
       "n_kv_heads": 1,
       "vocab_size": 16,
@@ -158,11 +158,11 @@ void test_direct_dflash2_and_flags() {
 
     moengine::spec::DirectDflash2 d2;
     std::string err;
-    check(moengine::spec::build_direct_dflash2_shared(drafter.string(), 64, 16, 40, d2, err, true),
+    check(moengine::spec::build_direct_dflash2_shared(drafter.string(), 128, 16, 40, d2, err, true),
           "shared direct DFlash2 loader accepts allow_last_target=true");
     check(d2.layers == 5 && d2.tensors == 81 && d2.bytes > 0, "direct DFlash2 has 5 layers and 81 tensors");
     moengine::spec::DirectDflash2 strict;
-    check(!moengine::spec::build_direct_dflash2_shared(drafter.string(), 64, 16, 40, strict, err, false),
+    check(!moengine::spec::build_direct_dflash2_shared(drafter.string(), 128, 16, 40, strict, err, false),
           "shared direct DFlash2 loader rejects target 39 with allow_last_target=false");
 
     moengine::models::nemochonk::load::DirectCheckpoint ckpt;

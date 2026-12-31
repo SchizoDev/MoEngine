@@ -214,31 +214,6 @@ void NemochonkSession::dense_linear3(const float* x, const DenseMatrix& w0, floa
     dense_linear_emit_packed(w2, y2, ld2, T);
 }
 
-bool NemochonkSession::use_staged_decode_experts(int T) {
-    (void) T;
-    // Provider-faithful MXFP8 dynamic activations: routed MXFP4 decode experts run through
-    // mxfp4_expert_w1/w2_grouped_mxfp8 (E2M1 x E4M3 + UE8M0) rather than Q8_1 native_expert_grouped.
-    return false;
-}
-
-void NemochonkSession::launch_staged_decode_experts(const int32_t* router_ids, const float* latent_in, int T,
-                                                    int moe_idx, void* stream) {
-    const auto& m = model_.meta();
-    const int k = m.num_experts_per_tok;
-    const int latent = m.expert_latent_dim;
-    const int pairs = T * k;
-    const void* const* d_tbl = model_.expert_cache().d_expert_table_void();
-    const auto* blobs =
-        reinterpret_cast<const unsigned long long*>(d_tbl + static_cast<size_t>(moe_idx) * m.num_experts);
-    moengine::kernels::native_quantize_q8_1(latent_in, d_x_q8_1_, latent, T, stream);
-    moengine::kernels::moe_plan(router_ids, T, k, m.num_experts, blobs, d_exp_plan_ptr_, d_exp_plan_start_,
-                              d_exp_plan_ng_, d_exp_plan_dst_, d_exp_plan_tok_, stream);
-    const moengine::kernels::NativeExpertLayout L = staged_expert_layout(m);
-    moengine::kernels::native_expert_grouped(L, d_exp_plan_ptr_, d_exp_plan_start_, d_exp_plan_ng_, d_exp_plan_dst_,
-                                           d_exp_plan_tok_, std::min(pairs, m.num_experts), pairs, d_x_q8_1_,
-                                           d_exp_scratch_, d_experts_out_, stream);
-}
-
 bool NemochonkSession::run_moe_mmq_batch(const void* const* d_w1_ptrs, const void* const* d_w2_ptrs,
                                          const int32_t* d_bounds, const int32_t* d_tokens, const int32_t* d_slots,
                                          int ng, int np, int max_rows, void* stream, std::string& err) {
