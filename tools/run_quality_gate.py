@@ -126,8 +126,20 @@ def main(argv: list[str] | None = None) -> int:
         skipped.append({"name": "serve_launcher_tests", "status": "SKIP", "reason": f"{engine_bin} not built"})
     if args.build_dir:
         checks.append(_run("ctest", ["ctest", "--test-dir", args.build_dir, "--output-on-failure"]))
+        cache_path = Path(args.build_dir) / "CMakeCache.txt"
+        plugins_val = ""
+        if cache_path.is_file():
+            for line in cache_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("MOENGINE_PLUGINS:"):
+                    plugins_val = line.split("=", 1)[1].strip().strip('"').strip()
+                    break
+        if not plugins_val:
+            _require("check_core_symbols", "tools/check_core_symbols.sh", ["bash", "tools/check_core_symbols.sh", args.build_dir])
+        else:
+            skipped.append({"name": "check_core_symbols", "status": "SKIP", "reason": f"plugins build (MOENGINE_PLUGINS={plugins_val})"})
     else:
         skipped.append({"name": "ctest", "status": "SKIP", "reason": "--build-dir not specified"})
+        skipped.append({"name": "check_core_symbols", "status": "SKIP", "reason": "--build-dir not specified"})
     if args.candidate_url and args.model:
         deg_cmd = [
             sys.executable, "tools/degeneration_gate.py",

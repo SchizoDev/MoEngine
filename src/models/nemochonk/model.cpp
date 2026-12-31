@@ -380,7 +380,7 @@ NemochonkModel::~NemochonkModel() {
     }
     if (device_ >= 0) {
         if (cudaSetDevice(device_) == cudaSuccess) {
-            if (cudaDeviceSynchronize() != cudaSuccess) {
+            if (cudaDeviceSynchronize() != cudaSuccess) {  // sync-ok: model destructor drain
                 (void) cudaGetLastError();
             }
         } else {
@@ -1007,7 +1007,7 @@ model::Result NemochonkModel::attach(const model::LoadRequest& req,
         } else {
             moengine::kernels::mx_screen_pack(output_weight_.planes, meta_.dim, meta_.vocab_size, head_screen_, nullptr);
         }
-        if (cudaDeviceSynchronize() != cudaSuccess) {
+        if (cudaDeviceSynchronize() != cudaSuccess) {  // sync-ok: one-time load screen pack
             (void) cudaGetLastError();
             return {model::Status::Error, "nemochonk: the draft head's 2-bit screen failed"};
         }

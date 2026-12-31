@@ -308,7 +308,9 @@ struct PeerStateDeleter {
 /// planes head the first kMtpVocab rows do (the drafter's logits row keeps -inf beyond them).
 inline int64_t mtp_vocab(const Model& m) {
     const Linear& hd = m.w.head;
-    return (hd.type == kTypeF8 || hd.type == kTypeNvfp4Planes) && hd.rows > kMtpVocab ? kMtpVocab : m.g.n_vocab;
+    return (hd.type == kTypeF8 || hd.type == kTypeNvfp4Planes || hd.type == kTypeNvfp4PlanesW4A16) && hd.rows > kMtpVocab
+               ? kMtpVocab
+               : m.g.n_vocab;
 }
 
 struct SessionState {

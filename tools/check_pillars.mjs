@@ -27,8 +27,8 @@ export const EXTRA_RULES = [
   {
     id: "no-silent-onload-ptq",
     severity: "BLOCK",
-    filePattern: /^src\/(?!.*(?:^|\/)tests?\/).*\.(cpp|hpp|cu|cuh)$/,
-    linePattern: /(\b(encode_q6_k|q8_0_encode|Conv::Bf16ToQ8_0|Conv::Bf16ToQ4_0|nvfp4_quantize)\s*\(|\bDirectForm::Q(?:8_0|6_K)\b)/,
+    filePattern: /^(?:src|include\/moengine\/(?:models|dense))\/(?!.*(?:^|\/)tests?\/).*\.(cpp|hpp|cu|cuh)$/,
+    linePattern: /(\b(encode_q6_k|q8_0_encode|Conv::Bf16ToQ8_0|Conv::Bf16ToQ4_0|nvfp4_quantize)\s*\(|\bDirectForm::(?:Q(?:8_0|6_K|5_K|4_K|4_0|2_0)|IQ\w*)\b)/,
     reason: "On-load weight requantization violates Pillar 4 (Provider-Faithful).",
   },
   {
@@ -118,10 +118,10 @@ export const EXTRA_RULES = [
   {
     id: "no-legacy-qquant-in-models",
     severity: "BLOCK",
-    filePattern: /^src\/(?:models|dense)\/(?!.*(?:^|\/)tests?\/).*\.(cu|cuh|cpp|hpp|cmake)$/,
-    linePattern: /\b(?:q8_1|block_q8_1|native_q8_1_bytes|native_quantize_q8_1|dp4a|__dp4a|iq_kernels|moe_fused_iq|s2_gemv_q8|q80_screen\w*)\b|\bmmq::/,
+    filePattern: /^(?:src|include\/moengine)\/(?:models|dense)\/(?!.*(?:^|\/)tests?\/).*\.(cu|cuh|cpp|hpp|cmake)$/,
+    linePattern: /(?:^|[^A-Za-z0-9])(?:q8_1|block_q8_1|native_q8_1_bytes|native_quantize_q8_1|dp4a|__dp4a|iq_kernels|moe_fused_iq|s2_gemv_q8|q80_screen\w*)(?:[^A-Za-z0-9]|$)|\bk(?:Dp4a|Q8_1)\w*\b|\bmmq::/i,
     allowLinePattern: /\/\/\s*qquant-ok:/i,
-    reason: "Legacy GGML Q-quant / q8_1 / dp4a / mmq references in src/models/ or src/dense/ violate Pillar 4 (Provider-Faithful) & Pillar 7 (Hardware-Roofline Speed); use native BF16/FP8/MXFP8/NVFP4/MXFP4 kernels or annotate '// qquant-ok: <reason>' only for tracked legacy bridges.",
+    reason: "Legacy GGML Q-quant / q8_1 / dp4a / mmq references in models/ or dense/ violate Pillar 4 (Provider-Faithful) & Pillar 7 (Hardware-Roofline Speed); use native BF16/FP8/MXFP8/NVFP4/MXFP4 kernels or annotate '// qquant-ok: <reason>' only for tracked legacy bridges.",
   },
 ];
 

@@ -211,9 +211,9 @@ private:
     void* side_fork_ev_ = nullptr;
     void* side_join_ev_ = nullptr;
 
-    // Dense workspaces: q8_1 activation rows for MXFP8 decode/MTP (T < 16), MXFP8 activation planes for prefill
+    // Dense workspaces: MXFP8 dynamic activation blocks for decode/MTP (T < 16), MXFP8 activation planes for prefill
     // (T >= 16, allocated per prefill chunk and released on exit), and the tiny single-matrix prefill plan buffers.
-    void* d_wgemm_act_ = nullptr;          // q8_1 blocks [16][max_k / 32 * 36]
+    void* d_wgemm_act_ = nullptr;          // block_mxfp8 rows [16][aligned_max_k / 128 * 132]
     void* d_prefill_act_ = nullptr;        // MXFP8 planes, owned per session while a prefill chunk runs
     size_t d_prefill_act_bytes_ = 0;
     int32_t* d_dense_bounds_ = nullptr;    // [2] {0, rows}
@@ -252,7 +252,7 @@ private:
     static constexpr int kMaxChunk = 16384;
     static constexpr int kMinChunk = 512;
     static constexpr int kSubChunk = 512;
-    static constexpr int kDp4aMaxChunk = 64;
+    static constexpr int kGroupedMx8MaxChunk = 64;
     static constexpr int kMmqMaxRows = 8192;
     int prefill_cap_ = kMaxChunk;           // runtime capacity of chunk-wide buffers
     uint16_t* d_emb_bf16_ = nullptr;       // [kSubChunk, dim]
@@ -298,9 +298,9 @@ private:
     float* d_latent_cpu_ = nullptr;        // [kMaxChunk, latent_dim] (upload buffer for CPU prefill experts)
     float* d_latent_norm_ = nullptr;       // [kSubChunk, latent_dim]
 
-    // Grouped dp4a MXFP4 GPU buffers (T < kDp4aMaxChunk) + MMQ INT8 tensor-core prefill (T >= kDp4aMaxChunk)
-    void* d_x_q8_1_ = nullptr;             // [kDp4aMaxChunk, latent_dim / 32 * 36]
-    void* d_h_q8_1_ = nullptr;             // [kDp4aMaxChunk * topk, expert_hidden_dim / 32 * 36]
+    // Grouped MXFP8xMXFP4 GPU buffers (T < kGroupedMx8MaxChunk) + MXFP8 tensor-core prefill (T >= kGroupedMx8MaxChunk)
+    void* d_x_mx8_ = nullptr;              // native_mxfp8_act_bytes(aligned_latent_dim, kGroupedMx8MaxChunk)
+    void* d_h_mx8_ = nullptr;              // native_mxfp8_act_bytes(aligned_hidden_dim, kGroupedMx8MaxChunk * topk)
     const void** d_grp_blobs_ = nullptr;   // [num_experts] (W1 ptrs)
     const void** d_grp_w2_blobs_ = nullptr;// [num_experts] (W2 ptrs for MMQ)
     int32_t* d_grp_offsets_ = nullptr;     // [num_experts + 1]
@@ -308,16 +308,6 @@ private:
     int32_t* d_grp_slots_ = nullptr;       // [kMaxChunk * topk] original (token, slot) pair indices
     float* d_grp_weights_ = nullptr;       // [kMaxChunk * topk]
 
-    // Staged MXFP4 decode routed experts: moe_plan's groups + native_expert_grouped's workspace and per-(token, slot)
-    // output rows (max_staged_pairs_ = kMaxSpecWindow * num_experts_per_tok when the model has the staged 768x4096 shape)
-    int max_staged_pairs_ = 0;
-    unsigned long long* d_exp_plan_ptr_ = nullptr;  // [max_staged_pairs_]
-    int32_t* d_exp_plan_start_ = nullptr;           // [max_staged_pairs_ + 2]
-    int32_t* d_exp_plan_ng_ = nullptr;              // [1]
-    int32_t* d_exp_plan_dst_ = nullptr;             // [max_staged_pairs_]
-    int32_t* d_exp_plan_tok_ = nullptr;             // [max_staged_pairs_]
-    void* d_exp_scratch_ = nullptr;                 // native_expert_scratch_bytes(L, max_staged_pairs_)
-    float* d_experts_out_ = nullptr;                // [max_staged_pairs_, expert_latent_dim]
     float* d_prefill_slots_ = nullptr;              // [prefill_cap_ * topk, expert_latent_dim]
 
     // MXFP8 tensor-core prefill buffers (refuses silent Q8_1 MMQ fallback)

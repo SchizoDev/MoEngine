@@ -13,6 +13,7 @@ using moengine::models::qwen4exp::kv_precision_bytes_per_cell;
 using moengine::models::qwen4exp::kv_precision_of_flag;
 using moengine::models::qwen4exp::kv_uniform_bytes_per_cell;
 using moengine::models::qwen4exp::parse_kv_hybrid;
+using moengine::models::qwen4exp::parse_kv_precision_flag;
 
 static int failures = 0;
 static void check(bool ok, const std::string& what) {
@@ -97,7 +98,7 @@ int main() {
         check(plan("0-1:int8", p, KvPrecision::Fp16) && p.at(2) == KvPrecision::Fp16, "with --kv fp16 they stay fp16");
         check(kv_precision_of_flag("auto") == KvPrecision::Bf16 && kv_precision_of_flag("bf16") == KvPrecision::Bf16 &&
                   kv_precision_of_flag("fp16") == KvPrecision::Fp16 && kv_precision_of_flag("int8") == KvPrecision::Int8 &&
-                  kv_precision_of_flag("nvfp4") == KvPrecision::Nvfp4 && kv_precision_of_flag("q4_0") == KvPrecision::Nvfp4,
+                  kv_precision_of_flag("nvfp4") == KvPrecision::Nvfp4 && kv_precision_of_flag("fp4") == KvPrecision::Nvfp4,
               "--kv maps onto the same formats --kv-hybrid names");
         check(plan("0-1:bf16;*:nvfp4", p, KvPrecision::Bf16) && p.at(0) == KvPrecision::Bf16 && p.at(2) == KvPrecision::Nvfp4,
               "bf16 format is accepted in --kv-hybrid rules");
@@ -159,6 +160,15 @@ int main() {
         plan("auto", p);
         const std::string line = kv_hybrid_summary(s, p);
         check(line.find("auto: 12 attention layers (4 int8, 8 nvfp4)") == 0, "the summary names the spec and the mix: " + line);
+    }
+
+    // ---- no silent aliasing of q4_0 / q4 to KvPrecision::Nvfp4 ---------------------------------
+    {
+        KvPrecision out = KvPrecision::Bf16;
+        std::string perr;
+        check(!parse_kv_precision_flag("q4_0", out, perr), "parse_kv_precision_flag refuses q4_0 (no silent nvfp4 alias)");
+        check(!parse_kv_precision_flag("q4", out, perr), "parse_kv_precision_flag refuses q4 (no silent nvfp4 alias)");
+        check(parse_kv_precision_flag("nvfp4", out, perr) && out == KvPrecision::Nvfp4, "parse_kv_precision_flag accepts nvfp4");
     }
 
     std::printf("%s\n", failures ? "FAILED" : "all passed");

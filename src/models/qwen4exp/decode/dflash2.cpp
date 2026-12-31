@@ -96,7 +96,10 @@ bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
         screen_scr_ = dev(kernels::q80_screen_topk_scratch_bytes(n_vocab, B), ok);
         if (!ok) { err = "dflash2: out of device memory for the head's 2-bit copy"; return false; }
         kernels::q80_screen_pack(head->weights(), (int) n_embd_, n_vocab, screen_, nullptr);
-        if (cudaDeviceSynchronize() != cudaSuccess) { err = "dflash2: the head's 2-bit copy failed"; return false; }
+        if (cudaDeviceSynchronize() != cudaSuccess) {  // sync-ok: one-time drafter bind screen pack
+            err = "dflash2: the head's 2-bit copy failed";
+            return false;
+        }
     } else {
         logits_ = (float*) dev((size_t) B * (size_t) n_vocab * 4, ok);
         lp_scr_ = (float*) dev(kernels::row_logprobs_scratch_floats(B, (int) n_vocab) * 4, ok);

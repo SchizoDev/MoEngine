@@ -210,9 +210,12 @@ public:
             moengine::log::error("moengine", "muse_glimmer: unsupported --kv-cache-dtype %s", o.kv.c_str());
             return 2;
         }
-        if (o.kv == "hybrid" || o.kv == "int8" || o.kv == "nvfp4") {
+        if (o.kv == "hybrid") {
+            o.lossy.push_back({"--kv-cache-dtype hybrid",
+                               "checkpoint-trained hybrid KV (13 Global NVFP4 1x16 unit-scale / 39 Local SWA BF16) vs bf16 serving default"});
+        } else if (o.kv == "int8" || o.kv == "nvfp4") {
             o.lossy.push_back({"--kv-cache-dtype " + o.kv,
-                               "--kv-cache-dtype " + o.kv + " quantizes KV cache relative to Meta's bf16 baseline"});
+                               "non-native PTQ --kv-cache-dtype " + o.kv + " quantizes all KV layers relative to bf16 serving default"});
         }
         if (!st::is_safetensors_checkpoint(o.model)) {
             std::string eff;

@@ -12,7 +12,6 @@
 #include "moengine/kernels/iq_kernels.hpp"
 #include "moengine/kernels/logprobs.hpp"
 #include "moengine/kernels/router.hpp"
-#include "moengine/kernels/logprobs.hpp"
 #include "moengine/kernels/sampler.hpp"
 #include "moengine/log.hpp"
 #include "moengine/models/inkling2/kernels.hpp"

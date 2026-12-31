@@ -9,12 +9,10 @@
 #include "moengine/kernels/cpu/expert_layout.hpp"
 #include "moengine/kernels/cpu/mxfp4_avx2.hpp"
 #include "moengine/kernels/cpu/mxfp4_mxfp8_avx2.hpp"
-#include "moengine/kernels/cpu/q8_1_row.hpp"
 #include "moengine/kernels/dense_ops.hpp"
 #include "moengine/kernels/expert_plan.hpp"
 #include "moengine/kernels/elementwise.hpp"
 #include "moengine/kernels/logprobs.hpp"
-#include "moengine/kernels/iq_kernels.hpp"
 #include "moengine/kernels/mx_screen.hpp"
 #include "moengine/kernels/pdl.hpp"
 #include "moengine/kernels/native_mmvq.hpp"
@@ -48,23 +46,6 @@
 namespace moengine::models::nemochonk {
 
 namespace p8 = moengine::prefill::mxfp8;
-constexpr int kGgmlTypeMxfp4 = 39;
-
-// The staged MXFP4 decode kernels (native_expert_grouped's staged/cp.async path) cover the 768 x 4096 gateless expert
-// shape; other geometries keep the older grouped dp4a decode path.
-inline bool staged_expert_shape_ok(const load::DirectMeta& m, int max_pairs) {
-    return m.expert_latent_dim == 768 && m.expert_hidden_dim == 4096 && m.squared_relu_clamp > 0.0f &&
-           m.num_experts > 0 && m.num_experts <= 512 && m.num_experts_per_tok > 0 &&
-           max_pairs >= m.num_experts_per_tok && max_pairs <= moengine::kernels::kPlanMaxPairs;
-}
-
-inline moengine::kernels::NativeExpertLayout staged_expert_layout(const load::DirectMeta& m) {
-    moengine::kernels::NativeExpertLayout L =
-        moengine::kernels::native_expert_layout(kGgmlTypeMxfp4, kGgmlTypeMxfp4, m.expert_latent_dim, m.expert_hidden_dim);
-    moengine::kernels::native_expert_gateless(L, m.squared_relu_clamp);
-    return L;
-}
-
 template <typename T>
 bool dev_alloc(T*& ptr, size_t count) {
     if (count == 0) {
