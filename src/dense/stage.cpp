@@ -84,7 +84,7 @@ void StageDeleter::operator()(Stage* p) const { delete p; }
 Stage::~Stage() {
     {
         const core::OnDevice on(dev);
-        cudaDeviceSynchronize();
+        cudaDeviceSynchronize();  // sync-ok: peer stage teardown
         for (cudaEvent_t* set : {lin_ready, lin_free, l_done, kv_ready})
             for (int k = 0; k < kSlots; ++k) if (set[k]) cudaEventDestroy(set[k]);
         for (cudaEvent_t e : {state_ready, taps_ready}) if (e) cudaEventDestroy(e);
@@ -588,7 +588,7 @@ bool prompt_split_read(Stage& L, Model& m, SessionState& st, const int32_t* toke
     if (stopped || e != cudaSuccess) {   // what is queued runs out, so that no copy is left in flight: the session holds part of the prompt
         for (int d : {L.main_dev, L.dev}) {
             const core::OnDevice on(d);
-            const cudaError_t s = cudaDeviceSynchronize();
+            const cudaError_t s = cudaDeviceSynchronize();  // sync-ok: peer stage barrier
             if (e == cudaSuccess) e = s;
         }
         if (e != cudaSuccess) {
@@ -656,7 +656,7 @@ bool prompt_split_read(Stage& L, Model& m, SessionState& st, const int32_t* toke
     }
     if (e == cudaSuccess) {
         const core::OnDevice on(L.dev);
-        e = cudaDeviceSynchronize();
+        e = cudaDeviceSynchronize();  // sync-ok: peer stage barrier
     }
     if (e != cudaSuccess) {
         err = m.o.arch + ": the prompt split failed: " + cudaGetErrorString(e);
@@ -986,7 +986,7 @@ bool chain_read(Model& m, SessionState& st, const int32_t* tokens, int n, int64_
     // what is queued runs out, so that no copy is left in flight (after a stop the session holds part of the prompt)
     for (SessionState* s = &st; s != nullptr; s = s->peer.get()) {
         const core::OnDevice on(card_dev(*s));
-        const cudaError_t r = cudaDeviceSynchronize();
+        const cudaError_t r = cudaDeviceSynchronize();  // sync-ok: peer stage barrier
         if (e == cudaSuccess) e = r;
     }
     if (e == cudaSuccess && !stopped) {
@@ -1171,7 +1171,7 @@ bool split_read(Model& m, SessionState& st, const int32_t* tokens, int n, int64_
     // what is queued runs out, so that no copy is left in flight (after a stop the session holds part of the prompt)
     for (int d : {L.main_dev, L.dev}) {
         const core::OnDevice on(d);
-        const cudaError_t s = cudaDeviceSynchronize();
+        const cudaError_t s = cudaDeviceSynchronize();  // sync-ok: peer stage barrier
         if (e == cudaSuccess) e = s;
     }
     if (e != cudaSuccess) {

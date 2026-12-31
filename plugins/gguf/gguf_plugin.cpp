@@ -1245,15 +1245,38 @@ uint64_t plugin_state_epoch(PluginRepoHandle handle) {
     return repo != nullptr ? repo->epoch.load() : 0;
 }
 
+inline uint16_t float_to_bf16_rn(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof u);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+inline bool is_muse_glimmer_q8_0_embd(const Repo* repo, const char* name, const TensorRec* t) {
+    return repo != nullptr && repo->is_muse_glimmer && !repo->derived && name != nullptr && t != nullptr &&
+           t->type == 8 && std::string(name) == "token_embd.weight" && t->payload_bytes > 0 &&
+           (t->payload_bytes % 34u) == 0;
+}
+
 int plugin_describe_tensor(PluginRepoHandle handle, const char* name, WeightSlabDesc* out_desc) {
     const Repo* repo = reinterpret_cast<const Repo*>(handle);
     if (repo == nullptr || name == nullptr || out_desc == nullptr) return 1;
     const TensorRec* t = repo->find(name);
     if (t == nullptr) return 1;
     *out_desc = WeightSlabDesc{};
-    out_desc->byte_size = t->payload_bytes;
     out_desc->alignment = kSlabAlign;
     out_desc->guard_bytes = kSlabGuard;
+    // Dequantize legacy Q8_0 Muse Glimmer embeddings to BF16 inside the GGUF plugin so Core never handles Q8_0.
+    if (is_muse_glimmer_q8_0_embd(repo, name, t)) {
+        const uint64_t n_blocks = t->payload_bytes / 34u;
+        out_desc->byte_size = n_blocks * 32u * 2u;
+        out_desc->engine_fmt = ENGINE_FMT_BF16;
+        out_desc->n_planes = 1;
+        out_desc->plane_off[0] = 0;
+        return 0;
+    }
+    out_desc->byte_size = t->payload_bytes;
     out_desc->engine_fmt = engine_fmt_of_type(t->type);
     // Keep non-128-row-aligned Q8_0 matrices (and Muse Glimmer 2D Q8_0 projections other than token_embd)
     // on the plugin GPU path so T=1 decode uses our specialized single-row warp GEMV instead of an 8-row MMQ tile.
@@ -1296,6 +1319,48 @@ int plugin_read_tensor(PluginRepoHandle handle, const char* name, void* dst_host
     if (t == nullptr) {
         set_err(err, err_len, std::string("gguf plugin: no tensor named '") + name + "'");
         return 1;
+    }
+    if (is_muse_glimmer_q8_0_embd(repo, name, t)) {
+        const uint64_t total_blocks = t->payload_bytes / 34u;
+        const uint64_t bf16_bytes = total_blocks * 32u * 2u;
+        if (bytes > bf16_bytes || (bytes % 64u) != 0) {
+            set_err(err, err_len, "gguf plugin: invalid Q8_0->BF16 embedding read size");
+            return 1;
+        }
+        if (bytes == 0) return 0;
+        if (dst_host == nullptr) {
+            set_err(err, err_len, "gguf plugin: null destination buffer");
+            return 1;
+        }
+        std::ifstream in(repo->path, std::ios::binary);
+        if (!in) {
+            set_err(err, err_len, "gguf plugin: cannot open " + repo->path);
+            return 1;
+        }
+        in.seekg(static_cast<std::streamoff>(t->abs_offset), std::ios::beg);
+        uint16_t* dst_bf16 = static_cast<uint16_t*>(dst_host);
+        const uint64_t want_blocks = bytes / 64u;
+        constexpr uint64_t kChunkBlocks = 65536u;
+        std::vector<uint8_t> raw(static_cast<size_t>(std::min(want_blocks, kChunkBlocks) * 34u));
+        uint64_t done = 0;
+        while (done < want_blocks) {
+            const uint64_t take = std::min(kChunkBlocks, want_blocks - done);
+            const size_t raw_bytes = static_cast<size_t>(take * 34u);
+            in.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(raw_bytes));
+            if (!in || in.gcount() != static_cast<std::streamsize>(raw_bytes)) {
+                set_err(err, err_len, "gguf plugin: short read from " + repo->path);
+                return 1;
+            }
+            for (uint64_t b = 0; b < take; ++b) {
+                const uint8_t* p = raw.data() + static_cast<size_t>(b * 34u);
+                const float d = half_to_float(le16(p));
+                const int8_t* q = reinterpret_cast<const int8_t*>(p + 2);
+                uint16_t* out_blk = dst_bf16 + static_cast<size_t>((done + b) * 32u);
+                for (int j = 0; j < 32; ++j) out_blk[j] = float_to_bf16_rn(d * static_cast<float>(q[j]));
+            }
+            done += take;
+        }
+        return 0;
     }
     if (bytes > t->payload_bytes) {
         set_err(err, err_len, "gguf plugin: read_tensor request larger than tensor payload");

@@ -76,7 +76,7 @@ void check_metadata(const std::vector<uint8_t>& bytes) {
     Cursor c{bytes.data(), bytes.data() + bytes.size()};
     CHECK(c.get<uint32_t>() == 0x46554747u);
     CHECK(c.get<uint32_t>() == 3);
-    CHECK(c.get<uint64_t>() == 5);    // tensors
+    CHECK(c.get<uint64_t>() == 4);    // tensors
     CHECK(c.get<uint64_t>() == 23);   // metadata entries
 
     auto str = [&](const char* want) {
@@ -162,11 +162,11 @@ void check_metadata(const std::vector<uint8_t>& bytes) {
 // The tensor directory and data bytes match the typed buffers the builder converted, at 32-byte-aligned offsets.
 void check_tensors(const std::vector<uint8_t>& bytes, const std::vector<uint8_t>& f32_bytes,
                    const std::vector<uint8_t>& f16_bytes, const std::vector<uint8_t>& bf16_bytes,
-                   const std::vector<uint8_t>& q8_bytes, const std::vector<uint8_t>& raw_bytes) {
+                   const std::vector<uint8_t>& raw_bytes) {
     Cursor c{bytes.data(), bytes.data() + bytes.size()};
     CHECK(c.get<uint32_t>() == 0x46554747u);
     CHECK(c.get<uint32_t>() == 3);
-    CHECK(c.get<uint64_t>() == 5);
+    CHECK(c.get<uint64_t>() == 4);
     const uint64_t n_kv = c.get<uint64_t>();
     for (uint64_t i = 0; i < n_kv; ++i) {
         (void) c.str();
@@ -201,7 +201,7 @@ void check_tensors(const std::vector<uint8_t>& bytes, const std::vector<uint8_t>
         uint64_t off;
     };
     std::vector<Info> infos;
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 4; ++i) {
         Info t;
         t.name = c.str();
         const uint32_t nd = c.get<uint32_t>();
@@ -219,14 +219,12 @@ void check_tensors(const std::vector<uint8_t>& bytes, const std::vector<uint8_t>
     CHECK((infos[0].name == "t.f32" && infos[0].type == 0 && infos[0].ne == std::vector<int64_t>({4, 3})));
     CHECK((infos[1].name == "t.f16" && infos[1].type == 1 && infos[1].ne == std::vector<int64_t>({8})));
     CHECK((infos[2].name == "t.bf16" && infos[2].type == 30 && infos[2].ne == std::vector<int64_t>({4, 4})));
-    CHECK((infos[3].name == "t.q8_0" && infos[3].type == 8 && infos[3].ne == std::vector<int64_t>({64})));
-    CHECK((infos[4].name == "t.raw" && infos[4].type == 0 && infos[4].ne == std::vector<int64_t>({2, 2})));
+    CHECK((infos[3].name == "t.raw" && infos[3].type == 0 && infos[3].ne == std::vector<int64_t>({2, 2})));
     CHECK(infos[0].off == 0);
     CHECK(infos[1].off >= infos[0].off + f32_bytes.size());
     CHECK(infos[2].off >= infos[1].off + f16_bytes.size());
     CHECK(infos[3].off >= infos[2].off + bf16_bytes.size());
-    CHECK(infos[4].off >= infos[3].off + q8_bytes.size());
-    const std::vector<const std::vector<uint8_t>*> expected = {&f32_bytes, &f16_bytes, &bf16_bytes, &q8_bytes, &raw_bytes};
+    const std::vector<const std::vector<uint8_t>*> expected = {&f32_bytes, &f16_bytes, &bf16_bytes, &raw_bytes};
     for (size_t i = 0; i < infos.size(); ++i) {
         const size_t at = data0 + (size_t) infos[i].off;
         CHECK(at + expected[i]->size() <= bytes.size());
@@ -244,12 +242,11 @@ int main() {
     const std::vector<float> f32_a = make_f32(1, 12);
     const std::vector<float> f16_a = make_f32(2, 8);
     const std::vector<float> bf16_a = make_f32(3, 16);
-    const std::vector<float> q8_a = make_f32(4, 64);
     const std::vector<float> raw_a = make_f32(5, 4);
 
     // expected storage bytes for each tensor
     std::vector<uint8_t> f32_bytes(f32_a.size() * 4), f16_bytes(f16_a.size() * 2), bf16_bytes(bf16_a.size() * 2),
-        q8_bytes(64 / 32 * 34), raw_bytes(raw_a.size() * 4);
+        raw_bytes(raw_a.size() * 4);
     std::memcpy(f32_bytes.data(), f32_a.data(), f32_bytes.size());
     std::memcpy(raw_bytes.data(), raw_a.data(), raw_bytes.size());
     for (size_t i = 0; i < f16_a.size(); ++i) {
@@ -260,7 +257,6 @@ int main() {
         const uint16_t h = moengine::safetensors::f32_to_bf16(bf16_a[i]);
         std::memcpy(bf16_bytes.data() + i * 2, &h, 2);
     }
-    moengine::safetensors::q8_0_encode(q8_a.data(), 64, q8_bytes.data());
 
     CHECK(b.add_string("general.architecture", "clip"));
     CHECK(b.add_string("general.type", "mmproj"));
@@ -288,7 +284,6 @@ int main() {
     CHECK(b.add_tensor_f32("t.f32", {4, 3}, f32_a.data()));
     CHECK(b.add_tensor_f16("t.f16", {8}, f16_a.data()));
     CHECK(b.add_tensor_bf16("t.bf16", {4, 4}, bf16_a.data()));
-    CHECK(b.add_tensor_q8_0("t.q8_0", {64}, q8_a.data()));
     CHECK(b.add_tensor("t.raw", {2, 2}, MmprojTensorType::F32, raw_a.data(), raw_a.size() * 4));
     CHECK(b.ok());
 
@@ -296,11 +291,11 @@ int main() {
     CHECK(!bytes.empty());
     CHECK(bytes == b.build());   // deterministic
     check_metadata(bytes);
-    check_tensors(bytes, f32_bytes, f16_bytes, bf16_bytes, q8_bytes, raw_bytes);
+    check_tensors(bytes, f32_bytes, f16_bytes, bf16_bytes, raw_bytes);
 
     // invalid additions are refused rather than corrupting the file
     MmprojBuilder bad;
-    CHECK(!bad.add_tensor_q8_0("bad", {33}, q8_a.data()));
+    CHECK(!bad.add_tensor("bad", {2, 2}, MmprojTensorType::F32, raw_a.data(), 4));
     CHECK(!bad.ok());
     CHECK(bad.build().empty());
 
@@ -331,9 +326,6 @@ int main() {
     t = mp.find("t.bf16");
     CHECK(t != nullptr && t->type == 30 && t->ne == std::vector<int64_t>({4, 4}) && t->bytes == 32);
     CHECK(t != nullptr && std::memcmp(t->data, bf16_bytes.data(), bf16_bytes.size()) == 0);
-    t = mp.find("t.q8_0");
-    CHECK(t != nullptr && t->type == 8 && t->ne == std::vector<int64_t>({64}) && t->bytes == 68);
-    CHECK(t != nullptr && std::memcmp(t->data, q8_bytes.data(), q8_bytes.size()) == 0);
     t = mp.find("t.raw");
     CHECK(t != nullptr && t->type == 0 && t->bytes == 16 && std::memcmp(t->data, raw_bytes.data(), 16) == 0);
     CHECK(mp.need("t.f32", 0, 12, err) != nullptr);

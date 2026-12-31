@@ -8,7 +8,6 @@
 #include "moengine/kernels/expert_plan.hpp"
 #include "moengine/kernels/moe_ffn.hpp"
 #include "moengine/prefill/moe_fp4.hpp"
-#include "moengine/kernels/native_mmvq.hpp"
 #include "moengine/kernels/nvfp4_planes.hpp"
 #include "moengine/kernels/pdl.hpp"
 #include "moengine/kernels/window_gemm.hpp"

@@ -15,9 +15,7 @@ no-hardcoded-concurrency-cap-extended src/dense/stage.cpp
 
 # Offline quantization / unit-test helper libraries (unreachable on default direct .safetensors serving):
 # - quant_pack.cpp: q8_0_encode / nvfp4_quantize only invoked by offline pack tools / plugins / unit tests
-# - mmproj_builder.cpp: add_tensor_q8_0 only invoked by tests/vision/mmproj_memory_test.cpp (direct_vision.cpp emits F32/BF16 only)
 no-silent-onload-ptq src/safetensors/quant_pack.cpp
-no-silent-onload-ptq src/safetensors/mmproj_builder.cpp
 
 # Legacy CPU ISA dispatch / thread-pool unreachable abort guards (only reached on fatal unsupported ISA / invariant violation)
 no-library-exit-abort src/kernels/cpu/native_expert.cpp

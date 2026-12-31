@@ -57,13 +57,6 @@ uint64_t tensor_bytes(MmprojTensorType type, uint64_t elems, bool& ok) {
         case MmprojTensorType::BF16:
             if (elems > std::numeric_limits<uint64_t>::max() / 2u) { ok = false; return 0; }
             return elems * 2;
-        case MmprojTensorType::Q8_0:
-            if (elems % (uint64_t) kQ8Block != 0 ||
-                (elems / (uint64_t) kQ8Block) > std::numeric_limits<uint64_t>::max() / (uint64_t) kQ8Bytes) {
-                ok = false;
-                return 0;
-            }
-            return elems / (uint64_t) kQ8Block * (uint64_t) kQ8Bytes;
     }
     ok = false;
     return 0;
@@ -274,19 +267,6 @@ bool MmprojBuilder::add_tensor_bf16(const std::string& name, const std::vector<i
         data[(size_t) (i * 2 + 1)] = (uint8_t) ((h >> 8) & 0xFFu);
     }
     return add_tensor_impl(name, ne, MmprojTensorType::BF16, std::move(data), elems * 2);
-}
-
-bool MmprojBuilder::add_tensor_q8_0(const std::string& name, const std::vector<int64_t>& ne, const float* values) {
-    if (!ok()) return false;
-    uint64_t elems = 0;
-    if (!tensor_shape(ne, elems)) return fail("tensor " + name + " has invalid dimensions");
-    if (elems % (uint64_t) kQ8Block != 0) return fail("tensor " + name + " is not whole Q8_0 blocks");
-    if (elems > std::numeric_limits<size_t>::max() / (size_t) kQ8Bytes) return fail("tensor " + name + " is too large");
-    if (values == nullptr) return fail("tensor " + name + " has no data");
-    const uint64_t nbytes = elems / (uint64_t) kQ8Block * (uint64_t) kQ8Bytes;
-    std::vector<uint8_t> data((size_t) nbytes);
-    q8_0_encode(values, (int64_t) elems, data.data());
-    return add_tensor_impl(name, ne, MmprojTensorType::Q8_0, std::move(data), nbytes);
 }
 
 std::vector<uint8_t> MmprojBuilder::build() const {

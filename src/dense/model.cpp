@@ -13,7 +13,6 @@
 #include "moengine/prefill/moe_fp4.hpp"
 #include "moengine/prefill/fp4_dense.hpp"
 #include "moengine/prefill/fp8_gemm.hpp"
-#include "moengine/kernels/native_mmvq.hpp"
 #include "moengine/log.hpp"
 #include "moengine/vision/encoder_cuda.hpp"
 #include "moengine/vision/mmproj.hpp"
@@ -215,7 +214,7 @@ bool decode_drafter(Model& m, std::string& err) {
         steps.push_back([=](void* tmp) {
             if (moengine::core::device_copy(tmp, w, n, cudaMemcpyDeviceToDevice) != cudaSuccess) return false;
             kernels::wgemm::q8_planes(tmp, rows, cols, w, nullptr);
-            return cudaDeviceSynchronize() == cudaSuccess;
+            return cudaDeviceSynchronize() == cudaSuccess;  // sync-ok: model load
         });
         l.type = kTypeQ8P;
         return true;
@@ -249,7 +248,7 @@ bool decode_drafter(Model& m, std::string& err) {
         steps.push_back([=](void* tmp) {
             if (moengine::core::device_copy(tmp, w, n, cudaMemcpyDeviceToDevice) != cudaSuccess) return false;
             kernels::nvfp4p::from_q8(tmp, rows, cols, w, (float*) sc, nullptr);
-            return cudaDeviceSynchronize() == cudaSuccess;
+            return cudaDeviceSynchronize() == cudaSuccess;  // sync-ok: model load
         });
         l.scale = (const float*) sc;
         l.type = kTypeNvfp4Planes;
@@ -347,7 +346,7 @@ bool attach_drafter(Model& m, std::string& err) {
     for (const auto& step : m.drafter_steps) ok = ok && step(tmp);
     if (tmp) cudaFree(tmp);
     m.drafter_steps.clear();
-    if (!ok || cudaDeviceSynchronize() != cudaSuccess) {
+    if (!ok || cudaDeviceSynchronize() != cudaSuccess) {  // sync-ok: model load
         err = m.o.arch + ": laying out the block drafter for decode windows failed";
         return false;
     }
@@ -514,7 +513,7 @@ bool decode_planes(Model& m, std::string& err) {
             std::vector<unsigned long long> t(E);
             for (size_t e = 0; e < E; ++e) t[e] = (unsigned long long) (uintptr_t) (L.experts + e * blob);
             void* p = nullptr;
-            if (cudaMalloc(&p, E * 8) != cudaSuccess || cudaMemcpy(p, t.data(), E * 8, cudaMemcpyHostToDevice) != cudaSuccess) {
+            if (cudaMalloc(&p, E * 8) != cudaSuccess || cudaMemcpy(p, t.data(), E * 8, cudaMemcpyHostToDevice) != cudaSuccess) {  // sync-ok: model load
                 if (p) cudaFree(p);
                 return false;
             }
@@ -787,7 +786,7 @@ bool Model::ensure_chunk(std::string& err) {
     }
     prefill::mmq::iota(b.iota, (int64_t) T, nullptr);
     if (b.wtick) cudaMemset(b.wtick, 0, b.wtick_n * sizeof(int32_t));
-    if (cudaDeviceSynchronize() != cudaSuccess) {
+    if (cudaDeviceSynchronize() != cudaSuccess) {  // sync-ok: model load
         err = o.arch + ": preparing the prompt kernels failed";
         return false;
     }
@@ -1414,7 +1413,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         if (!m->lora.load(o.lora_path, o.lora_scale, g, m->w, err)) return nullptr;
     }
     if (!decode_drafter(*m, err) || !decode_planes(*m, err)) return nullptr;
-    if (!m->ready_products(err) || cudaDeviceSynchronize() != cudaSuccess) {
+    if (!m->ready_products(err) || cudaDeviceSynchronize() != cudaSuccess) {  // sync-ok: model load
         if (err.empty()) err = o.arch + ": readying the products failed";
         return nullptr;
     }

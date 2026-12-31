@@ -1143,7 +1143,6 @@ namespace {
 
 int map_plugin_engine_fmt(uint32_t fmt) {
     switch (fmt) {
-    case ENGINE_FMT_Q8_0: return 8;
     case ENGINE_FMT_BF16: return kTypeBf16;
     case ENGINE_FMT_F8_E4M3: return 44;
     case ENGINE_FMT_NVFP4_PLANES: return kTypeNvfp4Planes;
@@ -1631,6 +1630,9 @@ model::Result MuseGlimmerModel::plan_plugin(const model::LoadRequest& req) {
     }
     w.embed_norm = en;
 
+    if (embd_desc.engine_fmt == ENGINE_FMT_Q8_0) {
+        return {model::Status::Error, "muse_glimmer plugin: legacy ENGINE_FMT_Q8_0 embeddings are not supported"};
+    }
     w.embd_type = map_plugin_engine_fmt(embd_desc.engine_fmt);
     if (w.embd_type == 0) w.embd_type = kTypeBf16;
     w.embd_row_bytes = (size_t) (embd_desc.byte_size / (uint64_t) V);

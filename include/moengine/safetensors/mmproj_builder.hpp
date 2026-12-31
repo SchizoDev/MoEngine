@@ -15,7 +15,6 @@ namespace moengine::safetensors {
 enum class MmprojTensorType : uint32_t {
     F32 = 0,
     F16 = 1,
-    Q8_0 = 8,
     BF16 = 30,
 };
 
@@ -44,7 +43,6 @@ public:
     bool add_tensor_f32(const std::string& name, const std::vector<int64_t>& ne, const float* values);
     bool add_tensor_f16(const std::string& name, const std::vector<int64_t>& ne, const float* values);
     bool add_tensor_bf16(const std::string& name, const std::vector<int64_t>& ne, const float* values);
-    bool add_tensor_q8_0(const std::string& name, const std::vector<int64_t>& ne, const float* values);
 
     /// The serialized GGUF v3 file, or empty if any add failed (see `error()`).
     std::vector<uint8_t> build() const;
