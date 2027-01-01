@@ -48,23 +48,22 @@ void MOENGINE_MXFP4_ACT_EXPORT(mxfp4_act_rows)(const uint8_t* w_base, size_t w_r
                                                int r0, int nr) {
     if (nr <= 0 || nt <= 0 || n_in <= 0) return;
     const int nb = n_in / 32;
-    const __m128i mask0f = _mm_set1_epi8(0x0F);
-    const __m128i lut_w = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
-    const __m128i lut_abs = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, 1, 2, 3, 4, 6, 8, 12);
+    const __m256i mask0f256 = _mm256_set1_epi8(0x0F);
+    const __m128i lut_abs128 = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, 1, 2, 3, 4, 6, 8, 12);
+    const __m256i lut_abs256 = _mm256_broadcastsi128_si256(lut_abs128);
 #if MOENGINE_MXFP4_ACT_VNNI
     const __m256i zero256 = _mm256_setzero_si256();
 #else
     const __m256i ones = _mm256_set1_epi16(1);
 #endif
 
+    // Single-shuffle 256-bit E2M1 decode: bit 3 of each nibble is the sign bit (nib << 4 puts it in bit 7 for
+    // _mm256_sign_epi8; for nib == 0 or 8, w_abs == 0 so the product is identically 0). Cuts Port-5 shuffles 3x.
     auto decode_w_pair = [&](const uint8_t* wb, __m256i& w_sgn, __m256i& w_abs) {
         const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wb + 1));
-        const __m128i lo_n = _mm_and_si128(bytes, mask0f);
-        const __m128i hi_n = _mm_and_si128(_mm_srli_epi16(bytes, 4), mask0f);
-        w_sgn = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_shuffle_epi8(lut_w, lo_n)),
-                                        _mm_shuffle_epi8(lut_w, hi_n), 1);
-        w_abs = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_shuffle_epi8(lut_abs, lo_n)),
-                                        _mm_shuffle_epi8(lut_abs, hi_n), 1);
+        const __m256i nib = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(bytes, 4), bytes), mask0f256);
+        w_abs = _mm256_shuffle_epi8(lut_abs256, nib);
+        w_sgn = _mm256_slli_epi16(nib, 4);
     };
 
     auto dot_block_i32 = [&](const uint8_t* wb, __m256i xv) -> __m256i {

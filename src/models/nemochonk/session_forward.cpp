@@ -1239,26 +1239,29 @@ model::Result NemochonkSession::run_decode_doorbell(const int32_t* tokens, int T
         if (!doorbell_host_wait_seq(h_doorbell_, lay, win_seq, cu, "decode", l, seq_val, derr)) {
             return {model::Status::Error, derr};
         }
-        record_doorbell_hits(l, lay);
         int miss_ng = static_cast<int>(seq_val & 0xffu);
         if (miss_ng > 0) {
             CpuExpertGroup groups[kernels::kDoorbellMaxPairs];
             int miss_pairs = lay->miss_offsets[miss_ng];
             for (int g = 0; g < miss_ng; ++g) {
-                int eid = lay->miss_eids[g];
-                groups[g] = {eid, lay->miss_offsets[g], lay->miss_offsets[g + 1]};
-                record_doorbell_miss(l, eid);
+                groups[g] = {lay->miss_eids[g], lay->miss_offsets[g], lay->miss_offsets[g + 1]};
             }
-            model_.expert_cache().misses += static_cast<uint64_t>(miss_pairs);
-            model_.expert_cache().hits += static_cast<uint64_t>(n_pairs - miss_pairs);
-
             const uint8_t* layer_base = model_.host_expert_arena() + static_cast<uint64_t>(l) * layer_bytes;
             cpu_pool_->start(layer_base, blob_bytes, w1_bytes, m.squared_relu_clamp, lay->latent_in, T, groups,
                              miss_ng, lay->miss_tokens, lay->miss_weights, lay->miss_slots,
                              m.num_experts_per_tok, lay->latent_cpu_slots, false);
             cpu_pool_->wait_only();
             doorbell_host_done_store(lay, win_seq);
+
+            // Bookkeeping runs strictly OFF the GPU critical path (after doorbell_host_done_store unblocks GPU).
+            record_doorbell_hits(l, lay);
+            for (int g = 0; g < miss_ng; ++g) {
+                record_doorbell_miss(l, groups[g].expert_id);
+            }
+            model_.expert_cache().misses += static_cast<uint64_t>(miss_pairs);
+            model_.expert_cache().hits += static_cast<uint64_t>(n_pairs - miss_pairs);
         } else {
+            record_doorbell_hits(l, lay);
             model_.expert_cache().hits += static_cast<uint64_t>(n_pairs);
         }
     }

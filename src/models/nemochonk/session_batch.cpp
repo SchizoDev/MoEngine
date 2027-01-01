@@ -526,26 +526,29 @@ bool NemochonkSession::batch_forward(const model::BatchView& v, std::string& err
                 if (cudaStreamSynchronize(cu) != cudaSuccess) (void) cudaGetLastError();
                 return false;
             }
-            record_doorbell_hits(l, lay);
             int miss_ng = static_cast<int>(seq_val & 0xffu);
             if (miss_ng > 0) {
                 CpuExpertGroup groups[kernels::kDoorbellMaxPairs];
                 int miss_pairs = lay->miss_offsets[miss_ng];
                 for (int g_idx = 0; g_idx < miss_ng; ++g_idx) {
-                    int eid = lay->miss_eids[g_idx];
-                    groups[g_idx] = {eid, lay->miss_offsets[g_idx], lay->miss_offsets[g_idx + 1]};
-                    record_doorbell_miss(l, eid);
+                    groups[g_idx] = {lay->miss_eids[g_idx], lay->miss_offsets[g_idx], lay->miss_offsets[g_idx + 1]};
                 }
-                model_.expert_cache().misses += static_cast<uint64_t>(miss_pairs);
-                model_.expert_cache().hits += static_cast<uint64_t>(n_pairs - miss_pairs);
-
                 const uint8_t* layer_base = model_.host_expert_arena() + static_cast<uint64_t>(l) * layer_bytes;
                 cpu_pool_->start(layer_base, blob_bytes, w1_bytes, m.squared_relu_clamp, lay->latent_in, R, groups,
                                  miss_ng, lay->miss_tokens, lay->miss_weights, lay->miss_slots,
                                  m.num_experts_per_tok, lay->latent_cpu_slots, false);
                 cpu_pool_->wait_only();
                 doorbell_host_done_store(lay, win_seq);
+
+                // Bookkeeping runs strictly OFF the GPU critical path (after doorbell_host_done_store unblocks GPU).
+                record_doorbell_hits(l, lay);
+                for (int g_idx = 0; g_idx < miss_ng; ++g_idx) {
+                    record_doorbell_miss(l, groups[g_idx].expert_id);
+                }
+                model_.expert_cache().misses += static_cast<uint64_t>(miss_pairs);
+                model_.expert_cache().hits += static_cast<uint64_t>(n_pairs - miss_pairs);
             } else {
+                record_doorbell_hits(l, lay);
                 model_.expert_cache().hits += static_cast<uint64_t>(n_pairs);
             }
         }
