@@ -180,6 +180,7 @@ struct InklingMoeScratch {
             cudaError_t ce = cudaMalloc(&ptr, bytes);
             if (ce != cudaSuccess) {
                 err = std::string("inkling2: cudaMalloc(") + what + ") failed: " + cudaGetErrorString(ce);
+                (void) cudaGetLastError();
                 return false;
             }
             return true;
@@ -189,6 +190,7 @@ struct InklingMoeScratch {
             cudaError_t ce = cudaHostAlloc(&ptr, bytes, cudaHostAllocDefault);
             if (ce != cudaSuccess) {
                 err = std::string("inkling2: cudaHostAlloc(") + what + ") failed: " + cudaGetErrorString(ce);
+                (void) cudaGetLastError();
                 return false;
             }
             return true;

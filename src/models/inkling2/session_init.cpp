@@ -208,6 +208,7 @@ bool InklingSession::alloc_shared_scratch(int T) {
     const size_t total = align_up(cur);
     if (cudaMalloc(&d_scratch_, total) != cudaSuccess) {
         d_scratch_ = nullptr;
+        (void) cudaGetLastError();   // clear the failed-allocation error before caller retries after shedding
         return false;
     }
     d_scratch_bytes_ = total;
