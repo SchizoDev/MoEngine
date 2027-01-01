@@ -305,16 +305,18 @@ int bs_supports_weight_repack(TransformPluginCtx raw, const WeightRepackQuery* q
     if (std::strcmp(query->arch, "nemochonk") != 0) return 0;
     if (query->src_fmt != static_cast<uint32_t>(ENGINE_FMT_BF16)) return 0;
     if (query->rows <= 0 || query->cols <= 0 || (query->rows % 128) != 0 || (query->cols % 128) != 0) return 0;
-    // Match upstream Mistral-5-Nano-Preview-MXFP4.basalt: repack DeltaProduct projections & untied output head
-    // to MXFP8 (block-32 UE8M0 power-of-two scales, one rounding from BF16), keeping routers, latent projections,
-    // decay/beta, indexer keys, embeddings, and vision tower in BF16.
+    // Match upstream Mistral-5-Nano-Preview-MXFP4.basalt: repack DeltaProduct projections, MoE latent
+    // down/up projections, & untied output head to MXFP8 (block-32 UE8M0 power-of-two scales, one
+    // rounding from BF16), keeping routers, decay/beta, indexer keys, embeddings, and vision in BF16.
     const char* tn = query->tensor_name;
     const bool match = std::strcmp(tn, "output.weight") == 0 ||
                        ends_with(tn, "attention.wq.weight") ||
                        ends_with(tn, "attention.wk.weight") ||
                        ends_with(tn, "attention.wv.weight") ||
                        ends_with(tn, "attention.wo_gate.weight") ||
-                       ends_with(tn, "attention.wo.weight");
+                       ends_with(tn, "attention.wo.weight") ||
+                       ends_with(tn, "routed_expert_down_proj.weight") ||
+                       ends_with(tn, "routed_expert_up_proj.weight");
     if (!match) return 0;
     if (out_dst_fmt) *out_dst_fmt = static_cast<uint32_t>(ENGINE_FMT_MXFP8);
     if (out_dst_bytes) {

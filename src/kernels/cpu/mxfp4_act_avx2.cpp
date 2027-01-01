@@ -62,53 +62,148 @@ void mxfp4_w2_colmajor_sparse_avx2(const uint8_t* w2_base, int n_in, int tile0, 
     const size_t col_bytes = static_cast<size_t>(n_in >> 1);
     const size_t tile_bytes = static_cast<size_t>(n_in) * 17;
 
+    // L1-resident tile accumulators for up to 4 tokens at a time (4 * 768 * 4 = 12 KiB).
+    constexpr int kMaxAccIn = 1024;
+    alignas(32) float tile_acc[4][kMaxAccIn];
+    const bool use_l1 = (n_in <= kMaxAccIn);
+
     int nz_cols[32];
-    for (int t = 0; t < nt; ++t) {
-        const float* ht = h_ptrs[t];
-        float* ot = out_ptrs[t];
+    for (int t_base = 0; t_base < nt; t_base += 4) {
+        const int cur_nt = (nt - t_base < 4) ? (nt - t_base) : 4;
         for (int ti = 0; ti < n_tiles; ++ti) {
-            const float* h32 = ht + static_cast<size_t>(ti) * 32;
+            const float* h32[4];
+            for (int u = 0; u < cur_nt; ++u) {
+                h32[u] = h_ptrs[t_base + u] + static_cast<size_t>(ti) * 32;
+            }
             int n_nz = 0;
             for (int c = 0; c < 32; ++c) {
-                if (h32[c] > 0.0f) nz_cols[n_nz++] = c;
+                bool any = false;
+                for (int u = 0; u < cur_nt; ++u) {
+                    if (h32[u][c] > 0.0f) { any = true; break; }
+                }
+                if (any) nz_cols[n_nz++] = c;
             }
             if (n_nz == 0) continue;
+
             const uint8_t* tile = w2_base + static_cast<size_t>(tile0 + ti) * tile_bytes;
             const uint8_t* tile_cols = tile + n_in;
-            for (int r = 0; r < n_in; r += 32) {
-                const __m256 s0 = _mm256_set_ps(kHalf.v[tile[r + 7]], kHalf.v[tile[r + 6]], kHalf.v[tile[r + 5]],
-                                                kHalf.v[tile[r + 4]], kHalf.v[tile[r + 3]], kHalf.v[tile[r + 2]],
-                                                kHalf.v[tile[r + 1]], kHalf.v[tile[r + 0]]);
-                const __m256 s1 = _mm256_set_ps(kHalf.v[tile[r + 15]], kHalf.v[tile[r + 14]], kHalf.v[tile[r + 13]],
-                                                kHalf.v[tile[r + 12]], kHalf.v[tile[r + 11]], kHalf.v[tile[r + 10]],
-                                                kHalf.v[tile[r + 9]], kHalf.v[tile[r + 8]]);
-                const __m256 s2 = _mm256_set_ps(kHalf.v[tile[r + 23]], kHalf.v[tile[r + 22]], kHalf.v[tile[r + 21]],
-                                                kHalf.v[tile[r + 20]], kHalf.v[tile[r + 19]], kHalf.v[tile[r + 18]],
-                                                kHalf.v[tile[r + 17]], kHalf.v[tile[r + 16]]);
-                const __m256 s3 = _mm256_set_ps(kHalf.v[tile[r + 31]], kHalf.v[tile[r + 30]], kHalf.v[tile[r + 29]],
-                                                kHalf.v[tile[r + 28]], kHalf.v[tile[r + 27]], kHalf.v[tile[r + 26]],
-                                                kHalf.v[tile[r + 25]], kHalf.v[tile[r + 24]]);
-                __m256 t0 = _mm256_setzero_ps();
-                __m256 t1 = _mm256_setzero_ps();
-                __m256 t2 = _mm256_setzero_ps();
-                __m256 t3 = _mm256_setzero_ps();
-                const size_t r_off = static_cast<size_t>(r >> 1);
+
+            if (use_l1) {
+                for (int u = 0; u < cur_nt; ++u) {
+                    std::memset(tile_acc[u], 0, static_cast<size_t>(n_in) * sizeof(float));
+                }
+                // Stream each active column linearly (384B contiguous) ONCE across all cur_nt tokens!
                 for (int k = 0; k < n_nz; ++k) {
                     const int c = nz_cols[k];
-                    const __m256 vh = _mm256_set1_ps(h32[c]);
-                    const __m128i bytes =
-                        _mm_loadu_si128(reinterpret_cast<const __m128i*>(tile_cols + static_cast<size_t>(c) * col_bytes + r_off));
-                    const __m128i lo_v = _mm_shuffle_epi8(lut_w, _mm_and_si128(bytes, mask0f));
-                    const __m128i hi_v = _mm_shuffle_epi8(lut_w, _mm_and_si128(_mm_srli_epi16(bytes, 4), mask0f));
-                    t0 = _mm256_fmadd_ps(vh, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo_v)), t0);
-                    t1 = _mm256_fmadd_ps(vh, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo_v, 8))), t1);
-                    t2 = _mm256_fmadd_ps(vh, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi_v)), t2);
-                    t3 = _mm256_fmadd_ps(vh, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi_v, 8))), t3);
+                    const uint8_t* col_ptr = tile_cols + static_cast<size_t>(c) * col_bytes;
+                    if (cur_nt == 1) {
+                        const __m256 vh = _mm256_set1_ps(h32[0][c]);
+                        float* acc = tile_acc[0];
+                        for (int r = 0; r < n_in; r += 32) {
+                            const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(col_ptr + (r >> 1)));
+                            const __m128i lo_v = _mm_shuffle_epi8(lut_w, _mm_and_si128(bytes, mask0f));
+                            const __m128i hi_v = _mm_shuffle_epi8(lut_w, _mm_and_si128(_mm_srli_epi16(bytes, 4), mask0f));
+                            const __m256 w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo_v));
+                            const __m256 w1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo_v, 8)));
+                            const __m256 w2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi_v));
+                            const __m256 w3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi_v, 8)));
+                            _mm256_store_ps(acc + r + 0, _mm256_fmadd_ps(vh, w0, _mm256_load_ps(acc + r + 0)));
+                            _mm256_store_ps(acc + r + 8, _mm256_fmadd_ps(vh, w1, _mm256_load_ps(acc + r + 8)));
+                            _mm256_store_ps(acc + r + 16, _mm256_fmadd_ps(vh, w2, _mm256_load_ps(acc + r + 16)));
+                            _mm256_store_ps(acc + r + 24, _mm256_fmadd_ps(vh, w3, _mm256_load_ps(acc + r + 24)));
+                        }
+                    } else {
+                        int active_u[4];
+                        __m256 vh[4];
+                        int n_act = 0;
+                        for (int u = 0; u < cur_nt; ++u) {
+                            const float hv = h32[u][c];
+                            if (hv > 0.0f) {
+                                active_u[n_act] = u;
+                                vh[n_act] = _mm256_set1_ps(hv);
+                                ++n_act;
+                            }
+                        }
+                        for (int r = 0; r < n_in; r += 32) {
+                            const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(col_ptr + (r >> 1)));
+                            const __m128i lo_v = _mm_shuffle_epi8(lut_w, _mm_and_si128(bytes, mask0f));
+                            const __m128i hi_v = _mm_shuffle_epi8(lut_w, _mm_and_si128(_mm_srli_epi16(bytes, 4), mask0f));
+                            const __m256 w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo_v));
+                            const __m256 w1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo_v, 8)));
+                            const __m256 w2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi_v));
+                            const __m256 w3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi_v, 8)));
+                            for (int a = 0; a < n_act; ++a) {
+                                float* acc = tile_acc[active_u[a]];
+                                const __m256 h = vh[a];
+                                _mm256_store_ps(acc + r + 0, _mm256_fmadd_ps(h, w0, _mm256_load_ps(acc + r + 0)));
+                                _mm256_store_ps(acc + r + 8, _mm256_fmadd_ps(h, w1, _mm256_load_ps(acc + r + 8)));
+                                _mm256_store_ps(acc + r + 16, _mm256_fmadd_ps(h, w2, _mm256_load_ps(acc + r + 16)));
+                                _mm256_store_ps(acc + r + 24, _mm256_fmadd_ps(h, w3, _mm256_load_ps(acc + r + 24)));
+                            }
+                        }
+                    }
                 }
-                _mm256_storeu_ps(ot + r + 0, _mm256_fmadd_ps(s0, t0, _mm256_loadu_ps(ot + r + 0)));
-                _mm256_storeu_ps(ot + r + 8, _mm256_fmadd_ps(s1, t1, _mm256_loadu_ps(ot + r + 8)));
-                _mm256_storeu_ps(ot + r + 16, _mm256_fmadd_ps(s2, t2, _mm256_loadu_ps(ot + r + 16)));
-                _mm256_storeu_ps(ot + r + 24, _mm256_fmadd_ps(s3, t3, _mm256_loadu_ps(ot + r + 24)));
+                // Apply tile scales ONCE across all cur_nt tokens.
+                for (int r = 0; r < n_in; r += 32) {
+                    const __m256 s0 = _mm256_set_ps(kHalf.v[tile[r + 7]], kHalf.v[tile[r + 6]], kHalf.v[tile[r + 5]],
+                                                    kHalf.v[tile[r + 4]], kHalf.v[tile[r + 3]], kHalf.v[tile[r + 2]],
+                                                    kHalf.v[tile[r + 1]], kHalf.v[tile[r + 0]]);
+                    const __m256 s1 = _mm256_set_ps(kHalf.v[tile[r + 15]], kHalf.v[tile[r + 14]], kHalf.v[tile[r + 13]],
+                                                    kHalf.v[tile[r + 12]], kHalf.v[tile[r + 11]], kHalf.v[tile[r + 10]],
+                                                    kHalf.v[tile[r + 9]], kHalf.v[tile[r + 8]]);
+                    const __m256 s2 = _mm256_set_ps(kHalf.v[tile[r + 23]], kHalf.v[tile[r + 22]], kHalf.v[tile[r + 21]],
+                                                    kHalf.v[tile[r + 20]], kHalf.v[tile[r + 19]], kHalf.v[tile[r + 18]],
+                                                    kHalf.v[tile[r + 17]], kHalf.v[tile[r + 16]]);
+                    const __m256 s3 = _mm256_set_ps(kHalf.v[tile[r + 31]], kHalf.v[tile[r + 30]], kHalf.v[tile[r + 29]],
+                                                    kHalf.v[tile[r + 28]], kHalf.v[tile[r + 27]], kHalf.v[tile[r + 26]],
+                                                    kHalf.v[tile[r + 25]], kHalf.v[tile[r + 24]]);
+                    for (int u = 0; u < cur_nt; ++u) {
+                        float* ot = out_ptrs[t_base + u];
+                        const float* acc = tile_acc[u];
+                        _mm256_storeu_ps(ot + r + 0, _mm256_fmadd_ps(s0, _mm256_load_ps(acc + r + 0), _mm256_loadu_ps(ot + r + 0)));
+                        _mm256_storeu_ps(ot + r + 8, _mm256_fmadd_ps(s1, _mm256_load_ps(acc + r + 8), _mm256_loadu_ps(ot + r + 8)));
+                        _mm256_storeu_ps(ot + r + 16, _mm256_fmadd_ps(s2, _mm256_load_ps(acc + r + 16), _mm256_loadu_ps(ot + r + 16)));
+                        _mm256_storeu_ps(ot + r + 24, _mm256_fmadd_ps(s3, _mm256_load_ps(acc + r + 24), _mm256_loadu_ps(ot + r + 24)));
+                    }
+                }
+            } else {
+                for (int u = 0; u < cur_nt; ++u) {
+                    float* ot = out_ptrs[t_base + u];
+                    for (int r = 0; r < n_in; r += 32) {
+                        const __m256 s0 = _mm256_set_ps(kHalf.v[tile[r + 7]], kHalf.v[tile[r + 6]], kHalf.v[tile[r + 5]],
+                                                        kHalf.v[tile[r + 4]], kHalf.v[tile[r + 3]], kHalf.v[tile[r + 2]],
+                                                        kHalf.v[tile[r + 1]], kHalf.v[tile[r + 0]]);
+                        const __m256 s1 = _mm256_set_ps(kHalf.v[tile[r + 15]], kHalf.v[tile[r + 14]], kHalf.v[tile[r + 13]],
+                                                        kHalf.v[tile[r + 12]], kHalf.v[tile[r + 11]], kHalf.v[tile[r + 10]],
+                                                        kHalf.v[tile[r + 9]], kHalf.v[tile[r + 8]]);
+                        const __m256 s2 = _mm256_set_ps(kHalf.v[tile[r + 23]], kHalf.v[tile[r + 22]], kHalf.v[tile[r + 21]],
+                                                        kHalf.v[tile[r + 20]], kHalf.v[tile[r + 19]], kHalf.v[tile[r + 18]],
+                                                        kHalf.v[tile[r + 17]], kHalf.v[tile[r + 16]]);
+                        const __m256 s3 = _mm256_set_ps(kHalf.v[tile[r + 31]], kHalf.v[tile[r + 30]], kHalf.v[tile[r + 29]],
+                                                        kHalf.v[tile[r + 28]], kHalf.v[tile[r + 27]], kHalf.v[tile[r + 26]],
+                                                        kHalf.v[tile[r + 25]], kHalf.v[tile[r + 24]]);
+                        __m256 t0 = _mm256_setzero_ps(), t1 = _mm256_setzero_ps(), t2 = _mm256_setzero_ps(), t3 = _mm256_setzero_ps();
+                        const size_t r_off = static_cast<size_t>(r >> 1);
+                        for (int k = 0; k < n_nz; ++k) {
+                            const int c = nz_cols[k];
+                            const float hv = h32[u][c];
+                            if (hv <= 0.0f) continue;
+                            const __m256 vh = _mm256_set1_ps(hv);
+                            const __m128i bytes =
+                                _mm_loadu_si128(reinterpret_cast<const __m128i*>(tile_cols + static_cast<size_t>(c) * col_bytes + r_off));
+                            const __m128i lo_v = _mm_shuffle_epi8(lut_w, _mm_and_si128(bytes, mask0f));
+                            const __m128i hi_v = _mm_shuffle_epi8(lut_w, _mm_and_si128(_mm_srli_epi16(bytes, 4), mask0f));
+                            t0 = _mm256_fmadd_ps(vh, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo_v)), t0);
+                            t1 = _mm256_fmadd_ps(vh, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo_v, 8))), t1);
+                            t2 = _mm256_fmadd_ps(vh, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi_v)), t2);
+                            t3 = _mm256_fmadd_ps(vh, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi_v, 8))), t3);
+                        }
+                        _mm256_storeu_ps(ot + r + 0, _mm256_fmadd_ps(s0, t0, _mm256_loadu_ps(ot + r + 0)));
+                        _mm256_storeu_ps(ot + r + 8, _mm256_fmadd_ps(s1, t1, _mm256_loadu_ps(ot + r + 8)));
+                        _mm256_storeu_ps(ot + r + 16, _mm256_fmadd_ps(s2, t2, _mm256_loadu_ps(ot + r + 16)));
+                        _mm256_storeu_ps(ot + r + 24, _mm256_fmadd_ps(s3, t3, _mm256_loadu_ps(ot + r + 24)));
+                    }
+                }
             }
         }
     }
