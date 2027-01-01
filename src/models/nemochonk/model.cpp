@@ -1209,13 +1209,15 @@ model::Result NemochonkModel::attach(const model::LoadRequest& req,
                             (long long) kv_budget_plan_.resolved_tokens, kv_budget_plan_.binding_constraint);
     }
 
-    // Use hybrid P-core-first worker selection on hybrid CPUs (or --pool-workers / --pool-affinity override).
-    pool_affinity_ = req.pool_affinity_given ? req.pool_affinity : moengine::kernels::cpu::PoolAffinity::Auto;
-    pool_workers_ =
-        moengine::kernels::cpu::start_pool_workers(req.pool_workers, req.pool_affinity_given, pool_affinity_);
+    // NemoChonk's row-sliced CPU expert pool scales with every physical core (E-cores included): ABBA sweeps
+    // measured 23 workers (all physical cores less the host's) ahead of hybrid 15 on c4/c8 (+28 tok/s at c8),
+    // so default to hw - 1 with PoolAffinity::All while honoring explicit --pool-workers / --pool-affinity.
+    const int hw = static_cast<int>(std::thread::hardware_concurrency());
+    pool_affinity_ = req.pool_affinity_given ? req.pool_affinity : moengine::kernels::cpu::PoolAffinity::All;
+    pool_workers_ = req.pool_workers > 0 ? req.pool_workers : std::max(1, hw > 1 ? hw - 1 : 1);
     if (pool_workers_ < 1) pool_workers_ = 1;
     moengine::log::info("moengine nemochonk", "CPU expert pool: %d workers%s", pool_workers_,
-                        req.pool_workers > 0 ? " (--pool-workers)" : " (auto hybrid)");
+                        req.pool_workers > 0 ? " (--pool-workers)" : " (auto all-cores)");
 
     // Build the MTP draft head's 2-bit screen now that the head rows have landed on the card.
     if (head_screen_) {
