@@ -20,12 +20,13 @@ namespace {
 using moengine::plugins::basalt_speed::KvPackMode;
 
 struct BasaltSpeedCtx {
-    float route_prior_lambda = 1.5f;     // (0, 16]; 0 disables route_prior
+    // Pillar 3 & Pillar 6: every lossy optimization defaults OFF and must be opted into explicitly via JSON config.
+    float route_prior_lambda = 0.0f;     // (0, 16]; 0 disables route_prior
     int32_t route_tail_skip_rank = 0;    // 1..top_k-1; 0 disables tail skip
-    float relaxed_drafting_p = 0.5f;     // (0, 1]; 0 disables relaxed drafting
-    bool prefill_override = true;        // Priority 3: Glimmer 1.5 / Inkling 2 compute-bound prefill (T > 16)
+    float relaxed_drafting_p = 0.0f;     // (0, 1]; 0 disables relaxed drafting
+    bool prefill_override = false;       // Priority 3: Glimmer 1.5 / Inkling 2 compute-bound prefill (T > 16)
     bool dense_mxfp8 = false;            // Priority 5: load-time BF16 -> MXFP8 repack for unscaled dense & head weights
-    KvPackMode kv_mode = KvPackMode::K8V5;
+    KvPackMode kv_mode = KvPackMode::None;
     uint64_t epoch = 1;
 };
 
@@ -159,17 +160,21 @@ int bs_create(const char* config_json, TransformPluginCtx* out_ctx, char* err, s
         ctx->relaxed_drafting_p = static_cast<float>(dv);
     }
     bool bv = false;
+    if (extract_json_bool(js, "prefill_override", bv)) {
+        ctx->prefill_override = bv;
+    }
     if (extract_json_bool(js, "dense_mxfp8", bv)) {
         ctx->dense_mxfp8 = bv;
     }
     std::string kv_s;
     if (extract_json_string(js, "kv_mode", kv_s)) {
-        if (kv_s == "k8v5") ctx->kv_mode = KvPackMode::K8V5;
+        if (kv_s == "none") ctx->kv_mode = KvPackMode::None;
+        else if (kv_s == "k8v5") ctx->kv_mode = KvPackMode::K8V5;
         else if (kv_s == "k8v4") ctx->kv_mode = KvPackMode::K8V4;
         else if (kv_s == "nvfp4") ctx->kv_mode = KvPackMode::NvFp4Hadamard;
         else {
             delete ctx;
-            write_err(err, err_len, "basalt_speed: kv_mode must be k8v5, k8v4, or nvfp4");
+            write_err(err, err_len, "basalt_speed: kv_mode must be none, k8v5, k8v4, or nvfp4");
             return -1;
         }
     }
@@ -196,9 +201,10 @@ uint64_t bs_state_epoch(TransformPluginCtx raw) {
 
 size_t bs_kv_row_bytes(TransformPluginCtx raw, int32_t head_dim) {
     const auto* ctx = static_cast<const BasaltSpeedCtx*>(raw);
+    if (!ctx || ctx->kv_mode == KvPackMode::None) return 0;
     if (head_dim <= 0 || (head_dim % 16) != 0) return 0;
     const size_t n_groups = static_cast<size_t>(head_dim / 16);
-    if (ctx && ctx->kv_mode == KvPackMode::NvFp4Hadamard) {
+    if (ctx->kv_mode == KvPackMode::NvFp4Hadamard) {
         return n_groups * 10u;  // 2B BF16 scale + 8B packed FP4
     }
     return n_groups * 18u;  // 2B BF16 scale + 16B quantized values
@@ -208,7 +214,7 @@ int bs_kv_pack(TransformPluginCtx raw, const void* src_bf16, void* dst_packed,
                int32_t n_rows, int32_t head_dim, void* /*workspace*/, size_t /*workspace_sz*/,
                cudaStream_t stream) {
     const auto* ctx = static_cast<const BasaltSpeedCtx*>(raw);
-    if (!ctx) return -1;
+    if (!ctx || ctx->kv_mode == KvPackMode::None) return -1;
 #if defined(MOENGINE_BASALT_SPEED_HAS_CUDA)
     return moengine::plugins::basalt_speed::launch_kv_pack(src_bf16, dst_packed, n_rows, head_dim, ctx->kv_mode, stream);
 #else
@@ -221,7 +227,7 @@ int bs_kv_unpack(TransformPluginCtx raw, const void* src_packed, void* dst_bf16,
                  int32_t n_rows, int32_t head_dim, void* /*workspace*/, size_t /*workspace_sz*/,
                  cudaStream_t stream) {
     const auto* ctx = static_cast<const BasaltSpeedCtx*>(raw);
-    if (!ctx) return -1;
+    if (!ctx || ctx->kv_mode == KvPackMode::None) return -1;
 #if defined(MOENGINE_BASALT_SPEED_HAS_CUDA)
     return moengine::plugins::basalt_speed::launch_kv_unpack(src_packed, dst_bf16, n_rows, head_dim, ctx->kv_mode, stream);
 #else

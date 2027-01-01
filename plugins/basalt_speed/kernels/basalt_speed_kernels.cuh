@@ -13,6 +13,7 @@ enum class KvPackMode : uint32_t {
     K8V5 = 0,
     K8V4 = 1,
     NvFp4Hadamard = 2,
+    None = 3,
 };
 
 int launch_moe_route_prior(const MoERouteViewDev& view, float lambda, cudaStream_t stream);

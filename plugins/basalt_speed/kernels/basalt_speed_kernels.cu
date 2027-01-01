@@ -287,7 +287,8 @@ int launch_prefill_linear_override(const LinearOverrideDesc& desc, void* /*works
 
 int launch_kv_pack(const void* src_bf16, void* dst_packed, int32_t n_rows, int32_t head_dim, KvPackMode mode,
                    cudaStream_t stream) {
-    if (src_bf16 == nullptr || dst_packed == nullptr || n_rows <= 0 || head_dim <= 0 || (head_dim % 16) != 0) {
+    if (mode == KvPackMode::None || src_bf16 == nullptr || dst_packed == nullptr || n_rows <= 0 || head_dim <= 0 ||
+        (head_dim % 16) != 0) {
         return -1;
     }
     const int32_t n_groups = head_dim / 16;
@@ -299,7 +300,8 @@ int launch_kv_pack(const void* src_bf16, void* dst_packed, int32_t n_rows, int32
 
 int launch_kv_unpack(const void* src_packed, void* dst_bf16, int32_t n_rows, int32_t head_dim, KvPackMode mode,
                      cudaStream_t stream) {
-    if (src_packed == nullptr || dst_bf16 == nullptr || n_rows <= 0 || head_dim <= 0 || (head_dim % 16) != 0) {
+    if (mode == KvPackMode::None || src_packed == nullptr || dst_bf16 == nullptr || n_rows <= 0 || head_dim <= 0 ||
+        (head_dim % 16) != 0) {
         return -1;
     }
     const int32_t n_groups = head_dim / 16;

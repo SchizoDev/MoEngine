@@ -29,9 +29,36 @@ int main() {
     check(std::strcmp(vt->name, "basalt_speed") == 0, "name == basalt_speed");
     check(vt->effect_summary != nullptr && vt->effect_summary[0] != '\0', "non-empty effect_summary");
 
-    TransformPluginCtx ctx = nullptr;
     char err[256] = {};
-    check(vt->create("{\"route_prior_lambda\": 2.5, \"route_tail_skip_rank\": 7, \"relaxed_drafting_p\": 0.5, \"kv_mode\": \"nvfp4\"}",
+
+    // Pillar 3 & Pillar 6: empty config must leave every lossy knob OFF by default.
+    TransformPluginCtx def_ctx = nullptr;
+    check(vt->create("{}", &def_ctx, err, sizeof(err)) == 0, "create with empty config");
+    check(def_ctx != nullptr, "def_ctx non-null");
+    check(vt->supports_linear(def_ctx, "muse_glimmer", "attn_prefill_qkv", ENGINE_FMT_NVFP4_BLK, 4096, 4096) == 0,
+          "prefill_override must default OFF for muse_glimmer");
+    check(vt->supports_linear(def_ctx, "inkling2", "prefill_mlp", ENGINE_FMT_NVFP4_PLANES, 4096, 4096) == 0,
+          "prefill_override must default OFF for inkling2");
+    check(vt->kv_row_bytes(def_ctx, 128) == 0u, "kv_mode must default to None (0 bytes)");
+    check(vt->kv_pack(def_ctx, nullptr, nullptr, 1, 128, nullptr, 0, nullptr) == -1,
+          "kv_pack must return -1 when kv_mode defaults to None");
+    check(vt->kv_unpack(def_ctx, nullptr, nullptr, 1, 128, nullptr, 0, nullptr) == -1,
+          "kv_unpack must return -1 when kv_mode defaults to None");
+    {
+        const float p_hi_def = 0.99f;
+        SpecVerifyHostDesc d_def{&p_hi_def, 42, 0.8f, SPEC_VERIFY_NONE};
+        check(vt->spec_verify_accept_host(def_ctx, &d_def) == 0, "relaxed_drafting_p must default OFF");
+    }
+    {
+        WeightRepackQuery q_def{"nemochonk", "output.weight", static_cast<uint32_t>(ENGINE_FMT_BF16), 256, 128};
+        check(vt->supports_weight_repack(def_ctx, &q_def, nullptr, nullptr, nullptr, nullptr) == 0,
+              "dense_mxfp8 must default OFF");
+    }
+    vt->destroy(def_ctx);
+
+    // Explicit opt-in config with all knobs enabled.
+    TransformPluginCtx ctx = nullptr;
+    check(vt->create("{\"route_prior_lambda\": 2.5, \"route_tail_skip_rank\": 7, \"relaxed_drafting_p\": 0.5, \"prefill_override\": true, \"kv_mode\": \"nvfp4\"}",
                      &ctx, err, sizeof(err)) == 0,
           "create with valid config");
     check(ctx != nullptr, "ctx non-null");
@@ -123,6 +150,19 @@ int main() {
     }
     check(max_err < 0.15f, "MXFP8 round-trip error within E4M3 quantization bound");
     vt->destroy(mx_ctx);
+
+    // Explicit prefill_override=false and kv_mode=none must be honored.
+    TransformPluginCtx off_ctx = nullptr;
+    check(vt->create("{\"prefill_override\": false, \"kv_mode\": \"none\"}", &off_ctx, err, sizeof(err)) == 0,
+          "create with prefill_override=false and kv_mode=none");
+    check(vt->supports_linear(off_ctx, "muse_glimmer", "attn_prefill_qkv", ENGINE_FMT_NVFP4_BLK, 4096, 4096) == 0,
+          "prefill_override=false disables muse_glimmer override");
+    check(vt->kv_row_bytes(off_ctx, 128) == 0u, "kv_mode=none disables KV pack");
+    check(vt->kv_pack(off_ctx, nullptr, nullptr, 1, 128, nullptr, 0, nullptr) == -1,
+          "kv_pack must return -1 when kv_mode=none");
+    check(vt->kv_unpack(off_ctx, nullptr, nullptr, 1, 128, nullptr, 0, nullptr) == -1,
+          "kv_unpack must return -1 when kv_mode=none");
+    vt->destroy(off_ctx);
 
     // Invalid config must fail fast.
     TransformPluginCtx bad = nullptr;

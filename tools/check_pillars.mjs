@@ -21,6 +21,7 @@ export const EXTRA_RULES = [
     id: "no-unconditional-fast-math-extended",
     severity: "BLOCK",
     filePattern: /^(?!tests\/|.*\/tests\/).*(\.(cu|cuh|inc|hpp|cpp)|CMakeLists\.txt|\.cmake)$/,
+    excludeFilePattern: /_test\.(cu|cuh|inc|hpp|cpp)$/,
     linePattern: /(--?use_fast_math|\b__(expf|logf|powf|sinf|cosf|fdividef)\s*\()/,
     reason: "Fast-math intrinsic or --use_fast_math violates Pillar 3 (Quality First) unless allowlisted in tools/fast_math.allow.",
   },
@@ -48,17 +49,19 @@ export const EXTRA_RULES = [
   {
     id: "no-library-exit-abort",
     severity: "BLOCK",
-    filePattern: /^src\/(?!.*(?:^|\/)(?:tests?|cli|program)(?:\/|_|\.)).*\.(cpp|hpp|cu|cuh)$/,
+    filePattern: /^(?:src|plugins)\/(?!.*(?:^|\/)(?:tests?|cli|program)(?:\/|_|\.)).*\.(cpp|hpp|cu|cuh)$/,
+    excludeFilePattern: /_test\.(cpp|hpp|cu|cuh)$/,
     linePattern: /\b(std::)?(exit|abort|quick_exit)\s*\(/,
-    reason: "Library code in src/ must return errors instead of calling exit/abort.",
+    reason: "Library code in src/ or plugins/ must return errors instead of calling exit/abort.",
   },
   {
     id: "no-kernel-device-sync",
     severity: "BLOCK",
-    filePattern: /^src\/(?:kernels|models\/[^/]+\/kernels)\/(?!.*(?:^|\/)tests?\/).*\.(cu|cuh|cpp|hpp)$/,
+    filePattern: /^(?:src\/(?:kernels|models\/[^/]+\/kernels)|plugins\/[^/]+\/kernels)\/(?!.*(?:^|\/)tests?\/).*\.(cu|cuh|cpp|hpp)$/,
+    excludeFilePattern: /_test\.(cu|cuh|cpp|hpp)$/,
     linePattern: /\bcudaDeviceSynchronize\s*\(/,
     allowLinePattern: /\/\/\s*sync-ok:/i,
-    reason: "cudaDeviceSynchronize() inside src/kernels/ or src/models/*/kernels/ stalls all streams and violates Pillar 7 (Hardware-Roofline Speed).",
+    reason: "cudaDeviceSynchronize() inside src/kernels/, src/models/*/kernels/, or plugins/*/kernels/ stalls all streams and violates Pillar 7 (Hardware-Roofline Speed).",
   },
   {
     id: "no-hotpath-device-sync",
@@ -71,7 +74,8 @@ export const EXTRA_RULES = [
   {
     id: "no-engine-env-knobs",
     severity: "BLOCK",
-    filePattern: /^(src|include)\/(?!.*(?:^|\/)tests?\/).*\.(cu|cuh|cpp|hpp|c|h)$/,
+    filePattern: /^(src|include|plugins)\/(?!.*(?:^|\/)tests?\/).*\.(cu|cuh|cpp|hpp|c|h)$/,
+    excludeFilePattern: /_test\.(cu|cuh|cpp|hpp|c|h)$/,
     linePattern: /\b(std::)?getenv\s*\(/,
     allowLinePattern: /"(CUDA_VISIBLE_DEVICES|CUDA_MODULE_LOADING|MOENGINE_API_KEY)"|\/\/\s*env-ok:/i,
     reason: "Environment-variable knobs in engine code violate CONTRIBUTING.md ('No environment-variable knobs'); expose a CLI/diagnostic flag (--diag-*) instead.",
@@ -103,14 +107,16 @@ export const EXTRA_RULES = [
   {
     id: "no-cub-device-radix-sort",
     severity: "BLOCK",
-    filePattern: /^(src|include)\/(?!.*(?:^|\/)tests?\/).*\.(cpp|hpp|cu|cuh)$/,
+    filePattern: /^(src|include|plugins)\/(?!.*(?:^|\/)tests?\/).*\.(cpp|hpp|cu|cuh)$/,
+    excludeFilePattern: /_test\.(cpp|hpp|cu|cuh)$/,
     linePattern: /cub::DeviceRadixSort|#\s*include\s*[<"]cub\/cub\.cuh[">]/,
     reason: "Do not use cub::DeviceRadixSort (triggers CUDA 13 invalid device ordinal crashes after VMM reclaim, PR #116); use sort-free kernels.",
   },
   {
     id: "no-inline-fast-math-ptx",
     severity: "WARN",
-    filePattern: /^(src|include)\/(?!.*(?:^|\/)(?:tests?|ggml)\/).*\.(cu|cuh|inc)$/,
+    filePattern: /^(src|include|plugins)\/(?!.*(?:^|\/)(?:tests?|ggml)\/).*\.(cu|cuh|inc)$/,
+    excludeFilePattern: /_test\.(cu|cuh|inc)$/,
     linePattern: /\b(ex2|rcp|div|lg2|sin|cos|sqrt|tanh)\.approx(\.ftz)?\b/,
     allowLinePattern: /\/\/\s*ptx-ok:/i,
     reason: "Inline fast-math PTX (*.approx.ftz) bypasses --use_fast_math removal (PR #86); use IEEE math or annotate '// ptx-ok: <reason>' with KLD proof.",
@@ -181,6 +187,7 @@ function walkProductionFiles(repoRoot) {
   walk("cmake");
   walk("tools");
   walk("serve");
+  walk("plugins");
   out.sort();
   return out;
 }
