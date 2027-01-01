@@ -2,6 +2,7 @@
 // Authored by Gemini (Antigravity); faithful to official vLLM Inkling2LoopModel.
 #include "models/inkling2/session_internal.hpp"
 #include "moengine/core/diag.hpp"
+#include "moengine/core/progress.hpp"
 
 namespace moengine::models::inkling2 {
 namespace {
@@ -284,9 +285,9 @@ void InklingSession::launch_forward_body(const std::vector<SegSpec>& segs, int t
             const int prev_len = static_cast<int>(std::min<int64_t>(pos0, m.sliding_window_size));
             if (prev_len > 0) {
                 kernels::copy_swa_ring(orig_swa_k, swa_ring_size_, d_prefill_swa_k_, visit_kv_cap,
-                                       pos0 - prev_len, prev_len, kv_dim, model_.fp8_kv(), stream_);
+                                       pos0 - prev_len, prev_len, kv_dim, model_.kv_format(), stream_);
                 kernels::copy_swa_ring(orig_swa_v, swa_ring_size_, d_prefill_swa_v_, visit_kv_cap,
-                                       pos0 - prev_len, prev_len, kv_dim, model_.fp8_kv(), stream_);
+                                       pos0 - prev_len, prev_len, kv_dim, model_.kv_format(), stream_);
             }
             sp.k_cache[0] = d_prefill_swa_k_;
             sp.v_cache[0] = d_prefill_swa_v_;
@@ -310,7 +311,7 @@ void InklingSession::launch_forward_body(const std::vector<SegSpec>& segs, int t
         pa.segs = sp;
         pa.kv_cap = visit_kv_cap;
         pa.is_local = lw.is_local;
-        pa.fp8_kv = model_.fp8_kv();
+        pa.kv_format = model_.kv_format();
         pa.H = n_heads;
         pa.H_kv = n_kv;
         pa.D = hd;
@@ -356,7 +357,7 @@ void InklingSession::launch_forward_body(const std::vector<SegSpec>& segs, int t
         ra.kv_cap = visit_kv_cap;
         ra.window_size = lw.is_local ? m.sliding_window_size : 0;
         ra.rel_extent = m.rel_extent;
-        ra.fp8_kv = model_.fp8_kv();
+        ra.kv_format = model_.kv_format();
         ra.H = n_heads;
         ra.H_kv = n_kv;
         ra.D = hd;
@@ -377,9 +378,9 @@ void InklingSession::launch_forward_body(const std::vector<SegSpec>& segs, int t
             const int64_t pos_end = segs[0].pos + total_T;
             const int keep = std::min(total_T, m.sliding_window_size);
             kernels::copy_swa_ring(d_prefill_swa_k_, visit_kv_cap, orig_swa_k, swa_ring_size_,
-                                   pos_end - keep, keep, kv_dim, model_.fp8_kv(), stream_);
+                                   pos_end - keep, keep, kv_dim, model_.kv_format(), stream_);
             kernels::copy_swa_ring(d_prefill_swa_v_, visit_kv_cap, orig_swa_v, swa_ring_size_,
-                                   pos_end - keep, keep, kv_dim, model_.fp8_kv(), stream_);
+                                   pos_end - keep, keep, kv_dim, model_.kv_format(), stream_);
         }
 
         // 2e. Output projection + post-attention SConv -> d_attn_out_bf16_.
@@ -462,8 +463,10 @@ model::Result InklingSession::run_forward(const std::vector<SegSpec>& segs, bool
     int max_splits_launch = 0;
     if (model::Result st = stage_forward_inputs(segs, total_T, max_splits_launch); !st.ok()) return st;
 
+    if (!model_.all_experts_resident() && !doorbell_) ensure_doorbell();
     const bool can_graph = !is_prefill && segs.size() == 1 && segs[0].session == this &&
-                           total_T <= kMaxBatchRows && model_.all_experts_resident() &&
+                           total_T <= kMaxBatchRows &&
+                           (model_.all_experts_resident() || doorbell_ != nullptr) &&
                            !moengine::core::diagnostics().profile;
 
     if (!can_graph) {
@@ -615,14 +618,72 @@ model::Result InklingSession::prefill_chunk(const model::PrefillRequest& r) {
     if (model::Result kv = ensure_kv_capacity(r.pos + r.n_tokens); !kv.ok()) return kv;
 
     // Chunk cleanly on host at up to kSubChunk (2048), falling back to 1024/512 if VRAM is tight at huge contexts.
+    // With spilled experts a short prompt is far cheaper through the decode windows (routing only the experts it
+    // touches and never staging the whole layer's spill): up to 128 tokens avoids the fixed multi-GiB staging cost.
+    if (r.tokens != nullptr && r.n_tokens <= 128 && !model_.all_experts_resident()) {
+        for (int off = 0; off < r.n_tokens; off += kMaxBatchRows) {
+            const int tn = std::min(kMaxBatchRows, r.n_tokens - off);
+            std::vector<SegSpec> segs = {SegSpec{this, r.tokens + off, tn, r.pos + off}};
+            model::Result res = run_forward(segs, /*compute_logits=*/false, 0, 0, /*is_prefill=*/false);
+            if (!res.ok()) return res;
+            if (model_.dspark_enabled()) {
+                dspark_commit_taps(0, tn, r.pos + off);
+                if (!cuda_err_.empty()) return {model::Status::Error, cuda_err_};
+            }
+        }
+        if (cudaStreamSynchronize(static_cast<cudaStream_t>(stream_)) != cudaSuccess)
+            return {model::Status::Error, "inkling2: prefill stream sync failed"};
+        return {};
+    }
     int step_chunk = std::min(kSubChunk, r.n_tokens);
     if (step_chunk > chunk_cap()) {
         while (step_chunk > kBaseScratch && !ensure_shared_scratch(step_chunk)) {
             step_chunk = std::max(kBaseScratch, step_chunk / 2);
         }
     }
+    if (!model_.all_experts_resident() && r.n_tokens > kMaxBatchRows) {
+        // Reserve VRAM for the per-layer spilled-expert stage arena.  At long contexts the full KV cache has
+        // already claimed most of VRAM; the prompt scratch is sized in proportion to the chunk, so shrink the
+        // chunk until the encoder scratch leaves room for a full layer's stage (the largest expert format).
+        const uint64_t max_blob = std::max(model_.nvfp4_blob_bytes(), model_.mxfp8_blob_bytes());
+        const uint64_t stage_reserve = static_cast<uint64_t>(model_.meta().n_routed_experts) * max_blob + (64ull << 20);
+        auto fits_stage = [&](int T) {
+            if (!ensure_shared_scratch(T)) return false;
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return true;
+            return free_b >= stage_reserve;
+        };
+        if (!fits_stage(step_chunk)) {
+            free_shared_scratch();
+            int lo = kBaseScratch, hi = step_chunk - 64, best = kBaseScratch;
+            while (lo <= hi) {
+                int mid = (lo + hi) / 2;
+                mid = (mid / 64) * 64;
+                if (mid < lo) mid = (lo + 63) / 64 * 64;
+                if (mid > hi) break;
+                if (fits_stage(mid)) {
+                    best = mid;
+                    lo = mid + 64;
+                } else {
+                    hi = mid - 64;
+                }
+                free_shared_scratch();
+            }
+            step_chunk = std::min(step_chunk, std::max(256, best));
+            if (!ensure_shared_scratch(step_chunk)) {
+                while (step_chunk > kBaseScratch && !ensure_shared_scratch(step_chunk)) {
+                    step_chunk = std::max(kBaseScratch, step_chunk / 2);
+                }
+            }
+            moengine::log::info("moengine inkling2",
+                                "prefill chunk %d tokens: reserves %.0f MiB VRAM for spilled-expert staging",
+                                step_chunk, (double) stage_reserve / 1048576.0);
+        }
+    }
     for (int off = 0; off < r.n_tokens; off += step_chunk) {
         const int tn = std::min(step_chunk, r.n_tokens - off);
+        moengine::core::progress_at("reading the prompt, from token", r.pos + off);
+        moengine::core::progress_beat();
         std::vector<SegSpec> segs = {SegSpec{this, r.tokens + off, tn, r.pos + off}};
         model::Result res = run_forward(segs, /*compute_logits=*/false, 0, 0, /*is_prefill=*/true);
         if (!res.ok()) return res;
@@ -630,10 +691,18 @@ model::Result InklingSession::prefill_chunk(const model::PrefillRequest& r) {
             dspark_commit_taps(0, tn, r.pos + off);
             if (!cuda_err_.empty()) return {model::Status::Error, cuda_err_};
         }
+        moengine::core::progress_beat();
     }
     // sync-ok: prefill chunk completion barrier before returning to serve loop
     if (cudaStreamSynchronize(static_cast<cudaStream_t>(stream_)) != cudaSuccess) {
         return {model::Status::Error, "inkling2: prefill stream sync failed"};
+    }
+    // The prompt's large scratch (and any per-layer staged expert arena) borrowed VRAM from the expert caches;
+    // release them and restore the cached experts so decode keeps its full resident set.
+    if (r.n_tokens > kMaxBatchRows && !shared_owner_) {
+        if (moe_) moe_->release();
+        free_shared_scratch();
+        model_.regrow_expert_caches();
     }
     return {};
 }
@@ -663,6 +732,8 @@ model::Result InklingSession::prefill_embeddings(const float* rows, int n_rows, 
     }
     for (int off = 0; off < n_rows; off += step_chunk) {
         const int tn = std::min(step_chunk, n_rows - off);
+        moengine::core::progress_at("reading the prompt, from token", pos + off);
+        moengine::core::progress_beat();
         std::vector<SegSpec> segs = {
             SegSpec{this, nullptr, tn, pos + off, rows + static_cast<size_t>(off) * static_cast<size_t>(H)}};
         model::Result res = run_forward(segs, /*compute_logits=*/false, 0, 0, /*is_prefill=*/true);
@@ -671,6 +742,7 @@ model::Result InklingSession::prefill_embeddings(const float* rows, int n_rows, 
             dspark_commit_taps(0, tn, pos + off);
             if (!cuda_err_.empty()) return {model::Status::Error, cuda_err_};
         }
+        moengine::core::progress_beat();
     }
     // sync-ok: vision embeddings prefill barrier before returning to serve loop
     if (cudaStreamSynchronize(static_cast<cudaStream_t>(stream_)) != cudaSuccess) {

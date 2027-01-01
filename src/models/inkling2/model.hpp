@@ -101,7 +101,13 @@ public:
     const float* output_res_query() const { return output_res_query_; }
     const Bf16Matrix& lm_head() const { return lm_head_; }
 
-    bool fp8_kv() const { return fp8_kv_; }
+    /// 0 = BF16, 1 = FP8 E4M3, 2 = NVFP4 (E2M1 codes + E4M3 scale per 16 values).
+    int kv_format() const { return kv_format_; }
+    const char* kv_name() const { return kv_format_ == 2 ? "nvfp4" : kv_format_ == 1 ? "fp8" : "bf16"; }
+    uint64_t kv_row_bytes(int64_t kv_dim) const {
+        if (kv_format_ == 2) return static_cast<uint64_t>(kv_dim / 16) * 9ull;
+        return static_cast<uint64_t>(kv_dim) * (kv_format_ == 1 ? 1ull : 2ull);
+    }
     int64_t max_ctx() const { return max_ctx_; }
     int device_id() const { return device_id_; }
     int pool_workers() const { return pool_workers_; }
@@ -164,7 +170,7 @@ private:
 
     int device_id_ = 0;
     int64_t max_ctx_ = 1048576;
-    bool fp8_kv_ = false;
+    int kv_format_ = 0;
     int pool_workers_ = 0;
     kernels::cpu::PoolAffinity pool_affinity_ = kernels::cpu::PoolAffinity::Auto;
     int diag_tier_vram_ = -1;

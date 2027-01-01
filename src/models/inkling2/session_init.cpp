@@ -15,6 +15,10 @@ InklingSession::InklingSession(InklingModel& model, int64_t max_ctx) : model_(mo
 InklingSession::~InklingSession() {
     drain_stream();
     invalidate_decode_graphs();
+    if (doorbell_) {
+        doorbell_->stop();
+        doorbell_.reset();
+    }
     model_.unregister_session(this);
     if (shared_owner_) {
         auto& sibs = shared_owner_->shared_siblings_;
@@ -142,9 +146,9 @@ bool InklingSession::alloc_shared_scratch(int T) {
     const size_t o_rprep = res(static_cast<size_t>(T) * (n_heads * d_rel) * sizeof(float));
     const size_t o_rbias = res(static_cast<size_t>(T) * n_heads * m.rel_extent * sizeof(float));
     const size_t o_ascr = res(kernels::attn_decode_scratch_bytes(std::min(T, kMaxBatchRows), n_heads, hd));
-    const size_t elem_b = model_.fp8_kv() ? 1u : 2u;
+    const size_t kv_row_b = static_cast<size_t>(model_.kv_row_bytes(kv_dim));
     const size_t prefill_swa_bytes =
-        (T > kMaxBatchRows) ? (static_cast<size_t>(m.sliding_window_size + T) * kv_dim * elem_b) : 0u;
+        (T > kMaxBatchRows) ? (static_cast<size_t>(m.sliding_window_size + T) * kv_row_b) : 0u;
     const size_t o_pswa_k = res(prefill_swa_bytes);
     const size_t o_pswa_v = res(prefill_swa_bytes);
     const size_t o_araw = res(static_cast<size_t>(T) * q_dim * sizeof(float));
@@ -409,9 +413,20 @@ bool InklingSession::ensure_shared_scratch(int T) {
     const int target = std::min(kSubChunk, std::max(T, kBaseScratch));
     model_.invalidate_graphs();
     if (!owner->alloc_shared_scratch(target)) {
-        // Shed elastic experts to make room for prefill scratch if needed.
-        model_.lend_vram_for_kv(256ull << 20, /*allow_below_min=*/false);
-        if (!owner->alloc_shared_scratch(target)) {
+        // Shed elastic experts (in 256 MiB steps) until the prompt scratch fits.  prefill_chunk restores the
+        // cache with regrow_expert_caches() once the prompt has been read.  Do not stop on lend_vram_for_kv()'s
+        // bool: extent-rounded shrinks can free slightly less than the request yet still make progress.
+        bool ok = false;
+        for (int pass = 0; pass < 2 && !ok; ++pass) {
+            for (int step = 0; step < 24; ++step) {
+                model_.lend_vram_for_kv(256ull << 20, /*allow_below_min=*/pass != 0);
+                if (owner->alloc_shared_scratch(target)) {
+                    ok = true;
+                    break;
+                }
+            }
+        }
+        if (!ok) {
             broadcast();
             return false;
         }
@@ -456,13 +471,13 @@ model::Result InklingSession::init(InklingSession* shared_owner) {
     }
 
     const Inkling2Meta& m = model_.meta();
-    const size_t elem_b = model_.fp8_kv() ? 1u : 2u;
     const int kv_dim = m.num_key_value_heads * m.head_dim;
+    const size_t kv_row_b = static_cast<size_t>(model_.kv_row_bytes(kv_dim));
 
     // Persistent SWA ring only needs sliding_window_size + kMaxBatchRows (prefill chunks stage into shared
     // d_prefill_swa_k_/v_ of size sliding_window_size + T), halving per-slot VRAM so 16+ concurrent slots fit cleanly.
     swa_ring_size_ = m.sliding_window_size + kMaxBatchRows;
-    const size_t swa_one = align_up(static_cast<size_t>(swa_ring_size_) * kv_dim * elem_b);
+    const size_t swa_one = align_up(static_cast<size_t>(swa_ring_size_) * kv_row_b);
     swa_kv_bytes_ = static_cast<size_t>(m.n_swa_visits) * 2u * swa_one;
     if (swa_kv_bytes_ > 0) {
         if (cudaMalloc(&swa_kv_arena_, swa_kv_bytes_) != cudaSuccess) {
@@ -479,7 +494,7 @@ model::Result InklingSession::init(InklingSession* shared_owner) {
     // Reserve demand-paged VMM ElasticArrays for all full-attention visits up to max_ctx_.
     full_k_.resize(static_cast<size_t>(m.n_full_visits));
     full_v_.resize(static_cast<size_t>(m.n_full_visits));
-    const uint64_t full_va = align_up(static_cast<uint64_t>(max_ctx_) * kv_dim * elem_b, 2ull << 20);
+    const uint64_t full_va = align_up(static_cast<uint64_t>(max_ctx_) * kv_row_b, 2ull << 20);
     std::string err;
     for (int i = 0; i < m.n_full_visits; ++i) {
         full_k_[static_cast<size_t>(i)] = std::make_unique<core::ElasticArray>();
@@ -594,7 +609,7 @@ std::string InklingSession::info_words() const {
     char buf[256];
     std::snprintf(buf, sizeof(buf),
                   "arch=inkling2 visits=%d kv=%s vram_w=%lluMiB vram_exp=%lluMiB vram_kv=%lluMiB ram=%lluMiB",
-                  m.num_visits(), model_.fp8_kv() ? "fp8" : "bf16",
+                  m.num_visits(), model_.kv_name(),
                   static_cast<unsigned long long>(w_mib),
                   static_cast<unsigned long long>(exp_mib),
                   static_cast<unsigned long long>(kv_mib),

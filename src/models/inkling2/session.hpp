@@ -19,12 +19,13 @@
 namespace moengine::models::inkling2 {
 
 struct InklingMoeScratch;
+class InklingCpuDoorbell;
 
 class InklingSession final : public model::BatchSession {
 public:
     static constexpr int kMaxBatchRows = 16;
     static constexpr int kMaxChunk = 4096;
-    static constexpr int kSubChunk = 2048;
+    static constexpr int kSubChunk = 4096;
     static constexpr int kBaseScratch = 64;
     static constexpr int kTightScratch = kMaxBatchRows;
     static constexpr int kDsparkCtxChunk = 256;
@@ -114,6 +115,7 @@ private:
     void propagate_shared_from(const InklingSession* owner);
     bool ensure_shared_scratch(int T);
     void reset_conv_rings();
+    void ensure_doorbell();
 
     void bf16_linear(const float* x, const Bf16Matrix& w, float* y, int T);
     void bf16_linear_tc(const float* x, const Bf16Matrix& w, float* y, int T);
@@ -271,6 +273,7 @@ private:
     const std::function<void()>* draft_launch_hook_ = nullptr;
 
     std::shared_ptr<InklingMoeScratch> moe_;
+    std::unique_ptr<InklingCpuDoorbell> doorbell_;
     std::shared_ptr<moengine::kernels::cpu::ExpertPool> cpu_pool_;
 };
 
