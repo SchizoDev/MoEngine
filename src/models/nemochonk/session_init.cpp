@@ -251,6 +251,7 @@ NemochonkSession::~NemochonkSession() {
     dev_free(d_latent_norm_);
     if (d_x_mx8_) cudaFree(d_x_mx8_);
     if (d_h_mx8_) cudaFree(d_h_mx8_);
+    dev_free(d_w2_nz_mask_);
     dev_free(d_grp_blobs_);
     dev_free(d_grp_w2_blobs_);
     dev_free(d_grp_offsets_);
@@ -534,6 +535,7 @@ model::Result NemochonkSession::init(NemochonkSession* shared_owner) {
         d_latent_norm_ = shared_owner->d_latent_norm_;
         d_x_mx8_ = shared_owner->d_x_mx8_;
         d_h_mx8_ = shared_owner->d_h_mx8_;
+        d_w2_nz_mask_ = shared_owner->d_w2_nz_mask_;
         d_grp_blobs_ = shared_owner->d_grp_blobs_;
         d_grp_w2_blobs_ = shared_owner->d_grp_w2_blobs_;
         d_grp_offsets_ = shared_owner->d_grp_offsets_;
@@ -831,6 +833,7 @@ model::Result NemochonkSession::init(NemochonkSession* shared_owner) {
                                               static_cast<size_t>(kGroupedMx8MaxChunk)) == cudaSuccess);
         ok = ok && (cudaMalloc(&d_h_mx8_, static_cast<size_t>(mx8_pairs) * static_cast<size_t>(aligned_hidden) *
                                               sizeof(float)) == cudaSuccess);
+        ok = ok && dev_alloc(d_w2_nz_mask_, static_cast<size_t>(mx8_pairs) * static_cast<size_t>((m.expert_hidden_dim + 31) / 32));
         ok = ok && dev_alloc(d_grp_blobs_, static_cast<size_t>(m.num_experts));
         ok = ok && dev_alloc(d_grp_w2_blobs_, static_cast<size_t>(m.num_experts));
         ok = ok && dev_alloc(d_grp_offsets_, static_cast<size_t>(m.num_experts) + 1);

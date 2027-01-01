@@ -233,11 +233,12 @@ void NemochonkSession::record_decode_batch_body(const model::BatchView& v) {
                             static_cast<cudaStream_t>(stream_));
             moengine::kernels::mxfp4_expert_w1_grouped_fp32(x_act, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_, h_fp32,
                                                             m.expert_latent_dim, m.expert_hidden_dim,
-                                                            m.squared_relu_clamp, max_groups, d_hit_ng_, stream_);
+                                                            m.squared_relu_clamp, max_groups, d_hit_ng_, stream_,
+                                                            d_w2_nz_mask_);
             moengine::kernels::mxfp4_expert_w2_colmajor_sparse(h_fp32, d_grp_blobs_, d_grp_offsets_, d_grp_tokens_,
                                                                d_grp_weights_, d_latent_out_, m.expert_latent_dim,
                                                                m.expert_hidden_dim, max_groups, d_hit_ng_, d_grp_slots_,
-                                                               d_prefill_slots_, stream_);
+                                                               d_prefill_slots_, stream_, d_w2_nz_mask_);
             if (fork_moe) {
                 side_pdl.reset();
                 on_side_stream_ = false;

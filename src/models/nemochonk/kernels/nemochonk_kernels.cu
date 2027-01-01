@@ -1015,6 +1015,7 @@ __global__ void doorbell_plan_and_ring_kernel(const int32_t* __restrict__ router
     __shared__ int s_hit_pairs;
     __shared__ int s_miss_pairs;
     __shared__ int16_t s_map[kMaxFastExperts];  // >=0: hit group idx; < -1: -(miss_idx + 2); -1: unseen
+    __shared__ int32_t s_ecnt[kMaxFastExperts];
     __shared__ int32_t s_hit_eids[kDoorbellMaxPairs];
     __shared__ int32_t s_hit_cnt[kDoorbellMaxPairs];
     __shared__ int32_t s_hit_pos[kDoorbellMaxPairs];
@@ -1037,37 +1038,88 @@ __global__ void doorbell_plan_and_ring_kernel(const int32_t* __restrict__ router
     NemochonkDoorbellLayer* lay = &d_doorbell->layers[db_slot];
 
     if (n_experts <= kMaxFastExperts) {
-        for (int i = tid; i < n_experts; i += static_cast<int>(blockDim.x)) s_map[i] = -1;
+        for (int i = tid; i < n_experts; i += static_cast<int>(blockDim.x)) {
+            s_map[i] = -1;
+            s_ecnt[i] = 0;
+        }
+    }
+    if (tid == 0) {
+        s_hit_ng = 0;
+        s_miss_ng = 0;
     }
     if (tid < T) s_miss_mask[tid] = 0u;
     __syncthreads();
 
-    if (tid == 0) {
-        int hit_ng = 0;
-        int miss_ng = 0;
+    if (n_experts <= kMaxFastExperts) {
+        // Parallel O(1) histogram across all pairs, then parallel group assignment & scatter.
+        for (int p = tid; p < n_pairs; p += static_cast<int>(blockDim.x)) {
+            atomicAdd(&s_ecnt[router_ids[p]], 1);
+        }
+        __syncthreads();
 
-        if (n_experts <= kMaxFastExperts) {
-            // O(n_pairs) grouping entirely in shared memory (zero PCIe writes inside loop).
-            for (int p = 0; p < n_pairs; ++p) {
-                const int eid = router_ids[p];
-                const int16_t cur = s_map[eid];
-                if (cur >= 0) {
-                    ++s_hit_cnt[cur];
-                } else if (cur < -1) {
-                    ++s_miss_cnt[-(cur + 2)];
-                } else if (tbl[eid] != nullptr) {
-                    s_map[eid] = static_cast<int16_t>(hit_ng);
-                    s_hit_eids[hit_ng] = eid;
-                    s_hit_cnt[hit_ng] = 1;
-                    ++hit_ng;
+        for (int e = tid; e < n_experts; e += static_cast<int>(blockDim.x)) {
+            const int cnt = s_ecnt[e];
+            if (cnt > 0) {
+                if (tbl[e] != nullptr) {
+                    const int g = atomicAdd(&s_hit_ng, 1);
+                    s_map[e] = static_cast<int16_t>(g);
+                    s_hit_eids[g] = e;
+                    s_hit_cnt[g] = cnt;
                 } else {
-                    s_map[eid] = static_cast<int16_t>(-(miss_ng + 2));
-                    s_miss_eids[miss_ng] = eid;
-                    s_miss_cnt[miss_ng] = 1;
-                    ++miss_ng;
+                    const int g = atomicAdd(&s_miss_ng, 1);
+                    s_map[e] = static_cast<int16_t>(-(g + 2));
+                    s_miss_eids[g] = e;
+                    s_miss_cnt[g] = cnt;
                 }
             }
-        } else {
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            int off = 0;
+            s_hit_off[0] = 0;
+            for (int g = 0; g < s_hit_ng; ++g) {
+                s_hit_pos[g] = off;
+                off += s_hit_cnt[g];
+                s_hit_off[g + 1] = off;
+            }
+            s_hit_pairs = off;
+
+            off = 0;
+            s_miss_off[0] = 0;
+            for (int g = 0; g < s_miss_ng; ++g) {
+                s_miss_pos[g] = off;
+                off += s_miss_cnt[g];
+                s_miss_off[g + 1] = off;
+            }
+            s_miss_pairs = off;
+        }
+        __syncthreads();
+
+        for (int p = tid; p < n_pairs; p += static_cast<int>(blockDim.x)) {
+            const int eid = router_ids[p];
+            const int tok = p / topk;
+            const float w = router_w[p];
+            const int16_t m = s_map[eid];
+            if (m >= 0) {
+                const int dst = atomicAdd(&s_hit_pos[m], 1);
+                s_hit_tok[dst] = tok;
+                s_hit_slt[dst] = p;
+                s_hit_w[dst] = w;
+            } else {
+                const int grp = -(m + 2);
+                atomicOr(&s_miss_mask[tok], (1u << (p - tok * topk)));
+                const int dst = atomicAdd(&s_miss_pos[grp], 1);
+                s_miss_tok[dst] = tok;
+                s_miss_slt[dst] = p;
+                s_miss_w[dst] = w;
+            }
+        }
+        __syncthreads();
+    } else {
+        if (tid == 0) {
+            int hit_ng = 0;
+            int miss_ng = 0;
             for (int p = 0; p < n_pairs; ++p) {
                 const int eid = router_ids[p];
                 if (tbl[eid] != nullptr) {
@@ -1086,60 +1138,55 @@ __global__ void doorbell_plan_and_ring_kernel(const int32_t* __restrict__ router
                     else { ++s_miss_cnt[idx]; }
                 }
             }
-        }
 
-        int off = 0;
-        s_hit_off[0] = 0;
-        for (int g = 0; g < hit_ng; ++g) {
-            s_hit_pos[g] = off;
-            off += s_hit_cnt[g];
-            s_hit_off[g + 1] = off;
-        }
-        s_hit_pairs = off;
-
-        off = 0;
-        s_miss_off[0] = 0;
-        for (int g = 0; g < miss_ng; ++g) {
-            s_miss_pos[g] = off;
-            off += s_miss_cnt[g];
-            s_miss_off[g + 1] = off;
-        }
-        s_miss_pairs = off;
-
-        // O(n_pairs) scatter into shared memory buffers.
-        for (int p = 0; p < n_pairs; ++p) {
-            const int eid = router_ids[p];
-            const int tok = p / topk;
-            const float w = router_w[p];
-            int grp = -1;
-            bool is_hit = false;
-            if (n_experts <= kMaxFastExperts) {
-                const int16_t m = s_map[eid];
-                if (m >= 0) { is_hit = true; grp = m; }
-                else { grp = -(m + 2); }
-            } else if (tbl[eid] != nullptr) {
-                is_hit = true;
-                for (int g = 0; g < hit_ng; ++g) if (s_hit_eids[g] == eid) { grp = g; break; }
-            } else {
-                for (int g = 0; g < miss_ng; ++g) if (s_miss_eids[g] == eid) { grp = g; break; }
+            int off = 0;
+            s_hit_off[0] = 0;
+            for (int g = 0; g < hit_ng; ++g) {
+                s_hit_pos[g] = off;
+                off += s_hit_cnt[g];
+                s_hit_off[g + 1] = off;
             }
-            if (is_hit) {
-                const int dst = s_hit_pos[grp]++;
-                s_hit_tok[dst] = tok;
-                s_hit_slt[dst] = p;
-                s_hit_w[dst] = w;
-            } else {
-                s_miss_mask[tok] |= (1u << (p - tok * topk));
-                const int dst = s_miss_pos[grp]++;
-                s_miss_tok[dst] = tok;
-                s_miss_slt[dst] = p;
-                s_miss_w[dst] = w;
+            s_hit_pairs = off;
+
+            off = 0;
+            s_miss_off[0] = 0;
+            for (int g = 0; g < miss_ng; ++g) {
+                s_miss_pos[g] = off;
+                off += s_miss_cnt[g];
+                s_miss_off[g + 1] = off;
             }
+            s_miss_pairs = off;
+
+            for (int p = 0; p < n_pairs; ++p) {
+                const int eid = router_ids[p];
+                const int tok = p / topk;
+                const float w = router_w[p];
+                int grp = -1;
+                bool is_hit = false;
+                if (tbl[eid] != nullptr) {
+                    is_hit = true;
+                    for (int g = 0; g < hit_ng; ++g) if (s_hit_eids[g] == eid) { grp = g; break; }
+                } else {
+                    for (int g = 0; g < miss_ng; ++g) if (s_miss_eids[g] == eid) { grp = g; break; }
+                }
+                if (is_hit) {
+                    const int dst = s_hit_pos[grp]++;
+                    s_hit_tok[dst] = tok;
+                    s_hit_slt[dst] = p;
+                    s_hit_w[dst] = w;
+                } else {
+                    s_miss_mask[tok] |= (1u << (p - tok * topk));
+                    const int dst = s_miss_pos[grp]++;
+                    s_miss_tok[dst] = tok;
+                    s_miss_slt[dst] = p;
+                    s_miss_w[dst] = w;
+                }
+            }
+            s_hit_ng = hit_ng;
+            s_miss_ng = miss_ng;
         }
-        s_hit_ng = hit_ng;
-        s_miss_ng = miss_ng;
+        __syncthreads();
     }
-    __syncthreads();
 
     // Parallel coalesced flush of device hit buffers and host-mapped doorbell metadata.
     const int hit_ng = s_hit_ng;

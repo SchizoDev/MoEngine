@@ -35,15 +35,18 @@ void mxfp4_expert_w2_grouped(const Mxfp4ActBlock32* h_act, const void* const* gr
                              const int32_t* group_slots, float* out_slots, void* stream);
 
 /// Grouped MXFP4 W1 x `Mxfp4ActBlock32` + clamped ReLU^2 -> FP32 hidden `h_fp32[n_pairs][n_ff]` (for sparse col-major W2).
+/// If `nz_mask` is non-null, writes one `uint32_t` active-column bitmask per `(pair, tile32)` so W2 skips empty tiles.
 void mxfp4_expert_w1_grouped_fp32(const Mxfp4ActBlock32* x_act, const void* const* group_blobs,
                                   const int32_t* group_offsets, const int32_t* group_tokens, float* h_fp32, int n_in,
-                                  int n_ff, float clamp_scale, int n_groups, const int32_t* d_n_groups, void* stream);
+                                  int n_ff, float clamp_scale, int n_groups, const int32_t* d_n_groups, void* stream,
+                                  uint32_t* nz_mask = nullptr);
 
 /// Grouped bit-exact col-major tiled MXFP4 W2 x sparse FP32 `h_fp32` -> FP32 output.
-/// Skips all zero columns of `h_fp32` at bit granularity via `__ballot_sync` + `__ffs`.
+/// Skips all zero columns of `h_fp32` at bit granularity via `nz_mask` (when provided) or `__ballot_sync` + `__ffs`.
 void mxfp4_expert_w2_colmajor_sparse(const float* h_fp32, const void* const* group_blobs, const int32_t* group_offsets,
                                      const int32_t* group_tokens, const float* group_weights, float* out_latent,
                                      int n_in, int n_ff, int n_groups, const int32_t* d_n_groups,
-                                     const int32_t* group_slots, float* out_slots, void* stream);
+                                     const int32_t* group_slots, float* out_slots, void* stream,
+                                     const uint32_t* nz_mask = nullptr);
 
 }  // namespace moengine::kernels

@@ -311,6 +311,7 @@ private:
     // Grouped MXFP8xMXFP4 GPU buffers (T < kGroupedMx8MaxChunk) + MXFP8 tensor-core prefill (T >= kGroupedMx8MaxChunk)
     void* d_x_mx8_ = nullptr;              // native_mxfp8_act_bytes(aligned_latent_dim, kGroupedMx8MaxChunk)
     void* d_h_mx8_ = nullptr;              // native_mxfp8_act_bytes(aligned_hidden_dim, kGroupedMx8MaxChunk * topk)
+    uint32_t* d_w2_nz_mask_ = nullptr;     // [kGroupedMx8MaxChunk * topk * (expert_hidden_dim / 32)] W1->W2 active-column bitmask
     const void** d_grp_blobs_ = nullptr;   // [num_experts] (W1 ptrs)
     const void** d_grp_w2_blobs_ = nullptr;// [num_experts] (W2 ptrs for MMQ)
     int32_t* d_grp_offsets_ = nullptr;     // [num_experts + 1]

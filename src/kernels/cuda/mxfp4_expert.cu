@@ -258,7 +258,7 @@ __global__ void __launch_bounds__(256)
 mxfp4_expert_w1_grouped_fp32_kernel(const Mxfp4ActBlock32* __restrict__ x_act, const void* const* __restrict__ group_blobs,
                                     const int32_t* __restrict__ group_offsets, const int32_t* __restrict__ group_tokens,
                                     float* __restrict__ h_fp32, int n_in, int n_ff, float clamp_scale, float inv_scale,
-                                    const int32_t* __restrict__ d_n_groups) {
+                                    const int32_t* __restrict__ d_n_groups, uint32_t* __restrict__ nz_mask) {
     pdl_wait();
     const int g = static_cast<int>(blockIdx.y);
     if (d_n_groups && g >= *d_n_groups) return;
@@ -274,9 +274,11 @@ mxfp4_expert_w1_grouped_fp32_kernel(const Mxfp4ActBlock32* __restrict__ x_act, c
     if (p0 >= p1) return;
 
     const int nb = n_in / 32;
+    const int n_tiles = (n_ff + 31) >> 5;
     const uint8_t* w1 = static_cast<const uint8_t*>(group_blobs[g]);
     const size_t row_bytes = static_cast<size_t>(nb) * 17;
 
+    __shared__ uint32_t s_nz;
     uint32_t w[4][ITERS][5];
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
@@ -284,9 +286,14 @@ mxfp4_expert_w1_grouped_fp32_kernel(const Mxfp4ActBlock32* __restrict__ x_act, c
     }
 
     for (int p = p0; p < p1; ++p) {
+        if (nz_mask) {
+            if (tid == 0) s_nz = 0u;
+            __syncthreads();
+        }
         const int tok = group_tokens[p];
         const Mxfp4ActBlock32* x_row = x_act + static_cast<int64_t>(tok) * nb;
         float* h_dst = h_fp32 + static_cast<int64_t>(p) * n_ff + r_base;
+        uint32_t local_nz = 0u;
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             const float dot = mxfp4_row_dot_act<ITERS>(w[k], x_row, nb, lane);
@@ -295,9 +302,15 @@ mxfp4_expert_w1_grouped_fp32_kernel(const Mxfp4ActBlock32* __restrict__ x_act, c
                 if (dot > 0.0f) {
                     const float c = clamp_scale * tanhf(dot * inv_scale);
                     val = c * c;
+                    local_nz |= (1u << (warp_in_blk * 4 + k));
                 }
                 h_dst[k] = val;
             }
+        }
+        if (nz_mask) {
+            if (lane == 0 && local_nz != 0u) atomicOr(&s_nz, local_nz);
+            __syncthreads();
+            if (tid == 0) nz_mask[static_cast<int64_t>(p) * n_tiles + blk32] = s_nz;
         }
     }
     pdl_launch_dependents();
@@ -314,7 +327,8 @@ mxfp4_expert_w2_colmajor_sparse_kernel(const float* __restrict__ h_fp32, const v
                                        const int32_t* __restrict__ group_tokens,
                                        const float* __restrict__ group_weights, float* __restrict__ out_latent,
                                        int n_in, int n_ff, size_t w1_bytes, const int32_t* __restrict__ d_n_groups,
-                                       const int32_t* __restrict__ group_slots, float* __restrict__ out_slots) {
+                                       const int32_t* __restrict__ group_slots, float* __restrict__ out_slots,
+                                       const uint32_t* __restrict__ nz_mask) {
     pdl_wait();
     const int g = static_cast<int>(blockIdx.y);
     if (d_n_groups && g >= *d_n_groups) return;
@@ -421,6 +435,11 @@ mxfp4_expert_w2_colmajor_sparse_kernel(const float* __restrict__ h_fp32, const v
         float ah0_b = 0.0f, ah1_b = 0.0f, ah2_b = 0.0f, ah3_b = 0.0f;
 
         for (int b = warp_id; b < n_tiles; b += 16) {
+            if (nz_mask) {
+                const uint32_t m0 = __ldg(nz_mask + static_cast<int64_t>(p) * n_tiles + b);
+                const uint32_t m1 = __ldg(nz_mask + static_cast<int64_t>(p + 1) * n_tiles + b);
+                if ((m0 | m1) == 0u) continue;
+            }
             const float hv0 = __ldg(h_row0 + (b << 5) + lane);
             const float hv1 = __ldg(h_row1 + (b << 5) + lane);
             uint32_t nz = __ballot_sync(0xffffffffu, hv0 > 0.0f) | __ballot_sync(0xffffffffu, hv1 > 0.0f);
@@ -488,6 +507,7 @@ mxfp4_expert_w2_colmajor_sparse_kernel(const float* __restrict__ h_fp32, const v
         float ah0 = 0.0f, ah1 = 0.0f, ah2 = 0.0f, ah3 = 0.0f;
 
         for (int b = warp_id; b < n_tiles; b += 16) {
+            if (nz_mask && __ldg(nz_mask + static_cast<int64_t>(p) * n_tiles + b) == 0u) continue;
             const float hv = __ldg(h_row + (b << 5) + lane);
             uint32_t nz = __ballot_sync(0xffffffffu, hv > 0.0f);
             if (nz == 0u) continue;
@@ -614,7 +634,8 @@ void mxfp4_expert_w2_grouped(const Mxfp4ActBlock32* h_act, const void* const* gr
 
 void mxfp4_expert_w1_grouped_fp32(const Mxfp4ActBlock32* x_act, const void* const* group_blobs,
                                   const int32_t* group_offsets, const int32_t* group_tokens, float* h_fp32, int n_in,
-                                  int n_ff, float clamp_scale, int n_groups, const int32_t* d_n_groups, void* stream) {
+                                  int n_ff, float clamp_scale, int n_groups, const int32_t* d_n_groups, void* stream,
+                                  uint32_t* nz_mask) {
     if (n_groups <= 0 || n_ff <= 0 || n_in <= 0) return;
     const int nb = n_in / 32;
     const int iters = (nb + 31) / 32;
@@ -624,16 +645,16 @@ void mxfp4_expert_w1_grouped_fp32(const Mxfp4ActBlock32* x_act, const void* cons
     auto s = static_cast<cudaStream_t>(stream);
     if (iters == 1) {
         launch_pdl(mxfp4_expert_w1_grouped_fp32_kernel<1>, grid, block, 0, s, x_act, group_blobs, group_offsets,
-                   group_tokens, h_fp32, n_in, n_ff, clamp_scale, inv_scale, d_n_groups);
+                   group_tokens, h_fp32, n_in, n_ff, clamp_scale, inv_scale, d_n_groups, nz_mask);
     } else if (iters == 2) {
         launch_pdl(mxfp4_expert_w1_grouped_fp32_kernel<2>, grid, block, 0, s, x_act, group_blobs, group_offsets,
-                   group_tokens, h_fp32, n_in, n_ff, clamp_scale, inv_scale, d_n_groups);
+                   group_tokens, h_fp32, n_in, n_ff, clamp_scale, inv_scale, d_n_groups, nz_mask);
     } else if (iters == 3) {
         launch_pdl(mxfp4_expert_w1_grouped_fp32_kernel<3>, grid, block, 0, s, x_act, group_blobs, group_offsets,
-                   group_tokens, h_fp32, n_in, n_ff, clamp_scale, inv_scale, d_n_groups);
+                   group_tokens, h_fp32, n_in, n_ff, clamp_scale, inv_scale, d_n_groups, nz_mask);
     } else if (iters == 4) {
         launch_pdl(mxfp4_expert_w1_grouped_fp32_kernel<4>, grid, block, 0, s, x_act, group_blobs, group_offsets,
-                   group_tokens, h_fp32, n_in, n_ff, clamp_scale, inv_scale, d_n_groups);
+                   group_tokens, h_fp32, n_in, n_ff, clamp_scale, inv_scale, d_n_groups, nz_mask);
     } else {
         throw std::invalid_argument("mxfp4_expert_w1_grouped_fp32: unsupported n_in > 4096");
     }
@@ -643,14 +664,15 @@ void mxfp4_expert_w1_grouped_fp32(const Mxfp4ActBlock32* x_act, const void* cons
 void mxfp4_expert_w2_colmajor_sparse(const float* h_fp32, const void* const* group_blobs, const int32_t* group_offsets,
                                      const int32_t* group_tokens, const float* group_weights, float* out_latent,
                                      int n_in, int n_ff, int n_groups, const int32_t* d_n_groups,
-                                     const int32_t* group_slots, float* out_slots, void* stream) {
+                                     const int32_t* group_slots, float* out_slots, void* stream,
+                                     const uint32_t* nz_mask) {
     if (n_groups <= 0 || n_in <= 0 || n_ff <= 0) return;
     const size_t w1_bytes = static_cast<size_t>(n_ff) * static_cast<size_t>(n_in / 32) * 17;
     const dim3 grid(static_cast<unsigned>((n_in + 255) / 256), static_cast<unsigned>(n_groups));
     const dim3 block(512);
     launch_pdl(mxfp4_expert_w2_colmajor_sparse_kernel, grid, block, 0, static_cast<cudaStream_t>(stream), h_fp32,
                group_blobs, group_offsets, group_tokens, group_weights, out_latent, n_in, n_ff, w1_bytes, d_n_groups,
-               group_slots, out_slots);
+               group_slots, out_slots, nz_mask);
     check_cuda(cudaGetLastError(), "mxfp4_expert_w2_colmajor_sparse");
 }
 
