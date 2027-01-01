@@ -135,6 +135,14 @@ public:
         (void) ram_keep_mib;
         sleep_command(down, e);
     }
+    /// In-place runtime transform switch (`SWITCH_TRANSFORM <json>`) between requests.
+    /// Returns true on success with `reply` holding `SWITCH_TRANSFORM ok=1 ...`; false with `e` on refusal/error.
+    virtual bool switch_transform_command(const std::string& payload_json, std::string& reply, std::string& e) {
+        (void) payload_json;
+        (void) reply;
+        e = "SWITCH_TRANSFORM: not supported by this engine";
+        return false;
+    }
     virtual void between_requests(const std::string& line) = 0;
     virtual Flow run_request() = 0;
     virtual void solo_draft_back(bool) {}

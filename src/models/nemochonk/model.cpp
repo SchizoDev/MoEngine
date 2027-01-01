@@ -14,6 +14,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <fstream>
 #include <numeric>
 #include <cstring>
 #include <thread>
@@ -31,6 +32,7 @@ struct PendingTensor {
     bool to_mxfp8 = false;
     bool mxfp8_scaled = false;
     bool custom_repack = false;
+    bool in_repack_slab = false;
     int32_t rows = 0;
     int32_t cols = 0;
     uint64_t custom_src_unit = 0;
@@ -428,6 +430,7 @@ NemochonkModel::~NemochonkModel() {
     expert_cache_.free_device_table();
     if (draft_head_screen_) cudaFree(draft_head_screen_);
     if (head_screen_) cudaFree(head_screen_);
+    if (dense_repack_slab_) cudaFree(dense_repack_slab_);
     if (weight_dev_) cudaFree(weight_dev_);
     if (tok_embeddings_host_) cudaFreeHost(tok_embeddings_host_);
 }
@@ -667,6 +670,8 @@ model::Result NemochonkModel::plan(const model::LoadRequest& req, core::LoadPlan
     };
 
     int mxfp8_matrices = 0, mxfp8_scaled_matrices = 0, mxfp8_repacked_matrices = 0, bf16_matrices = 0;
+    uint64_t total_repack_dev = 0;
+    repack_descs_.clear();
     auto add_bf16_dense = [&](const std::string& name, DenseMatrix* dst, std::string& err) -> bool {
         const safetensors::TensorEntry* te = idx.find(name);
         if (!te) {
@@ -700,7 +705,8 @@ model::Result NemochonkModel::plan(const model::LoadRequest& req, core::LoadPlan
         return true;
     };
     auto add_mxfp8 = [&](const std::string& name, DenseMatrix* dst, std::string& err) -> bool {
-        const safetensors::TensorEntry* te = idx.find(name);
+        std::string src_shard;
+        const safetensors::TensorEntry* te = idx.find(name, &src_shard);
         if (!te) {
             err = "nemochonk: missing MXFP8 source tensor " + name;
             return false;
@@ -717,13 +723,23 @@ model::Result NemochonkModel::plan(const model::LoadRequest& req, core::LoadPlan
             return false;
         }
         // Only pack MXFP8 when the upstream checkpoint explicitly ships companion `.qscale_weight` scales.
-        // Plain BF16 weights without `.qscale_weight` load verbatim in native BF16 (no heuristic PTQ).
+        // Plain BF16 weights without `.qscale_weight` load verbatim in native BF16 (no heuristic PTQ) into
+        // `dense_repack_slab_` so `SWITCH_TRANSFORM` can swap base <-> :fast in place without reloading the model.
         std::string qname = name.size() >= 7 && name.compare(name.size() - 7, 7, ".weight") == 0
                                 ? name.substr(0, name.size() - 7) + ".qscale_weight"
                                 : name + ".qscale_weight";
         std::string qshard;
         const safetensors::TensorEntry* qs = idx.find(qname, &qshard);
         if (!qs) {
+            repack_descs_.push_back(RepackTensorDesc{
+                .name = name,
+                .rows = rows,
+                .cols = cols,
+                .dst = dst,
+                .shard_path = src_shard,
+                .file_offset = te->file_offset,
+                .bf16_bytes = expected_bf16_bytes,
+            });
             if (xform_ != nullptr && xform_->has_weight_repack()) {
                 WeightRepackQuery wq{};
                 wq.arch = "nemochonk";
@@ -737,11 +753,12 @@ model::Result NemochonkModel::plan(const model::LoadRequest& req, core::LoadPlan
                 if (xform_->supports_weight_repack(wq, dst_fmt, dst_bytes, src_unit, dst_unit) &&
                     dst_fmt == static_cast<uint32_t>(ENGINE_FMT_MXFP8) && dst_bytes == expect_mx8 &&
                     src_unit > 0 && dst_unit > 0) {
-                    total_dev = align_up(total_dev, 256);
-                    const uint64_t off = total_dev;
+                    total_repack_dev = align_up(total_repack_dev, 256);
+                    const uint64_t off = total_repack_dev;
                     PendingTensor pt;
                     pt.name = name;
                     pt.custom_repack = true;
+                    pt.in_repack_slab = true;
                     pt.rows = rows;
                     pt.cols = cols;
                     pt.custom_src_unit = src_unit;
@@ -750,7 +767,7 @@ model::Result NemochonkModel::plan(const model::LoadRequest& req, core::LoadPlan
                     pt.out_bytes = dst_bytes;
                     pt.dst_ptr = reinterpret_cast<void**>(&dst->planes);
                     pending.push_back(std::move(pt));
-                    total_dev += dst_bytes;
+                    total_repack_dev += dst_bytes;
                     dst->rows = rows;
                     dst->cols = cols;
                     dst->bf16 = false;
@@ -759,7 +776,21 @@ model::Result NemochonkModel::plan(const model::LoadRequest& req, core::LoadPlan
                     return true;
                 }
             }
-            return add_bf16_dense(name, dst, err);
+            total_repack_dev = align_up(total_repack_dev, 256);
+            const uint64_t off = total_repack_dev;
+            PendingTensor pt;
+            pt.name = name;
+            pt.in_repack_slab = true;
+            pt.off = off;
+            pt.out_bytes = expected_bf16_bytes;
+            pt.dst_ptr = reinterpret_cast<void**>(&dst->planes);
+            pending.push_back(std::move(pt));
+            total_repack_dev += expected_bf16_bytes;
+            dst->rows = rows;
+            dst->cols = cols;
+            dst->bf16 = true;
+            ++bf16_matrices;
+            return true;
         }
         int qscale_file = -1;
         uint64_t qscale_off = 0;
@@ -993,16 +1024,28 @@ model::Result NemochonkModel::plan(const model::LoadRequest& req, core::LoadPlan
     }
     weight_bytes_ = total_dev;
 
+    total_repack_dev = align_up(total_repack_dev, 256);
+    if (total_repack_dev > 0) {
+        if (cudaMalloc(&dense_repack_slab_, total_repack_dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return {model::Status::Error,
+                    "nemochonk: cudaMalloc failed for dense repack slab (" + std::to_string(total_repack_dev) + " B)"};
+        }
+    }
+    dense_repack_bytes_ = total_repack_dev;
+
     uint8_t* base = static_cast<uint8_t*>(weight_dev_);
+    uint8_t* repack_base = static_cast<uint8_t*>(dense_repack_slab_);
     for (const auto& pt : pending) {
         std::string shard_path;
         const safetensors::TensorEntry* te = idx.find(pt.name, &shard_path);
-        if (pt.dst_ptr) *pt.dst_ptr = base + pt.off;
+        uint8_t* dst_addr = (pt.in_repack_slab ? repack_base : base) + pt.off;
+        if (pt.dst_ptr) *pt.dst_ptr = dst_addr;
         core::LoadItem item;
         item.file = reads.file(shard_path);
         item.off = te->file_offset;
         item.bytes = te->nbytes();
-        item.dev = base + pt.off;
+        item.dev = dst_addr;
         item.device = dev;
         if (pt.custom_repack) {
             item.conv = core::Conv::Custom;
@@ -1098,7 +1141,7 @@ model::Result NemochonkModel::plan(const model::LoadRequest& req, core::LoadPlan
 
     moengine::log::info("moengine nemochonk",
                       "planned %.2f GiB dense weights in VRAM (MXFP8: %d, %d release qscale, %d plugin-repacked; BF16: %d)",
-                      static_cast<double>(weight_bytes_) / (1024.0 * 1024.0 * 1024.0),
+                      static_cast<double>(weight_bytes_ + dense_repack_bytes_) / (1024.0 * 1024.0 * 1024.0),
                       mxfp8_matrices, mxfp8_scaled_matrices, mxfp8_repacked_matrices, bf16_matrices);
     return {};
 }
@@ -1387,6 +1430,270 @@ model::Result NemochonkModel::attach(const model::LoadRequest& req,
                           static_cast<double>(vision_encoder_.region_bytes()) / (1024.0 * 1024.0 * 1024.0));
     }
 
+    return {};
+}
+
+model::Result NemochonkModel::switch_transform(const std::vector<std::pair<std::string, std::string>>& transforms,
+                                               model::TransformSwitchResult& out) {
+    out = {};
+    if (device_ >= 0) (void) cudaSetDevice(device_);
+
+    // 1. Instantiate candidate transform executor (empty transforms => revert to faithful BF16 base).
+    std::unique_ptr<plugins::TransformGpuExecutor> new_xform;
+    std::string effect_summary;
+    bool is_lossy = false;
+    for (const auto& [tname, tcfg] : transforms) {
+        const TransformPluginVTable* vt = plugins::PluginRegistry::instance().find_transform(tname);
+        if (vt == nullptr) {
+            return {model::Status::Error, "nemochonk: unknown transform plugin '" + tname + "'"};
+        }
+        if ((vt->kind_flags & (TRANSFORM_KIND_LINEAR_OVERRIDE | TRANSFORM_KIND_MOE_ROUTE |
+                               TRANSFORM_KIND_SPEC_VERIFY | TRANSFORM_KIND_WEIGHT_REPACK)) == 0u) {
+            continue;
+        }
+        auto exec = std::make_unique<plugins::TransformGpuExecutor>();
+        std::string xerr;
+        if (!exec->init(vt, tcfg.c_str(), 128, xerr) || !exec->warmup(nullptr, xerr)) {
+            return {model::Status::Error, "nemochonk: transform plugin '" + tname + "' init failed: " + xerr};
+        }
+        is_lossy = true;
+        if (vt->effect_summary && vt->effect_summary[0] != '\0') {
+            effect_summary = std::string(vt->name) + ": " + vt->effect_summary;
+        }
+        new_xform = std::move(exec);
+        break;
+    }
+
+    // 2. Plan target layout for `repack_descs_` and check whether any weight tensor changes format.
+    struct PlannedRepack {
+        bool to_mxfp8 = false;
+        uint64_t off = 0;
+        uint64_t out_bytes = 0;
+        uint64_t src_unit = 0;
+        uint64_t dst_unit = 0;
+    };
+    std::vector<PlannedRepack> plan;
+    plan.reserve(repack_descs_.size());
+    uint64_t next_slab_bytes = 0;
+    bool layout_changed = false;
+    for (const auto& rd : repack_descs_) {
+        PlannedRepack pr;
+        if (new_xform != nullptr && new_xform->has_weight_repack()) {
+            WeightRepackQuery wq{};
+            wq.arch = "nemochonk";
+            wq.tensor_name = rd.name.c_str();
+            wq.src_fmt = static_cast<uint32_t>(ENGINE_FMT_BF16);
+            wq.rows = rd.rows;
+            wq.cols = rd.cols;
+            uint32_t dst_fmt = 0;
+            uint64_t dst_bytes = 0, src_unit = 0, dst_unit = 0;
+            const uint64_t expect_mx8 = static_cast<uint64_t>(rd.rows) * static_cast<uint64_t>(rd.cols / 128) * 132ull;
+            if (new_xform->supports_weight_repack(wq, dst_fmt, dst_bytes, src_unit, dst_unit) &&
+                dst_fmt == static_cast<uint32_t>(ENGINE_FMT_MXFP8) && dst_bytes == expect_mx8 &&
+                src_unit > 0 && dst_unit > 0) {
+                pr.to_mxfp8 = true;
+                pr.out_bytes = dst_bytes;
+                pr.src_unit = src_unit;
+                pr.dst_unit = dst_unit;
+            }
+        }
+        if (!pr.to_mxfp8) {
+            pr.out_bytes = rd.bf16_bytes;
+        }
+        next_slab_bytes = align_up(next_slab_bytes, 256);
+        pr.off = next_slab_bytes;
+        next_slab_bytes += pr.out_bytes;
+        const bool cur_is_mxfp8 = (rd.dst != nullptr && !rd.dst->bf16);
+        if (cur_is_mxfp8 != pr.to_mxfp8) layout_changed = true;
+        plan.push_back(pr);
+    }
+    next_slab_bytes = align_up(next_slab_bytes, 256);
+
+    // Non-repacking swap (same dense slab format): swap executor in place with zero weight I/O.
+    if (!layout_changed) {
+        xform_ = std::move(new_xform);
+        invalidate_all_kv_graphs();
+        out.lossy = is_lossy;
+        out.effect_summary = effect_summary;
+        out.expert_slots = expert_cache_.active_slots();
+        out.gpu_weight_bytes = static_cast<int64_t>(weight_bytes_ + dense_repack_bytes_);
+        return {};
+    }
+
+    // 3. Peak-VRAM-safe allocation: temporarily shrink `expert_cache_` if free VRAM cannot cover
+    // `next_slab_bytes + vram_reserve_` while the old `dense_repack_slab_` stays live for rollback safety.
+    auto rollback_cache = [&]() {
+        expert_cache_.regrow(expert_cache_vram_, vram_reserve_);
+        expert_cache_.sync_device_table(nullptr);
+    };
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return {model::Status::Error, "nemochonk: cudaMemGetInfo failed before SWITCH_TRANSFORM"};
+    }
+    const uint64_t need_vram = next_slab_bytes + vram_reserve_;
+    for (int attempt = 0; attempt < 4 && static_cast<uint64_t>(free_b) < need_vram; ++attempt) {
+        if (expert_cache_.active_slots() <= 0) break;
+        const uint64_t shortfall = (need_vram - static_cast<uint64_t>(free_b)) + (64ull << 20);
+        if (!expert_cache_.shrink_by_bytes(shortfall, expert_cache_vram_, /*allow_below_min=*/true)) break;
+        (void) cudaMemGetInfo(&free_b, &total_b);
+    }
+    if (static_cast<uint64_t>(free_b) < need_vram) {
+        rollback_cache();
+        return {model::Status::Refused,
+                "nemochonk: insufficient free VRAM for SWITCH_TRANSFORM (need " +
+                    std::to_string(need_vram >> 20) + " MiB, free " +
+                    std::to_string(static_cast<uint64_t>(free_b) >> 20) + " MiB)"};
+    }
+
+    void* next_slab = nullptr;
+    if (cudaMalloc(&next_slab, next_slab_bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        rollback_cache();
+        return {model::Status::Refused,
+                "nemochonk: cudaMalloc failed for SWITCH_TRANSFORM slab (" +
+                    std::to_string(next_slab_bytes >> 20) + " MiB)"};
+    }
+
+    // 4. Stream `repack_descs_` from .safetensors (OS page cache warm) into `next_slab`.
+    std::vector<uint8_t> src_buf;
+    std::vector<uint8_t> dst_buf;
+    std::unordered_map<std::string, std::ifstream> shard_files;
+    uint8_t* next_base = static_cast<uint8_t*>(next_slab);
+    auto abort_switch = [&](const std::string& msg) -> model::Result {
+        cudaFree(next_slab);
+        rollback_cache();
+        return {model::Status::Error, msg};
+    };
+
+    for (size_t i = 0; i < repack_descs_.size(); ++i) {
+        const auto& rd = repack_descs_[i];
+        const auto& pr = plan[i];
+        auto& f = shard_files[rd.shard_path];
+        if (!f.is_open()) {
+            f.open(rd.shard_path, std::ios::binary);
+            if (!f.is_open()) {
+                return abort_switch("nemochonk: SWITCH_TRANSFORM failed to open shard " + rd.shard_path);
+            }
+        }
+        f.seekg(static_cast<std::streamoff>(rd.file_offset), std::ios::beg);
+        if (!f.good()) {
+            return abort_switch("nemochonk: SWITCH_TRANSFORM seek failed for " + rd.name);
+        }
+        if (src_buf.size() < rd.bf16_bytes) src_buf.resize(rd.bf16_bytes);
+        f.read(reinterpret_cast<char*>(src_buf.data()), static_cast<std::streamsize>(rd.bf16_bytes));
+        if (!f.good()) {
+            return abort_switch("nemochonk: SWITCH_TRANSFORM read failed for " + rd.name);
+        }
+        if (pr.to_mxfp8) {
+            if (dst_buf.size() < pr.out_bytes) dst_buf.resize(pr.out_bytes);
+            const uint64_t src_row_b = static_cast<uint64_t>(rd.cols) * 2ull;
+            const uint64_t dst_row_b = static_cast<uint64_t>(rd.cols / 128) * 132ull;
+            const int n_threads = std::min<int>(
+                std::max<int>(1, static_cast<int>(std::thread::hardware_concurrency())),
+                std::max<int>(1, rd.rows / 256));
+            if (n_threads > 1 && rd.bf16_bytes >= (4ull << 20)) {
+                std::atomic<bool> repack_ok{true};
+                std::string first_err;
+                std::mutex err_mu;
+                std::vector<std::thread> workers;
+                workers.reserve(static_cast<size_t>(n_threads));
+                const int rows_per = ((rd.rows + n_threads - 1) / n_threads + 127) & ~127;
+                for (int ti = 0; ti < n_threads; ++ti) {
+                    const int r0 = ti * rows_per;
+                    if (r0 >= rd.rows) break;
+                    const int r1 = std::min(rd.rows, r0 + rows_per);
+                    const int rcnt = r1 - r0;
+                    workers.emplace_back([&, r0, rcnt]() {
+                        WeightRepackQuery wq{};
+                        wq.arch = "nemochonk";
+                        wq.tensor_name = rd.name.c_str();
+                        wq.src_fmt = static_cast<uint32_t>(ENGINE_FMT_BF16);
+                        wq.rows = rcnt;
+                        wq.cols = rd.cols;
+                        std::string rerr;
+                        if (new_xform->repack_weight_chunk(wq, src_buf.data() + static_cast<size_t>(r0) * src_row_b,
+                                                           static_cast<uint64_t>(rcnt) * src_row_b,
+                                                           dst_buf.data() + static_cast<size_t>(r0) * dst_row_b,
+                                                           static_cast<uint64_t>(rcnt) * dst_row_b, rerr) != 0) {
+                            repack_ok.store(false, std::memory_order_relaxed);
+                            std::lock_guard<std::mutex> lk(err_mu);
+                            if (first_err.empty()) first_err = std::move(rerr);
+                        }
+                    });
+                }
+                for (auto& w : workers) w.join();
+                if (!repack_ok.load(std::memory_order_relaxed)) {
+                    return abort_switch("nemochonk: SWITCH_TRANSFORM repack failed for " + rd.name + ": " + first_err);
+                }
+            } else {
+                WeightRepackQuery wq{};
+                wq.arch = "nemochonk";
+                wq.tensor_name = rd.name.c_str();
+                wq.src_fmt = static_cast<uint32_t>(ENGINE_FMT_BF16);
+                wq.rows = rd.rows;
+                wq.cols = rd.cols;
+                std::string rerr;
+                if (new_xform->repack_weight_chunk(wq, src_buf.data(), rd.bf16_bytes, dst_buf.data(), pr.out_bytes, rerr) != 0) {
+                    return abort_switch("nemochonk: SWITCH_TRANSFORM repack failed for " + rd.name + ": " + rerr);
+                }
+            }
+            if (cudaMemcpy(next_base + pr.off, dst_buf.data(), pr.out_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {  // sync-ok: in-place weight slab switch between requests
+                (void) cudaGetLastError();
+                return abort_switch("nemochonk: SWITCH_TRANSFORM H2D copy failed for " + rd.name);
+            }
+        } else {
+            if (cudaMemcpy(next_base + pr.off, src_buf.data(), pr.out_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {  // sync-ok: in-place weight slab switch between requests
+                (void) cudaGetLastError();
+                return abort_switch("nemochonk: SWITCH_TRANSFORM BF16 H2D copy failed for " + rd.name);
+            }
+        }
+    }
+
+    // 5. Atomic commit: swap DenseMatrix pointers/flags, free old slab, repack head screens, regrow expert cache.
+    for (size_t i = 0; i < repack_descs_.size(); ++i) {
+        const auto& rd = repack_descs_[i];
+        const auto& pr = plan[i];
+        rd.dst->planes = next_base + pr.off;
+        rd.dst->bf16 = !pr.to_mxfp8;
+    }
+    if (dense_repack_slab_) cudaFree(dense_repack_slab_);
+    dense_repack_slab_ = next_slab;
+    dense_repack_bytes_ = next_slab_bytes;
+    xform_ = std::move(new_xform);
+
+    if (head_screen_) {
+        if (output_weight_.bf16) {
+            moengine::kernels::mx_screen_pack_bf16(output_weight_.bf16_weights(), meta_.dim, meta_.vocab_size,
+                                                   head_screen_, nullptr);
+        } else {
+            moengine::kernels::mx_screen_pack(output_weight_.planes, meta_.dim, meta_.vocab_size, head_screen_, nullptr);
+        }
+        if (draft_head_screen_ && draft_head_rows_ > 0) {
+            if (output_weight_.bf16) {
+                moengine::kernels::mx_screen_pack_bf16(output_weight_.bf16_weights(), meta_.dim, draft_head_rows_,
+                                                       draft_head_screen_, nullptr);
+            } else {
+                moengine::kernels::mx_screen_pack(output_weight_.planes, meta_.dim, draft_head_rows_,
+                                                  draft_head_screen_, nullptr);
+            }
+        }
+    }
+
+    expert_cache_.regrow(expert_cache_vram_, vram_reserve_);
+    expert_cache_.sync_device_table(nullptr);
+    invalidate_all_kv_graphs();
+    (void) cudaDeviceSynchronize();  // sync-ok: in-place weight slab switch between requests
+
+    out.lossy = is_lossy;
+    out.effect_summary = effect_summary;
+    out.expert_slots = expert_cache_.active_slots();
+    out.gpu_weight_bytes = static_cast<int64_t>(weight_bytes_ + dense_repack_bytes_);
+    moengine::log::info("moengine nemochonk",
+                        "SWITCH_TRANSFORM complete: %s (dense slab %.2f GiB, expert_slots=%lld)",
+                        output_weight_.bf16 ? "BF16 base" : "MXFP8 :fast",
+                        static_cast<double>(dense_repack_bytes_) / (1024.0 * 1024.0 * 1024.0),
+                        static_cast<long long>(out.expert_slots));
     return {};
 }
 

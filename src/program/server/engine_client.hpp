@@ -269,6 +269,11 @@ public:
     /// Restores CUDA driver process checkpoint (if suspended) and sends `WAKE` to refill engine caches.
     ControlResult wake_process(std::map<std::string, std::string>& out_kv, std::string& out_err);
 
+    /// Sends `SWITCH_TRANSFORM <json>` between requests to switch base <-> :fast in place without unloading
+    /// the child process or host expert arena, updating cached `EngineInfo` on success.
+    ControlResult switch_transform(const std::string& payload_json, std::map<std::string, std::string>& out_kv,
+                                   std::string& out_err, int timeout_ms = 60000);
+
     /// Sends `TRACE` (safe even while batch slots are decoding) and waits for `TRACE path=...` or `TRACE ERR ...`.
     ControlResult run_trace_command(std::string& out_path, std::string& out_err, int timeout_ms = 15000);
 

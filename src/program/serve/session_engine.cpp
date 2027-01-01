@@ -1,4 +1,6 @@
 // src/program/serve/session_engine.cpp - the shared server over a model's ModelSession: one token per window.
+#include "moengine/json.hpp"
+#include "moengine/program/info_encoding.hpp"
 #include "moengine/core/gpu_mem_info.hpp"
 #include "session_engine.hpp"
 
@@ -423,6 +425,92 @@ public:
         ladder_.reset();   // the cache went whole: the residency ladder starts again after the wake
         memory_reply(-1, slots, &reply);
         std::fputs(reply.c_str(), stdout);
+    }
+    bool switch_transform_command(const std::string& payload_json, std::string& reply, std::string& e) override {
+        moengine::Json root;
+        std::string jerr;
+        if (!moengine::parse_json(payload_json, root, jerr) || !root.is_object()) {
+            e = "SWITCH_TRANSFORM: invalid JSON payload: " + jerr;
+            return false;
+        }
+        std::vector<std::pair<std::string, std::string>> transforms;
+        if (const auto* arr = root.get("transforms"); arr != nullptr) {
+            if (!arr->is_array()) {
+                e = "SWITCH_TRANSFORM: 'transforms' must be an array";
+                return false;
+            }
+            for (const auto& item : arr->items) {
+                if (!item.is_object()) continue;
+                const auto* nm = item.get("name");
+                if (!nm || !nm->is_string() || nm->s.empty()) continue;
+                std::string cfg = "{}";
+                if (const auto* cf = item.get("config"); cf != nullptr) {
+                    if (cf->is_string()) cfg = cf->s;
+                    else if (cf->is_object()) cfg = cf->dump();
+                }
+                transforms.emplace_back(nm->s, std::move(cfg));
+            }
+        }
+        uint64_t new_hash = 0;
+        if (const auto* h = root.get("transform_hash"); h != nullptr) {
+            if (h->is_int()) new_hash = static_cast<uint64_t>(h->i64());
+            else if (h->is_string() && !h->s.empty()) {
+                new_hash = std::strtoull(h->s.c_str(), nullptr, 10);
+            }
+        }
+        int new_spec = -1;
+        if (const auto* sp = root.get("spec"); sp != nullptr && sp->is_int()) {
+            new_spec = static_cast<int>(sp->i64());
+        }
+
+        moengine::model::TransformSwitchResult res;
+        if (const moengine::model::Result r = model_.switch_transform(transforms, res); !r.ok()) {
+            e = "SWITCH_TRANSFORM: " + r.message;
+            return false;
+        }
+
+        if (res.kv_stride_changed) {
+            if (conversations) conversations->clear();
+            if (radix) radix.emplace(radix_geometry);
+            for (auto& s : sessions_) {
+                if (s) s->kv_trim(0);
+            }
+        }
+
+        o.resolved_transforms = transforms;
+        o.transform_hash = new_hash;
+        o.effect_summary = res.effect_summary;
+        o.lossy.clear();
+        if (res.lossy && !transforms.empty()) {
+            for (const auto& [tn, tc] : transforms) {
+                (void) tc;
+                o.lossy.push_back(decltype(o.lossy)::value_type{"--transform " + tn, res.effect_summary});
+            }
+        }
+        if (new_spec >= 0) {
+            const int max_w = std::max(1, session().max_window());
+            o.spec = std::clamp(new_spec, 0, max_w);
+            const double off_card = session().off_card_expert_share();
+            const int win = o.spec > 0 ? std::min(o.spec, max_w) : max_w;
+            policy.emplace(win, 0.03, true, off_card);
+            bpolicy.emplace(win, 0.03, true, off_card);
+        }
+
+        const int64_t slots = res.expert_slots;
+        const int64_t w_mib = res.gpu_weight_bytes >= 0 ? (res.gpu_weight_bytes >> 20) : -1;
+        std::ostringstream oss;
+        oss << "SWITCH_TRANSFORM ok=1"
+            << " lossy=" << (res.lossy ? "1" : "0")
+            << " transform_hash=" << static_cast<unsigned long long>(o.transform_hash)
+            << " expert_slots=" << static_cast<long long>(slots)
+            << " gpu_weight_mib=" << static_cast<long long>(w_mib)
+            << " spec=" << o.spec;
+        if (!res.effect_summary.empty()) {
+            oss << " effect_summary=" << moengine::program::info_encode(res.effect_summary);
+        }
+        oss << "\n";
+        reply = oss.str();
+        return true;
     }
     // LEND_VRAM <mib>, RECLAIM_VRAM [mib], CACHE_INVENTORY, TRIM_CACHE <mib>: progressive shedding in 128 MiB granules
     // (moengine/core/residency_ladder.hpp).  One CACHE line per command.

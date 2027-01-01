@@ -173,7 +173,7 @@ public:
     uint64_t host_expert_arena_bytes() const { return host_expert_arena_bytes_; }
     uint64_t resident_host_expert_bytes() const { return resident_host_expert_bytes_; }
     bool host_expert_arena_pinned() const;
-    uint64_t weight_bytes() const { return weight_bytes_; }
+    uint64_t weight_bytes() const { return weight_bytes_ + dense_repack_bytes_; }
     uint64_t expert_cache_vram_bytes() const { return expert_cache_vram_.backed(); }
     uint64_t tok_embeddings_host_bytes() const { return tok_embeddings_host_bytes_; }
     uint64_t vision_host_bytes() const { return vision_encoder_.weights_bytes(); }
@@ -231,6 +231,9 @@ public:
     /// via MADV_DONTNEED (Linux, 0 SSD writes); on WAKE (low=false), reloads shed layers from .safetensors and
     /// regrows the VRAM expert cache.
     bool sleep_expert_cache_ram(bool low, int64_t& expert_slots, int64_t ram_keep_mib, std::string& err);
+    /// In-place base <-> :fast transform switch (`dense_mxfp8` slab swap with peak-VRAM-safe shrink + rollback).
+    model::Result switch_transform(const std::vector<std::pair<std::string, std::string>>& transforms,
+                                   model::TransformSwitchResult& out) override;
     /// Monotonic non-zero 24-bit window id shared across all sibling sessions that share `h_doorbell_`.
     uint32_t next_doorbell_win_seq() {
         doorbell_win_seq_ = (doorbell_win_seq_ + 1u) & 0x00ffffffu;
@@ -255,6 +258,18 @@ private:
 
     void* weight_dev_ = nullptr;
     uint64_t weight_bytes_ = 0;
+    struct RepackTensorDesc {
+        std::string name;
+        int32_t rows = 0;
+        int32_t cols = 0;
+        DenseMatrix* dst = nullptr;
+        std::string shard_path;
+        uint64_t file_offset = 0;
+        uint64_t bf16_bytes = 0;
+    };
+    void* dense_repack_slab_ = nullptr;
+    uint64_t dense_repack_bytes_ = 0;
+    std::vector<RepackTensorDesc> repack_descs_;
     uint8_t* head_screen_ = nullptr;        // 2-bit copy of full 262K output head (mx_screen)
     uint8_t* draft_head_screen_ = nullptr;  // 2-bit copy of top-33K frequency-ranked subset for MTP drafting
     int64_t draft_head_rows_ = 0;

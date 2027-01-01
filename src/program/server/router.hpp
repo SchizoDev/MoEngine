@@ -158,6 +158,10 @@ private:
         ModelEntryConfig cfg;
         std::unique_ptr<EngineClient> owned;
         EngineClient* ptr = nullptr;
+        int group_id = -1;            ///< SharedEngineGroup id (entries sharing model_path + canonical base args)
+        int group_owner_idx = -1;     ///< Entry index that owns the shared `EngineClient`
+        uint64_t transform_hash = 0;  ///< Canonical hash of transform args (0 = base)
+        std::string switch_payload_json;  ///< Pre-built JSON payload for `SWITCH_TRANSFORM`
         bool parked = false;
         int64_t parked_mib = 0;
         int64_t last_known_ram_mib = 0;

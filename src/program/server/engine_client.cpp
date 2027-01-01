@@ -507,6 +507,34 @@ EngineClient::ControlResult EngineClient::wake_process(std::map<std::string, std
     return rc;
 }
 
+EngineClient::ControlResult EngineClient::switch_transform(const std::string& payload_json,
+                                                           std::map<std::string, std::string>& out_kv,
+                                                           std::string& out_err, int timeout_ms) {
+    std::lock_guard<std::mutex> llk(lifecycle_mu_);
+    const std::string cmd = "SWITCH_TRANSFORM " + payload_json;
+    const auto rc = run_control_command(cmd, "SWITCH_TRANSFORM ", out_kv, out_err, timeout_ms);
+    if (rc == ControlResult::Ok) {
+        std::lock_guard<std::mutex> ilk(info_mu_);
+        if (auto it = out_kv.find("lossy"); it != out_kv.end()) {
+            info_.lossy = (it->second == "1" || it->second == "true");
+        }
+        if (auto it = out_kv.find("effect_summary"); it != out_kv.end()) {
+            info_.effect_summary = moengine::program::info_decode(it->second);
+        } else {
+            info_.effect_summary.clear();
+        }
+        if (auto it = out_kv.find("expert_slots"); it != out_kv.end()) {
+            const int64_t v = std::strtoll(it->second.c_str(), nullptr, 10);
+            if (v >= 0) info_.expert_slots = v;
+        }
+        if (auto it = out_kv.find("gpu_weight_mib"); it != out_kv.end()) {
+            const int64_t v = std::strtoll(it->second.c_str(), nullptr, 10);
+            if (v >= 0) info_.gpu_weight_bytes = v << 20;
+        }
+    }
+    return rc;
+}
+
 EngineInfo EngineClient::info_snapshot() const {
     std::lock_guard<std::mutex> lk(info_mu_);
     return info_;

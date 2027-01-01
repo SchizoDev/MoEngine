@@ -518,6 +518,15 @@ public:
     }
 };
 
+/// Result metadata returned by an in-place runtime transform switch (`SWITCH_TRANSFORM`).
+struct TransformSwitchResult {
+    bool lossy = false;
+    std::string effect_summary;
+    int64_t expert_slots = -1;
+    int64_t gpu_weight_bytes = -1;
+    bool kv_stride_changed = false;
+};
+
 /// A model and its sessions.  Its start runs in three steps (ModelAdapter::start): the model's plan, the one pass that
 /// places every byte the plan queued (core::place_start), and the model's attach.
 class LoadedModel {
@@ -534,6 +543,15 @@ public:
     /// Once every queued byte has landed: the model connects what the reads filled (prompt stages, copies made from the
     /// weights, checks of what was placed) and makes its sessions if plan() did not; they are then ready to run.
     virtual Result attach(const LoadRequest& req, std::vector<std::unique_ptr<ModelSession>>& sessions) = 0;
+    /// In-place runtime transform switch between requests (empty `transforms` reverts to faithful base mode).
+    /// Non-repacking architectures leave weights untouched and return Ok; weight-repacking architectures
+    /// swap their dedicated repack slab atomically with rollback safety.
+    virtual Result switch_transform(const std::vector<std::pair<std::string, std::string>>& transforms,
+                                    TransformSwitchResult& out) {
+        (void) transforms;
+        out = {};
+        return {};
+    }
     /// The model's gpu-mode peer (model/peer_hooks.hpp); null for a model that runs no peer.
     virtual PeerHooks* peer() const { return nullptr; }
     /// Card `card`'s part of a several-card run once loaded (0 = the main card), for the start line after the load

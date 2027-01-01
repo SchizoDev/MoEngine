@@ -1,12 +1,14 @@
 // src/program/server/router.cpp - Multi-model router, bounded swap drain, SLEEP/WAKE RAM parking, and RAM guard.
 #include "router.hpp"
 
+#include "moengine/json.hpp"
 #include "moengine/log.hpp"
 #include "moengine/platform/memory.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <climits>
+#include <unordered_map>
 
 namespace moengine::program::serve_cpp {
 
@@ -28,6 +30,99 @@ struct SwapBarrierGuard {
         cv.notify_all();
     }
 };
+struct PartitionedArgs {
+    std::string base_key;
+    uint64_t transform_hash = 0;
+    std::string switch_payload_json;
+};
+
+uint64_t fnv1a_64(const std::string& s) {
+    uint64_t h = 14695981039346656037ull;
+    for (unsigned char c : s) {
+        h ^= static_cast<uint64_t>(c);
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+/// Partitions `engine_args` into immutable `base_key` (all flags except `--plugin`, `--transform`,
+/// `--transform-config`, and `--spec`) and runtime-switchable `SWITCH_TRANSFORM` payload JSON.
+PartitionedArgs partition_engine_args(const std::string& model_path, const std::vector<std::string>& args) {
+    std::vector<std::string> base_parts;
+    std::vector<std::string> transforms;
+    std::string transform_cfg;
+    int spec_val = -1;
+
+    for (size_t i = 0; i < args.size(); ++i) {
+        const std::string& a = args[i];
+        auto take_next = [&](std::string& dst) -> bool {
+            if (i + 1 < args.size()) {
+                dst = args[++i];
+                return true;
+            }
+            return false;
+        };
+        if (a == "--plugin") {
+            std::string dummy;
+            (void) take_next(dummy);
+        } else if (a.rfind("--plugin=", 0) == 0) {
+            // runtime-switchable / ignored in base_key
+        } else if (a == "--transform") {
+            std::string v;
+            if (take_next(v) && !v.empty()) transforms.push_back(v);
+        } else if (a.rfind("--transform=", 0) == 0) {
+            std::string v = a.substr(12);
+            if (!v.empty()) transforms.push_back(v);
+        } else if (a == "--transform-config") {
+            (void) take_next(transform_cfg);
+        } else if (a.rfind("--transform-config=", 0) == 0) {
+            transform_cfg = a.substr(19);
+        } else if (a == "--spec") {
+            std::string v;
+            if (take_next(v)) spec_val = static_cast<int>(std::strtol(v.c_str(), nullptr, 10));
+        } else if (a.rfind("--spec=", 0) == 0) {
+            spec_val = static_cast<int>(std::strtol(a.c_str() + 7, nullptr, 10));
+        } else {
+            base_parts.push_back(a);
+        }
+    }
+
+    std::string base_key = model_path;
+    for (const auto& p : base_parts) {
+        base_key.push_back('\0');
+        base_key += p;
+    }
+
+    std::sort(transforms.begin(), transforms.end());
+    std::string hash_input;
+    for (const auto& t : transforms) {
+        hash_input += t;
+        hash_input.push_back('=');
+        hash_input += transform_cfg.empty() ? "{}" : transform_cfg;
+        hash_input.push_back(';');
+    }
+    const uint64_t thash = transforms.empty() ? 0ull : fnv1a_64(hash_input);
+
+    moengine::Json payload = moengine::Json::make_object();
+    moengine::Json tarr = moengine::Json::make_array();
+    for (const auto& t : transforms) {
+        moengine::Json item = moengine::Json::make_object();
+        item.set("name", moengine::Json::make_string(t));
+        item.set("config", moengine::Json::make_string(transform_cfg.empty() ? "{}" : transform_cfg));
+        tarr.push_back(std::move(item));
+    }
+    payload.set("transforms", std::move(tarr));
+    payload.set("transform_hash", moengine::Json::make_string(std::to_string(thash)));
+    if (spec_val >= 0) {
+        payload.set("spec", moengine::Json::make_int(spec_val));
+    }
+
+    PartitionedArgs out;
+    out.base_key = std::move(base_key);
+    out.transform_hash = thash;
+    out.switch_payload_json = payload.dump();
+    return out;
+}
 }  // namespace
 
 ModelLease::~ModelLease() {
@@ -77,11 +172,37 @@ ModelRouter::ModelRouter(EngineClient& external_engine) : external_mode_(true) {
 }
 
 ModelRouter::ModelRouter(ServeConfig cfg) : external_mode_(false), cfg_(std::move(cfg)) {
-    for (const auto& m : cfg_.models) {
+    std::unordered_map<std::string, int> group_by_base_key;
+    int next_group_id = 0;
+    for (size_t i = 0; i < cfg_.models.size(); ++i) {
+        const auto& m = cfg_.models[i];
         Entry e;
         e.cfg = m;
-        e.owned = std::make_unique<EngineClient>();
-        e.ptr = e.owned.get();
+        const PartitionedArgs pa = partition_engine_args(m.model_path, m.engine_args);
+        e.transform_hash = pa.transform_hash;
+        e.switch_payload_json = pa.switch_payload_json;
+
+        const bool can_share = m.override_argv.empty() && !m.model_path.empty();
+        int shared_owner = -1;
+        if (can_share) {
+            auto it = group_by_base_key.find(pa.base_key);
+            if (it != group_by_base_key.end()) {
+                shared_owner = it->second;
+            } else {
+                group_by_base_key.emplace(pa.base_key, static_cast<int>(i));
+            }
+        }
+
+        if (shared_owner >= 0) {
+            e.group_id = entries_[static_cast<size_t>(shared_owner)].group_id;
+            e.group_owner_idx = shared_owner;
+            e.ptr = entries_[static_cast<size_t>(shared_owner)].ptr;
+        } else {
+            e.group_id = next_group_id++;
+            e.group_owner_idx = static_cast<int>(i);
+            e.owned = std::make_unique<EngineClient>();
+            e.ptr = e.owned.get();
+        }
         ArbitratorModelSpec spec;
         spec.model_id = m.served_name;
         spec.priority = m.priority;
@@ -736,10 +857,56 @@ bool ModelRouter::activate_or_acquire(const std::string& requested_model, bool t
         }
         if (!drained) {
             out_err = "active model '" + outgoing.cfg.served_name + "' is busy; retry swap shortly";
+            if (out_status) *out_status = AcquireStatus::Busy;
             return false;
         }
-        if (!park_or_unload_swap_locked(outgoing_idx, out_err)) {
-            return false;
+
+        // In-place base <-> :fast switch within the same SharedEngineGroup (zero process unload / host-arena re-pin).
+        auto& target_in_group = entries_[static_cast<size_t>(idx)];
+        if (outgoing.group_id >= 0 && outgoing.group_id == target_in_group.group_id &&
+            target_in_group.ptr && target_in_group.ptr->alive() && target_in_group.ptr->ready() &&
+            !target_in_group.ptr->asleep()) {
+            std::map<std::string, std::string> skv;
+            std::string serr;
+            const auto src = target_in_group.ptr->switch_transform(target_in_group.switch_payload_json, skv, serr);
+            if (src == EngineClient::ControlResult::Ok) {
+                std::lock_guard<std::mutex> lk(mu_);
+                active_idx_ = idx;
+                target_in_group.parked = false;
+                target_in_group.last_used_seq = ++use_seq_;
+                target_in_group.last_used_ts = mono_now_s();
+                const auto info = target_in_group.ptr->info();
+                target_in_group.cached_lossy = info.lossy;
+                target_in_group.cached_effect_summary = info.effect_summary;
+                if (take_lease && out_lease) {
+                    ++target_in_group.in_flight_leases;
+                    *out_lease = ModelLease(this, idx, target_in_group.ptr, mod);
+                }
+                if (out_modifier) *out_modifier = mod;
+                out_engine = target_in_group.ptr;
+                if (out_status) *out_status = AcquireStatus::Ok;
+                moengine::log::info("moengine serve", "in-place SWITCH_TRANSFORM %s -> %s (lossy=%d)",
+                                    outgoing.cfg.served_name.c_str(), target_in_group.cfg.served_name.c_str(),
+                                    info.lossy ? 1 : 0);
+                return true;
+            }
+            if (src == EngineClient::ControlResult::Busy) {
+                out_err = serr.empty() ? "engine busy during SWITCH_TRANSFORM" : serr;
+                if (out_status) *out_status = AcquireStatus::Busy;
+                return false;
+            }
+            if (src != EngineClient::ControlResult::EngineDown) {
+                out_err = serr.empty() ? "SWITCH_TRANSFORM failed" : serr;
+                if (out_status) *out_status = AcquireStatus::Unavailable;
+                return false;
+            }
+            moengine::log::warn("moengine serve",
+                                "SWITCH_TRANSFORM failed with EngineDown (%s); falling back to cold-load",
+                                serr.c_str());
+        } else {
+            if (!park_or_unload_swap_locked(outgoing_idx, out_err)) {
+                return false;
+            }
         }
     }
 
@@ -1136,12 +1303,13 @@ ModelStatusRow ModelRouter::build_status_row_locked(size_t i, const std::string&
         if (!mod->lora_adapter.empty()) r.modifiers.push_back("lora:" + mod->lora_adapter);
     }
     r.active = (static_cast<int>(i) == active_idx_);
-    r.loaded = e.ptr && e.ptr->alive() && e.ptr->ready();
+    const bool ptr_live = e.ptr && e.ptr->alive() && e.ptr->ready();
+    r.loaded = ptr_live && (r.active || e.owned != nullptr);
     r.asleep = e.ptr && e.ptr->asleep();
     r.park_enabled = e.cfg.park;
     r.parked_mib = e.parked_mib;
 
-    if (r.loaded && e.ptr) {
+    if (r.active && ptr_live && e.ptr) {
         const auto info = e.ptr->info();
         e.cached_lossy = info.lossy;
         e.cached_effect_summary = info.effect_summary;

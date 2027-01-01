@@ -407,6 +407,28 @@ Flow Runtime::dispatch() {
         if (!asleep_) stats_tick(true);
         return Flow::next;
     }
+    // SWITCH_TRANSFORM <json>: in-place runtime switch between base and :fast transform modes (and optional --spec)
+    // between requests without unloading the child process or host expert arena.
+    if (line == "SWITCH_TRANSFORM" || line.rfind("SWITCH_TRANSFORM ", 0) == 0) {
+        std::string serr;
+        std::string sreply;
+        if (asleep_) {
+            serr = "SWITCH_TRANSFORM: engine is asleep; send WAKE first";
+        } else if (batch_on()) {
+            serr = "SWITCH_TRANSFORM: not while batch slots are decoding";
+        } else {
+            const std::string payload = line.size() > 17 ? line.substr(17) : "{}";
+            const BusyScope busy_scope("switch_transform");
+            (void) switch_transform_command(payload, sreply, serr);
+        }
+        if (!serr.empty()) {
+            std::printf("ERR %s\n", serr.c_str());
+        } else {
+            std::fputs(sreply.c_str(), stdout);
+        }
+        std::fflush(stdout);
+        return Flow::next;
+    }
     if (line == "STATS") {   // the server's console: XSLOT and XMAP lines from now on (console_stats.hpp)
         if (asleep_) {
             std::printf("ERR STATS: engine is asleep; send WAKE first\n");
