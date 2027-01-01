@@ -321,8 +321,10 @@ public:
     static constexpr int kRun = 4, kMinSamples = 2, kRefreshRuns = 32, kBackoffMax = 8;
     explicit RoundArms(double arm1_margin = 0.0, int64_t refresh_runs = kRefreshRuns,
                        int64_t backoff_max = kBackoffMax, KlassFn klass_fn = GroupPolicy::klass,
-                       const char* const* class_labels = nullptr, int class_label_count = 0)
+                       const char* const* class_labels = nullptr, int class_label_count = 0,
+                       double skip_retry_ratio = 0.0)
         : arm1_margin_(arm1_margin),
+          skip_retry_ratio_(skip_retry_ratio),
           refresh_runs_(refresh_runs),
           backoff_max_(backoff_max),
           klass_fn_(klass_fn ? klass_fn : GroupPolicy::klass),
@@ -391,11 +393,18 @@ private:
         if (n_[key][1] < kMinSamples) { arm_retry_ = false; return 1; }
         const int best = value_[key][1] > value_[key][0] * (1.0 + arm1_margin_) ? 1 : 0;
         if (runs_[key] < due_[key]) { arm_retry_ = false; return best; }
+        if (best == 0 && skip_retry_ratio_ > 0.0 && value_[key][1] > 0.0 &&
+            value_[key][0] >= value_[key][1] * skip_retry_ratio_) {
+            due_[key] = runs_[key] + refresh_runs_ * backoff_max_;
+            arm_retry_ = false;
+            return 0;
+        }
         retry_ = true;
         arm_retry_ = true;
         return 1 - best;
     }
     double arm1_margin_ = 0.0;
+    double skip_retry_ratio_ = 0.0;
     int64_t refresh_runs_ = kRefreshRuns;
     int64_t backoff_max_ = kBackoffMax;
     KlassFn klass_fn_ = GroupPolicy::klass;
@@ -435,10 +444,13 @@ private:
 class SerialPolicy : public RoundArms {
 public:
     static constexpr double kSerialMargin = 0.15;
+    static constexpr double kSerialSkipRetryRatio = 1.5;
     static constexpr int64_t kSerialRefreshRuns = 64;
     static constexpr int64_t kSerialBackoffMax = 16;
     static constexpr int kSerialSliceRounds = 16;
-    SerialPolicy() : RoundArms(kSerialMargin, kSerialRefreshRuns, kSerialBackoffMax) {}
+    SerialPolicy()
+        : RoundArms(kSerialMargin, kSerialRefreshRuns, kSerialBackoffMax, GroupPolicy::klass, nullptr, 0,
+                    kSerialSkipRetryRatio) {}
     bool batch(int slots) { return first(slots); }
 };
 

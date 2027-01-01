@@ -480,6 +480,7 @@ int run_session_model(moengine::program::CommonOptions& o, const moengine::model
         lreq.vision = o.vision;
         lreq.vision_ssd = o.vision_ssd;
         lreq.expert_profile = o.expert_profile;
+        lreq.expert_profile_save = o.expert_profile_save;
         std::string key = profile_key(file->meta());
         if (key.empty()) {
             // Direct sources (e.g. a Hugging Face checkpoint directory) carry no gguf_kv block; derive the

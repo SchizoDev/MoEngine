@@ -136,6 +136,9 @@ public:
     bool sample_expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed,
                            size_t max_samples = 240);
 
+    /// Exports exact per-expert VRAM residency (`1 = resident, 0 = RAM`) and frequency heat for `.prof` saving.
+    bool snapshot_learned_state(std::vector<uint8_t>& resident, std::vector<double>& heat) const;
+
     /// Whole `extent_step`-aligned bytes releasable above `min_slots`.
     uint64_t releasable_bytes(uint64_t backed_bytes) const;
 

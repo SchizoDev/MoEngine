@@ -107,6 +107,7 @@ struct LoadRequest {
     bool vision = false;              ///< --vision: requests may carry images (each slot keeps buffers for one)
     bool vision_ssd = false;          ///< --vision-ssd (dynamic-ssd): unpinned on-demand read-only load, shed via MADV_DONTNEED
     std::string expert_profile;       ///< the routing order of the experts (empty: the file's own order)
+    std::string expert_profile_save;  ///< --expert-profile-save: write learned expert residency/routing order on exit
     int expert_cache = 0;             ///< VRAM expert slots over all layers (0 or -1: from the free memory)
     uint64_t resident_budget = 0;     ///< bytes the RAM tier may take (0: from the free memory)
     int pool_workers = 0;             ///< CPU pool workers (0: the start-up pick, program::auto_pool_workers)

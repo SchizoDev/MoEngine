@@ -494,6 +494,7 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
                 o.lora_adapters.push_back(s.name + "=" + s.path);
         }
         else if (a == "--expert-profile") o.expert_profile = next("--expert-profile");
+        else if (a == "--expert-profile-save") o.expert_profile_save = next("--expert-profile-save");
         else if (a == "--resident-budget-gib") {
             const char* raw = next("--resident-budget-gib");
             char* end = nullptr;

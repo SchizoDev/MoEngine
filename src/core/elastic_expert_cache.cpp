@@ -645,6 +645,19 @@ bool ElasticExpertCache::sample_expert_map(int64_t& total, std::vector<uint8_t>&
     return true;
 }
 
+bool ElasticExpertCache::snapshot_learned_state(std::vector<uint8_t>& resident, std::vector<double>& heat) const {
+    const size_t n = expert_to_slot_.size();
+    if (n == 0) return false;
+    resident.assign(n, 0u);
+    heat.assign(n, 0.0);
+    for (size_t i = 0; i < n; ++i) {
+        const int slot = expert_to_slot_[i];
+        resident[i] = (slot >= 0 && slot < active_slots_) ? 1u : 0u;
+        heat[i] = (i < expert_freq_.size()) ? static_cast<double>(expert_freq_[i]) : 0.0;
+    }
+    return true;
+}
+
 uint64_t ElasticExpertCache::releasable_bytes(uint64_t backed_bytes) const {
     if (backed_bytes == 0 || max_slots_ <= 0 || blob_bytes_ == 0) return 0;
     const uint64_t min_bytes = static_cast<uint64_t>(min_slots_) * blob_bytes_;

@@ -274,6 +274,8 @@ private:
     uint64_t host_kv_budget_bytes_ = 0;
     bool host_kv_budget_given_ = false;
     int expert_cache_floor_slots_ = 0;
+    std::string expert_profile_save_;
+    int expert_profile_layers_ = 0;
     std::vector<NemochonkSession*> kv_sessions_;
 
     DenseMatrix output_weight_;
