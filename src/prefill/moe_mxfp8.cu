@@ -285,10 +285,12 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
             dst[0] = __ldg(tile + g_row);
             const size_t out_off = (size_t) ((g_row & ~31) >> 1) + (size_t) (g_row & 15);
             const int shift = (g_row & 16) ? 4 : 0;
+            // mma_mxfp8 expects ggml split MXFP4 (lo nibble = col j, hi nibble = col j+16), while
+            // col-major tiled W2 stores interleaved columns linearly at col 0..31.
 #pragma unroll
             for (int j = 0; j < 16; ++j) {
-                const uint8_t bl = __ldg(tile_cols + (size_t) (2 * j + 0) * col_bytes + out_off);
-                const uint8_t bh = __ldg(tile_cols + (size_t) (2 * j + 1) * col_bytes + out_off);
+                const uint8_t bl = __ldg(tile_cols + (size_t) j * col_bytes + out_off);
+                const uint8_t bh = __ldg(tile_cols + (size_t) (j + 16) * col_bytes + out_off);
                 dst[1 + j] = (uint8_t) (((bl >> shift) & 0x0Fu) | (((bh >> shift) & 0x0Fu) << 4));
             }
         }
