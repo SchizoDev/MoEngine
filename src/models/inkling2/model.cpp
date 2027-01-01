@@ -5,6 +5,7 @@
 #include "models/inkling2/vision.hpp"
 
 #include "moengine/core/diag.hpp"
+#include "moengine/core/expert_cache.hpp"
 #include "moengine/log.hpp"
 #include "moengine/safetensors/quant_pack.hpp"
 #include "models/inkling2/session.hpp"
@@ -284,6 +285,46 @@ bool load_f32_tensor_host(const st::ShardIndex& index, const std::string& name, 
 InklingModel::InklingModel() = default;
 
 InklingModel::~InklingModel() {
+    if (!expert_profile_save_.empty()) {
+        if (meta_.n_nvfp4_layers > 0 && meta_.n_routed_experts > 0 && nvfp4_cache_.max_slots() > 0) {
+            std::vector<uint8_t> resident;
+            std::vector<double> heat;
+            if (nvfp4_cache_.snapshot_learned_state(resident, heat) &&
+                resident.size() ==
+                    static_cast<size_t>(meta_.n_nvfp4_layers) * static_cast<size_t>(meta_.n_routed_experts)) {
+                const auto ranked =
+                    core::rank_learned_profile(meta_.n_nvfp4_layers, meta_.n_routed_experts, resident, heat, {});
+                std::string perr;
+                if (core::write_expert_profile(expert_profile_save_, meta_.n_nvfp4_layers, meta_.n_routed_experts,
+                                               ranked, perr)) {
+                    moengine::log::info("moengine inkling2", "NVFP4 expert profile saved to %s (%dx%d)",
+                                        expert_profile_save_.c_str(), meta_.n_nvfp4_layers, meta_.n_routed_experts);
+                } else {
+                    moengine::log::warn("moengine inkling2", "could not save NVFP4 expert profile to %s: %s",
+                                        expert_profile_save_.c_str(), perr.c_str());
+                }
+            }
+        }
+        if (meta_.n_mxfp8_layers > 0 && meta_.n_routed_experts > 0 && mxfp8_cache_.max_slots() > 0) {
+            const std::string mx8_path = expert_profile_save_ + ".mxfp8";
+            std::vector<uint8_t> resident;
+            std::vector<double> heat;
+            if (mxfp8_cache_.snapshot_learned_state(resident, heat) &&
+                resident.size() ==
+                    static_cast<size_t>(meta_.n_mxfp8_layers) * static_cast<size_t>(meta_.n_routed_experts)) {
+                const auto ranked =
+                    core::rank_learned_profile(meta_.n_mxfp8_layers, meta_.n_routed_experts, resident, heat, {});
+                std::string perr;
+                if (core::write_expert_profile(mx8_path, meta_.n_mxfp8_layers, meta_.n_routed_experts, ranked, perr)) {
+                    moengine::log::info("moengine inkling2", "MXFP8 expert profile saved to %s (%dx%d)",
+                                        mx8_path.c_str(), meta_.n_mxfp8_layers, meta_.n_routed_experts);
+                } else {
+                    moengine::log::warn("moengine inkling2", "could not save MXFP8 expert profile to %s: %s",
+                                        mx8_path.c_str(), perr.c_str());
+                }
+            }
+        }
+    }
     if (device_id_ >= 0) (void)cudaSetDevice(device_id_);
     drain_all_sessions();
     wait_dma_host();
@@ -414,6 +455,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     pool_workers_ = req.pool_workers;
     pool_affinity_ = req.pool_affinity;
     diag_tier_vram_ = req.diag_tier_vram;
+    expert_profile_save_ = req.expert_profile_save;
     if (req.kv_budget.expert_cache_min_gib >= 0.0) {
         expert_cache_min_bytes_ =
             static_cast<uint64_t>(req.kv_budget.expert_cache_min_gib * static_cast<double>(1ull << 30));
@@ -783,7 +825,25 @@ model::Result InklingModel::attach(const model::LoadRequest& req,
         });
         nvfp4_cache_.set_drain_hook(drain_cb);
         if (active_slots > 0 && nvfp4_host_arena_) {
-            nvfp4_cache_.prewarm_default(nvfp4_host_arena_, nvfp4_layer_bytes_, dma_stream_);
+            bool prewarmed = false;
+            if (!req.expert_profile.empty()) {
+                const std::vector<float> weights(static_cast<size_t>(meta_.n_nvfp4_layers), 1.0f);
+                int placed = 0;
+                std::string perr;
+                if (nvfp4_cache_.prewarm_profile(req.expert_profile, weights, meta_.num_experts_per_tok,
+                                                 nvfp4_host_arena_, nvfp4_layer_bytes_, dma_stream_, placed, perr)) {
+                    prewarmed = true;
+                    moengine::log::info("moengine inkling2", "expert profile (NVFP4): %s (%d experts placed)",
+                                        req.expert_profile.c_str(), placed);
+                } else {
+                    moengine::log::warn("moengine inkling2",
+                                        "NVFP4 expert profile %s could not be used (%s); pre-warming in ID order",
+                                        req.expert_profile.c_str(), perr.empty() ? "invalid" : perr.c_str());
+                }
+            }
+            if (!prewarmed) {
+                nvfp4_cache_.prewarm_default(nvfp4_host_arena_, nvfp4_layer_bytes_, dma_stream_);
+            }
         }
         nvfp4_cache_.sync_device_table(dma_stream_);
     }
@@ -812,7 +872,26 @@ model::Result InklingModel::attach(const model::LoadRequest& req,
         });
         mxfp8_cache_.set_drain_hook(drain_cb);
         if (active_slots > 0 && mxfp8_host_arena_) {
-            mxfp8_cache_.prewarm_default(mxfp8_host_arena_, mxfp8_layer_bytes_, dma_stream_);
+            bool prewarmed = false;
+            if (!req.expert_profile.empty()) {
+                const std::string mx8_path = req.expert_profile + ".mxfp8";
+                const std::vector<float> weights(static_cast<size_t>(meta_.n_mxfp8_layers), 1.0f);
+                int placed = 0;
+                std::string perr;
+                if (mxfp8_cache_.prewarm_profile(mx8_path, weights, meta_.num_experts_per_tok,
+                                                 mxfp8_host_arena_, mxfp8_layer_bytes_, dma_stream_, placed, perr)) {
+                    prewarmed = true;
+                    moengine::log::info("moengine inkling2", "expert profile (MXFP8): %s (%d experts placed)",
+                                        mx8_path.c_str(), placed);
+                } else {
+                    moengine::log::warn("moengine inkling2",
+                                        "MXFP8 expert profile %s could not be used (%s); pre-warming in ID order",
+                                        mx8_path.c_str(), perr.empty() ? "invalid" : perr.c_str());
+                }
+            }
+            if (!prewarmed) {
+                mxfp8_cache_.prewarm_default(mxfp8_host_arena_, mxfp8_layer_bytes_, dma_stream_);
+            }
         }
         mxfp8_cache_.sync_device_table(dma_stream_);
     }

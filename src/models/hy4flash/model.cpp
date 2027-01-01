@@ -194,6 +194,25 @@ struct DeviceArenaBuilder {
 // ---- Hy4Model ----
 
 Hy4Model::~Hy4Model() {
+    if (!expert_profile_save_.empty() && meta_.n_moe_layers > 0 && meta_.n_routed_experts > 0 &&
+        expert_cache_.max_slots() > 0) {
+        std::vector<uint8_t> resident;
+        std::vector<double> heat;
+        if (expert_cache_.snapshot_learned_state(resident, heat) &&
+            resident.size() == static_cast<size_t>(meta_.n_moe_layers) * static_cast<size_t>(meta_.n_routed_experts)) {
+            const auto ranked =
+                core::rank_learned_profile(meta_.n_moe_layers, meta_.n_routed_experts, resident, heat, {});
+            std::string perr;
+            if (core::write_expert_profile(expert_profile_save_, meta_.n_moe_layers, meta_.n_routed_experts, ranked,
+                                           perr)) {
+                moengine::log::info("moengine hy4flash", "expert profile saved to %s (%dx%d)",
+                                    expert_profile_save_.c_str(), meta_.n_moe_layers, meta_.n_routed_experts);
+            } else {
+                moengine::log::warn("moengine hy4flash", "could not save expert profile to %s: %s",
+                                    expert_profile_save_.c_str(), perr.c_str());
+            }
+        }
+    }
     if (device_id_ >= 0) (void)cudaSetDevice(device_id_);
     if (vision_cuda_encoder_) {
         vision_cuda_encoder_->detach();
@@ -711,6 +730,7 @@ model::Result Hy4Model::attach(const model::LoadRequest& req,
         }
     }
     diag_no_gpu_tier_ = (req.diag_tier_vram == 0);
+    expert_profile_save_ = req.expert_profile_save;
 
     if (meta_.n_moe_layers > 0 && meta_.n_routed_experts > 0) {
         expert_cache_.init_device_table(meta_.n_moe_layers, meta_.n_routed_experts);

@@ -204,6 +204,7 @@ private:
     core::ElasticExpertCache mxfp8_cache_;
 
     void* dma_stream_ = nullptr;
+    std::string expert_profile_save_;
     std::unique_ptr<DsparkWeights> dspark_;
     std::unique_ptr<InklingVisionEncoder> vision_;
     int spec_window_ = 1;

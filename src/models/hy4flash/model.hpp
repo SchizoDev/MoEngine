@@ -282,6 +282,7 @@ private:
     bool compute_read_pending_ = false;
     uint32_t doorbell_win_seq_ = 0;
     bool diag_no_gpu_tier_ = false;  // --diag-tier-vram 0: CPU-only experts (no cache, no PCIe decode fetch)
+    std::string expert_profile_save_;
     model::BatchShared batch_shared_;
 };
 
