@@ -79,6 +79,7 @@ struct Product {
     float gate_softcap = 0.0f;          ///< > 0: cg * tanh(g / cg) * sigmoid(g) * cu * tanh(u / cu)
     float up_softcap = 0.0f;
     bool w_mxfp4 = false;               ///< the weights in MXFP4 blocks (17 bytes a 32 values), the plain product only
+    bool w_mxfp4_colmajor = false;      ///< with w_mxfp4: weights are col-major tiled (`repack_mxfp4_w2_colmajor`)
     bool w_fp8_b128 = false;            ///< the weights in FP8_B128 blocks (132 B: FP32 d + 128 E4M3); activations use per-128 FP32 scales
     /// The plain product's rows through the squared ReLU with a tanh soft clamp, h = max(c tanh(y / c), 0)^2 (c =
     /// relu2_cap), rounded into MXFP8 activation planes of `relu2_rows` rows of w_rows values (act_bytes(relu2_rows,

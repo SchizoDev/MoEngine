@@ -252,7 +252,7 @@ __device__ __forceinline__ int b_tile_row(int warp_n, int r) {
     return SWIGLU ? (r < 2 ? warp_n * 16 + r * 8 : 64 + warp_n * 16 + (r - 2) * 8) : warp_n * 32 + r * 8;
 }
 
-template <bool GATHER, bool SWIGLU, bool W4>
+template <bool GATHER, bool SWIGLU, bool W4, bool W4COL = false>
 __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, const int32_t* tok_s, int ntiles,
                                            int brow0, int cnt, int first, const uint8_t* a_codes,
                                            const uint8_t* a_scales, int w_cols, const uint8_t* w_src,
@@ -270,7 +270,29 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
         const int src_row = GATHER ? tok_s[r] : (brow0 + (first + r < cnt ? r : 0));
         cp_async4(as + kACodeBytes + r * 4, a_scales + (size_t) src_row * (size_t) (w_cols >> 5) + (size_t) kt * 4);
     }
-    if constexpr (W4) {
+    if constexpr (W4 && W4COL) {
+        // Reconstruct row-major MXFP4 tiles from bit-exact col-major tiled W2 layout directly into smem.
+        const int w_rows = half * 2;
+        const size_t col_bytes = (size_t) half;
+        const size_t tile_bytes = (size_t) w_rows * kB4Block;
+        for (int i = threadIdx.x; i < kBR * 4; i += kThreads) {
+            const int row = i >> 2;
+            const int ks = i & 3;
+            const int g_row = rb * kBR + row;
+            const uint8_t* tile = w_src + (size_t) (kt * 4 + ks) * tile_bytes;
+            const uint8_t* tile_cols = tile + (size_t) w_rows;
+            uint8_t* dst = bs + row * kB4Row + ks * kB4Block;
+            dst[0] = __ldg(tile + g_row);
+            const size_t out_off = (size_t) ((g_row & ~31) >> 1) + (size_t) (g_row & 15);
+            const int shift = (g_row & 16) ? 4 : 0;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const uint8_t bl = __ldg(tile_cols + (size_t) (2 * j + 0) * col_bytes + out_off);
+                const uint8_t bh = __ldg(tile_cols + (size_t) (2 * j + 1) * col_bytes + out_off);
+                dst[1 + j] = (uint8_t) (((bl >> shift) & 0x0Fu) | (((bh >> shift) & 0x0Fu) << 4));
+            }
+        }
+    } else if constexpr (W4) {
         for (int i = threadIdx.x; i < kBR * (kB4Row / 4); i += kThreads) {
             const int row = i / (kB4Row / 4), w = i - row * (kB4Row / 4);
             cp_async4(bs + row * kB4Row + 4 * w,
@@ -286,7 +308,7 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
     }
 }
 
-template <bool GATHER, bool SWIGLU, bool W4, bool B128 = false>
+template <bool GATHER, bool SWIGLU, bool W4, bool B128 = false, bool W4COL = false>
 __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
     extern __shared__ __align__(1024) uint8_t smem[];
     __shared__ int32_t tok_s[kBT];
@@ -338,14 +360,14 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
 #pragma unroll
     for (int s0 = 0; s0 < NS - 1; ++s0) {
         if (s0 < nkt)
-            load_stage<GATHER, SWIGLU, W4>(s0, s0, smem, tok_s, ntiles, brow0, cnt, first, a.a_codes, a.a_scales, a.w_cols,
+            load_stage<GATHER, SWIGLU, W4, W4COL>(s0, s0, smem, tok_s, ntiles, brow0, cnt, first, a.a_codes, a.a_scales, a.w_cols,
                                        w_src, row_bytes, rb, a.half);
         cp_commit();
     }
 
     for (int kt = 0; kt < nkt; ++kt) {
         if (kt + NS - 1 < nkt)
-            load_stage<GATHER, SWIGLU, W4>((kt + NS - 1) % NS, kt + NS - 1, smem, tok_s, ntiles, brow0, cnt, first,
+            load_stage<GATHER, SWIGLU, W4, W4COL>((kt + NS - 1) % NS, kt + NS - 1, smem, tok_s, ntiles, brow0, cnt, first,
                                        a.a_codes, a.a_scales, a.w_cols, w_src, row_bytes, rb, a.half);
         cp_commit();
         cp_wait<NS - 1>();
@@ -795,8 +817,13 @@ void run(const Product& p, void* stream) {
             moengine::log::error("moengine", "prefill mxfp8: MXFP4 weights take the plain product");
             return;
         }
-        if (p.ids) gemm_kernel<true, false, true, false><<<grid, kThreads, kSmemBytes4, s>>>(a);
-        else       gemm_kernel<false, false, true, false><<<grid, kThreads, kSmemBytes4, s>>>(a);
+        if (p.w_mxfp4_colmajor) {
+            if (p.ids) gemm_kernel<true, false, true, false, true><<<grid, kThreads, kSmemBytes4, s>>>(a);
+            else       gemm_kernel<false, false, true, false, true><<<grid, kThreads, kSmemBytes4, s>>>(a);
+        } else {
+            if (p.ids) gemm_kernel<true, false, true, false, false><<<grid, kThreads, kSmemBytes4, s>>>(a);
+            else       gemm_kernel<false, false, true, false, false><<<grid, kThreads, kSmemBytes4, s>>>(a);
+        }
     } else if (p.w_fp8_b128) {
         if (p.ids && p.swiglu)  gemm_kernel<true, true, false, true><<<grid, kThreads, kSmemBytes, s>>>(a);
         else if (!p.ids && p.swiglu) gemm_kernel<false, true, false, true><<<grid, kThreads, kSmemBytes, s>>>(a);

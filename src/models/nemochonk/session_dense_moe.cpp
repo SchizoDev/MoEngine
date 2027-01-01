@@ -262,7 +262,6 @@ void NemochonkSession::dense_linear3(const float* x, const DenseMatrix& w0, floa
 bool NemochonkSession::run_moe_mx8_batch(const void* const* d_w1_ptrs, const void* const* d_w2_ptrs,
                                          const int32_t* d_bounds, const int32_t* d_tokens, const int32_t* d_slots,
                                          int ng, int np, int max_rows, void* stream, std::string& err) {
-    (void) d_w2_ptrs;
     (void) max_rows;
     if (ng <= 0 || np <= 0) return true;
     const auto& m = model_.meta();
@@ -287,12 +286,27 @@ bool NemochonkSession::run_moe_mx8_batch(const void* const* d_w1_ptrs, const voi
         w1.dst = d_mx8_grp_h_;
         w1.ld_dst = ff_dim;
         w1.w_mxfp4 = true;
+        // Fused squared-ReLU epilogue writes MXFP8 H planes directly from the W1 accumulator.
+        w1.relu2_act = d_mx8_grp_hq_;
+        w1.relu2_rows = np;
+        w1.relu2_cap = m.squared_relu_clamp;
         mx8::run(w1, stream);
 
-        kernels::clamped_relu2_inplace(d_mx8_grp_h_, static_cast<int64_t>(np) * ff_dim, m.squared_relu_clamp, stream);
-        moengine::kernels::mxfp4_expert_w2_colmajor_sparse(d_mx8_grp_h_, d_w1_ptrs, d_bounds, d_tokens, nullptr,
-                                                           nullptr, latent_dim, ff_dim, ng, nullptr, d_slots,
-                                                           d_prefill_slots_, stream);
+        mx8::Product w2 = w1;
+        w2.blobs = reinterpret_cast<const unsigned long long*>(d_w2_ptrs);
+        w2.w_rows = latent_dim;
+        w2.w_cols = ff_dim;
+        w2.w_mxfp4_colmajor = true;
+        w2.act = d_mx8_grp_hq_;
+        w2.act_rows = np;
+        w2.relu2_act = nullptr;
+        w2.relu2_rows = 0;
+        w2.relu2_cap = 0.0f;
+        w2.dst = d_mx8_grp_out_;
+        w2.ld_dst = latent_dim;
+        mx8::run(w2, stream);
+
+        kernels::scatter_rows_to_slots(d_mx8_grp_out_, d_slots, d_prefill_slots_, np, latent_dim, stream);
         return true;
     }
 
