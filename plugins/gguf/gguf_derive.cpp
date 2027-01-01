@@ -534,7 +534,6 @@ float f16_to_f32(uint16_t bits) {
     return f;
 }
 
-#if defined(MOENGINE_GGUF_HAS_CUDA)
 uint16_t f32_to_bf16_round(float f) {
     uint32_t u = 0;
     std::memcpy(&u, &f, 4);
@@ -544,6 +543,7 @@ uint16_t f32_to_bf16_round(float f) {
     return static_cast<uint16_t>(u >> 16);
 }
 
+#if defined(MOENGINE_GGUF_HAS_CUDA)
 void convert_raw_to_bf16(const uint8_t* src, uint32_t dtype, size_t n, uint16_t* dst) {
     if (dtype == 30) {
         std::memcpy(dst, src, n * 2u);
