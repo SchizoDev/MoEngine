@@ -223,9 +223,20 @@ private:
     int packed_cols_ = 0;
     int packed_T_ = 0;
 
-    // Persistent per-conversation state (owned per slot)
+    // Persistent per-conversation state (owned per slot).
+    // Slot 0 stays eagerly resident; slots 1..N back GDP recurrent state with demand-allocated VMM
+    // (`gdp_conv_array_` / `gdp_ssm_array_`) so idle concurrent slots return ~2.4 GiB to ExpertVramCache.
     float* gdp_conv_state_ = nullptr;  // [n_gdp, channels, conv_kernel - 1]
     float* gdp_ssm_state_ = nullptr;   // [n_gdp, n_v_heads, v_dim, qk_dim]
+    core::ElasticArray gdp_conv_array_;
+    core::ElasticArray gdp_ssm_array_;
+    uint64_t gdp_conv_bytes_ = 0;
+    uint64_t gdp_ssm_bytes_ = 0;
+    bool gdp_elastic_ = false;
+    bool gdp_state_backed() const {
+        return !gdp_elastic_ || (gdp_conv_array_.backed() >= gdp_conv_bytes_ && gdp_ssm_array_.backed() >= gdp_ssm_bytes_);
+    }
+    model::Result ensure_gdp_state_res();
     // Per-128 pow2-scaled FP8 E4M3 DSA KV: each layer's unified KV row (528 B) and indexer K row (132 B) virtual
     // ranges are [max_ctx, row bytes], backed as the conversation grows. When concurrent KV growth would push
     // ExpertVramCache below its protection floor, `dsa_kv` (+ `mtp_kv`) spills to demand-committed pinned UVA RAM

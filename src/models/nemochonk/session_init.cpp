@@ -163,8 +163,13 @@ NemochonkSession::~NemochonkSession() {
     if (shared_owner_ != nullptr && shared_owner_->gdp_ssm_win_owner_ == this) {
         shared_owner_->gdp_ssm_win_owner_ = nullptr;
     }
-    dev_free(gdp_conv_state_);
-    dev_free(gdp_ssm_state_);
+    if (gdp_elastic_) {
+        gdp_conv_state_ = nullptr;
+        gdp_ssm_state_ = nullptr;
+    } else {
+        dev_free(gdp_conv_state_);
+        dev_free(gdp_ssm_state_);
+    }
     dev_free(gdp_rec_in_);
     dev_free(gdp_rec_decay_);
     dev_free(gdp_rec_beta_);
@@ -376,9 +381,23 @@ model::Result NemochonkSession::init(NemochonkSession* shared_owner) {
     };
     // Per-conversation persistent state (always owned per slot; pow2-scaled FP8 DSA KV + indexer K for main
     // layers, BF16 KV for the MTP layer).
-    ok = ok && dev_alloc(gdp_conv_state_, static_cast<size_t>(m.n_gdp) * gdp_ch * (m.gdp_conv_kernel - 1));
-    ok = ok && dev_alloc(gdp_ssm_state_,
-                         static_cast<size_t>(m.n_gdp) * m.gdp_n_v_heads * m.gdp_v_head_dim * m.gdp_qk_head_dim);
+    const uint64_t gdp_conv_elems = static_cast<uint64_t>(m.n_gdp) * gdp_ch * (m.gdp_conv_kernel - 1);
+    const uint64_t gdp_ssm_elems =
+        static_cast<uint64_t>(m.n_gdp) * m.gdp_n_v_heads * m.gdp_v_head_dim * m.gdp_qk_head_dim;
+    gdp_conv_bytes_ = gdp_conv_elems * sizeof(float);
+    gdp_ssm_bytes_ = gdp_ssm_elems * sizeof(float);
+    gdp_elastic_ = (shared_owner != nullptr && m.n_gdp > 0);
+    if (gdp_elastic_) {
+        if (!open_kv(gdp_conv_array_, gdp_conv_bytes_) || !open_kv(gdp_ssm_array_, gdp_ssm_bytes_)) {
+            ok = false;
+        } else {
+            gdp_conv_state_ = reinterpret_cast<float*>(gdp_conv_array_.data());
+            gdp_ssm_state_ = reinterpret_cast<float*>(gdp_ssm_array_.data());
+        }
+    } else {
+        ok = ok && dev_alloc(gdp_conv_state_, static_cast<size_t>(gdp_conv_elems));
+        ok = ok && dev_alloc(gdp_ssm_state_, static_cast<size_t>(gdp_ssm_elems));
+    }
     if (m.n_gdp > 0) {
         ok = ok && dev_alloc(gdp_rec_in_, static_cast<size_t>(m.n_gdp) * kMaxSpecWindow * gdp_ch);
         ok = ok && dev_alloc(gdp_rec_decay_, static_cast<size_t>(m.n_gdp) * kMaxSpecWindow * m.gdp_n_v_heads);
@@ -1041,11 +1060,11 @@ void NemochonkSession::reset_state() {
     const int v_dim = m.gdp_n_v_heads * m.gdp_num_householder * m.gdp_v_head_dim;
     const int gdp_ch = q_dim + k_dim + v_dim;
     cudaStream_t s = static_cast<cudaStream_t>(stream_);
-    if (gdp_conv_state_) {
+    if (gdp_conv_state_ && (!gdp_elastic_ || gdp_conv_array_.backed() > 0)) {
         cudaMemsetAsync(gdp_conv_state_, 0,
                         static_cast<size_t>(m.n_gdp) * gdp_ch * (m.gdp_conv_kernel - 1) * sizeof(float), s);
     }
-    if (gdp_ssm_state_) {
+    if (gdp_ssm_state_ && (!gdp_elastic_ || gdp_ssm_array_.backed() > 0)) {
         cudaMemsetAsync(gdp_ssm_state_, 0,
                         static_cast<size_t>(m.n_gdp) * m.gdp_n_v_heads * m.gdp_v_head_dim * m.gdp_qk_head_dim *
                             sizeof(float),
@@ -1068,6 +1087,12 @@ void NemochonkSession::reset() {
         mtp_kv_array_.trim(0);
         mtp_kv_host_array_.trim(0);
         mtp_idx_k_array_.trim(0);
+    }
+    if (gdp_elastic_ && (gdp_conv_array_.backed() > 0 || gdp_ssm_array_.backed() > 0)) {
+        gdp_conv_array_.trim(0);
+        gdp_ssm_array_.trim(0);
+        model_.reclaim_vram_from_kv();
+        model_.expert_cache().sync_device_table(stream_);
     }
     if (kv_on_host_) {
         kv_on_host_ = false;

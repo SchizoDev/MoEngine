@@ -9,7 +9,8 @@ void NemochonkSession::kv_trim(int64_t positions) {
         // Keep one base KV granule warm between requests when the expert cache has no active VRAM loan and KV is
         // VRAM-resident, avoiding VMM unmap/remap churn on every turn. Under VRAM loan or host offload, trim to 0.
         const auto& ec = model_.expert_cache();
-        if (kv_on_host_ || ec.active_slots() < ec.max_slots()) {
+        if (kv_on_host_ || ec.active_slots() < ec.max_slots() ||
+            (gdp_elastic_ && (gdp_conv_array_.backed() > 0 || gdp_ssm_array_.backed() > 0))) {
             reset();
             return;
         }
@@ -74,10 +75,51 @@ int64_t NemochonkSession::kv_backed_tokens() const {
     return std::max<int64_t>(0, cap);
 }
 
+model::Result NemochonkSession::ensure_gdp_state_res() {
+    if (!gdp_elastic_) return {};
+    const uint64_t gdp_growth = gdp_conv_array_.growth(gdp_conv_bytes_) + gdp_ssm_array_.growth(gdp_ssm_bytes_);
+    if (gdp_growth == 0) return {};
+    const uint64_t keep_vram = model_.vram_reserve();
+    const uint64_t spare = model_.kv_spare_bytes();
+    if (gdp_growth > spare) {
+        return {model::Status::Refused,
+                "nemochonk: elastic GDP state needs +" + std::to_string((gdp_growth + 1048575ull) >> 20) +
+                    " MiB (" + std::to_string(spare >> 20) + " MiB free/lendable)"};
+    }
+    if (!model_.lend_vram_for_kv(gdp_growth)) {
+        model_.reclaim_vram_from_kv();
+        return {model::Status::Refused, "nemochonk: expert cache cannot lend VRAM for GDP recurrent state"};
+    }
+    const uint64_t prev_conv = gdp_conv_array_.backed();
+    const uint64_t prev_ssm = gdp_ssm_array_.backed();
+    std::string err;
+    bool oom = false;
+    bool ok = gdp_conv_array_.ensure(gdp_conv_bytes_, keep_vram, err, stream_);
+    if (!ok && gdp_conv_array_.out_of_memory()) oom = true;
+    if (ok) {
+        ok = gdp_ssm_array_.ensure(gdp_ssm_bytes_, keep_vram, err, stream_);
+        if (!ok && gdp_ssm_array_.out_of_memory()) oom = true;
+    }
+    if (!ok) {
+        if (gdp_conv_array_.backed() > prev_conv) gdp_conv_array_.trim(prev_conv);
+        if (gdp_ssm_array_.backed() > prev_ssm) gdp_ssm_array_.trim(prev_ssm);
+        model_.reclaim_vram_from_kv();
+        model_.expert_cache().sync_device_table(stream_);
+        return {oom ? model::Status::Refused : model::Status::Error,
+                err.empty() ? "nemochonk: elastic GDP state grow failed" : "nemochonk: elastic GDP state grow failed: " + err};
+    }
+    model_.expert_cache().sync_device_table(stream_);
+    return {};
+}
+
 model::Result NemochonkSession::ensure_kv_capacity_res(int64_t need_tokens) {
     if (need_tokens <= 0) return {};
     if (need_tokens > max_ctx_) {
         return {model::Status::Refused, "nemochonk: positions past max_context"};
+    }
+    if (gdp_elastic_) {
+        model::Result gr = ensure_gdp_state_res();
+        if (!gr.ok()) return gr;
     }
     const int64_t target = elastic_kv_target_tokens(need_tokens, max_ctx_);
     if (target <= 0) return {};
@@ -435,6 +477,13 @@ size_t NemochonkSession::running_bytes() const {
 
 model::Result NemochonkSession::running_state(int64_t pos, bool save, core::RunningState& st) {
     if (!gdp_conv_state_ || !gdp_ssm_state_) return {model::Status::Error, "nemochonk: no running state"};
+    if (!save && gdp_elastic_) {
+        model::Result gr = ensure_gdp_state_res();
+        if (!gr.ok()) return gr;
+    }
+    if (save && gdp_elastic_ && !gdp_state_backed()) {
+        return {model::Status::Error, "nemochonk: GDP running state is not backed"};
+    }
     if (pos < 0 || pos > max_ctx_) return {model::Status::Error, "nemochonk: a checkpoint past the context"};
     if (save && mtp_pending_T_ > 0 && last_window_pos_ >= 0) {
         settle_mtp_pending(static_cast<int>(pos - last_window_pos_));
