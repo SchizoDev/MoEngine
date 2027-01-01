@@ -821,6 +821,102 @@ __global__ void __launch_bounds__(256) bf16_f32_subwarp_batch_kernel(
     }
 }
 
+// Two output rows per warp: the activation vectors are loaded once and reused for both rows, halving the
+// activation-load traffic of the T-row decode GEMV while keeping each row's fmaf order bit-identical.
+template <int TN>
+__global__ void __launch_bounds__(256) bf16_f32_subwarp_batch_x2_kernel(
+    const float* __restrict__ x, const uint16_t* __restrict__ w,
+    float* __restrict__ y, int nv, int n_out, int n_tok) {
+    constexpr int kLanes = 32;
+    constexpr int kRowsPerBlock = 256 / kLanes;
+    const int sub = threadIdx.x / kLanes;
+    const int lane = threadIdx.x & (kLanes - 1);
+    const int o0 = (static_cast<int>(blockIdx.x) * kRowsPerBlock + sub) * 2;
+    if (o0 >= n_out) return;
+    const int o1 = o0 + 1;
+    const bool has1 = o1 < n_out;
+
+    const auto* rv0 = reinterpret_cast<const uint4*>(w + static_cast<int64_t>(o0) * (nv * 8));
+    const auto* rv1 = has1 ? reinterpret_cast<const uint4*>(w + static_cast<int64_t>(o1) * (nv * 8)) : rv0;
+    const auto* xv = reinterpret_cast<const float4*>(x);
+    const int64_t x_stride4 = static_cast<int64_t>(nv) * 2;
+
+    float acc0[TN];
+    float acc1[TN];
+#pragma unroll
+    for (int t = 0; t < TN; ++t) acc0[t] = acc1[t] = 0.0f;
+
+    for (int i = lane; i < nv; i += kLanes) {
+        const uint4 b0 = __ldg(rv0 + i);
+        const uint4 b1 = __ldg(rv1 + i);
+        float a[TN][8];
+#pragma unroll
+        for (int t = 0; t < TN; ++t) {
+            const int ti = t < n_tok ? t : 0;
+            const float4* xt = xv + static_cast<int64_t>(ti) * x_stride4 + static_cast<int64_t>(i) * 2;
+            const float4 x0 = __ldg(xt);
+            const float4 x1 = __ldg(xt + 1);
+            a[t][0] = x0.x; a[t][1] = x0.y; a[t][2] = x0.z; a[t][3] = x0.w;
+            a[t][4] = x1.x; a[t][5] = x1.y; a[t][6] = x1.z; a[t][7] = x1.w;
+        }
+        {
+            const float w0 = bf16_to_f32_d(static_cast<uint16_t>(b0.x));
+            const float w1 = bf16_to_f32_d(static_cast<uint16_t>(b0.x >> 16));
+            const float w2 = bf16_to_f32_d(static_cast<uint16_t>(b0.y));
+            const float w3 = bf16_to_f32_d(static_cast<uint16_t>(b0.y >> 16));
+            const float w4 = bf16_to_f32_d(static_cast<uint16_t>(b0.z));
+            const float w5 = bf16_to_f32_d(static_cast<uint16_t>(b0.z >> 16));
+            const float w6 = bf16_to_f32_d(static_cast<uint16_t>(b0.w));
+            const float w7 = bf16_to_f32_d(static_cast<uint16_t>(b0.w >> 16));
+#pragma unroll
+            for (int t = 0; t < TN; ++t) {
+                acc0[t] = fmaf(a[t][0], w0, acc0[t]);
+                acc0[t] = fmaf(a[t][1], w1, acc0[t]);
+                acc0[t] = fmaf(a[t][2], w2, acc0[t]);
+                acc0[t] = fmaf(a[t][3], w3, acc0[t]);
+                acc0[t] = fmaf(a[t][4], w4, acc0[t]);
+                acc0[t] = fmaf(a[t][5], w5, acc0[t]);
+                acc0[t] = fmaf(a[t][6], w6, acc0[t]);
+                acc0[t] = fmaf(a[t][7], w7, acc0[t]);
+            }
+        }
+        if (has1) {
+            const float w0 = bf16_to_f32_d(static_cast<uint16_t>(b1.x));
+            const float w1 = bf16_to_f32_d(static_cast<uint16_t>(b1.x >> 16));
+            const float w2 = bf16_to_f32_d(static_cast<uint16_t>(b1.y));
+            const float w3 = bf16_to_f32_d(static_cast<uint16_t>(b1.y >> 16));
+            const float w4 = bf16_to_f32_d(static_cast<uint16_t>(b1.z));
+            const float w5 = bf16_to_f32_d(static_cast<uint16_t>(b1.z >> 16));
+            const float w6 = bf16_to_f32_d(static_cast<uint16_t>(b1.w));
+            const float w7 = bf16_to_f32_d(static_cast<uint16_t>(b1.w >> 16));
+#pragma unroll
+            for (int t = 0; t < TN; ++t) {
+                acc1[t] = fmaf(a[t][0], w0, acc1[t]);
+                acc1[t] = fmaf(a[t][1], w1, acc1[t]);
+                acc1[t] = fmaf(a[t][2], w2, acc1[t]);
+                acc1[t] = fmaf(a[t][3], w3, acc1[t]);
+                acc1[t] = fmaf(a[t][4], w4, acc1[t]);
+                acc1[t] = fmaf(a[t][5], w5, acc1[t]);
+                acc1[t] = fmaf(a[t][6], w6, acc1[t]);
+                acc1[t] = fmaf(a[t][7], w7, acc1[t]);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int t = 0; t < TN; ++t) {
+#pragma unroll
+        for (int off = kLanes >> 1; off > 0; off >>= 1) {
+            acc0[t] += __shfl_down_sync(0xFFFFFFFFu, acc0[t], off, kLanes);
+            acc1[t] += __shfl_down_sync(0xFFFFFFFFu, acc1[t], off, kLanes);
+        }
+        if (lane == 0 && t < n_tok) {
+            y[static_cast<int64_t>(t) * n_out + o0] = acc0[t];
+            if (has1) y[static_cast<int64_t>(t) * n_out + o1] = acc1[t];
+        }
+    }
+}
+
 template <int TN>
 __global__ void __launch_bounds__(128) bf16_f32_split4_batch_kernel(
     const float* __restrict__ x, const uint16_t* __restrict__ w,
@@ -891,8 +987,8 @@ void launch_bf16_f32_gemv_tn(const float* x, const uint16_t* w, float* y,
     } else if (n_out <= 256) {
         bf16_f32_split4_batch_kernel<TN><<<n_out, 128, 0, cu>>>(x, w, y, nv, n_out, n_tok);
     } else {
-        const int blocks = (n_out + 7) / 8;
-        bf16_f32_subwarp_batch_kernel<32, TN><<<blocks, 256, 0, cu>>>(x, w, y, nv, n_out, n_tok);
+        const int blocks = (n_out + 15) / 16;
+        bf16_f32_subwarp_batch_x2_kernel<TN><<<blocks, 256, 0, cu>>>(x, w, y, nv, n_out, n_tok);
     }
 }
 

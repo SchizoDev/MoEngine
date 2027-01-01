@@ -10,6 +10,8 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include "moengine/kernels/kv_fp4.cuh"
+
 #include <cmath>
 #include <cstdint>
 
@@ -44,6 +46,30 @@ __device__ __forceinline__ float e4m3_to_f32_d(uint8_t bits) {
     __nv_fp8_e4m3 f;
     *reinterpret_cast<uint8_t*>(&f) = bits;
     return static_cast<float>(f);
+}
+
+// ---- NVFP4 KV format: groups of 16 values stored as 8 code bytes (E2M1, low nibble first) + 1 E4M3 scale byte.
+// A whole row of `kv_dim` values is `(kv_dim / 16) * 9` bytes. ----
+__device__ __forceinline__ float nvfp4_code_value(uint32_t c) {
+    static constexpr float kVal[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+                                       -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+    return kVal[c & 15u];
+}
+
+__device__ __forceinline__ int64_t nvfp4_group_base(int64_t value_idx) {
+    return (value_idx >> 4) * 9;
+}
+
+__device__ __forceinline__ uint8_t nvfp4_group_nibble(float v, float s) {
+    return static_cast<uint8_t>(moengine::kernels::kv4_e2m1_code(fminf(fmaxf(v / s, -6.0f), 6.0f)));
+}
+
+__device__ __forceinline__ uint32_t nvfp4_group_scale_code(float amax) {
+    return moengine::kernels::kv4_e4m3_code(fmaxf(amax, 6.0f * 0.001953125f) / 6.0f);
+}
+
+__device__ __forceinline__ float nvfp4_scale_value(uint8_t code) {
+    return moengine::kernels::kv4_e4m3_value(code);
 }
 
 __device__ __forceinline__ float sigmoid_d(float x) {
@@ -168,7 +194,29 @@ __global__ void attn_kv_prepare_kernel(AttnPrepareArgs a, int T, bool update_rin
     if (slot < 0 || slot >= a.kv_cap) return;
     const int64_t cell_off = (slot * a.H_kv + h) * a.D + lane * 4;
     void* cache_base = is_v ? a.segs.v_cache[s] : a.segs.k_cache[s];
-    if (a.fp8_kv) {
+    if (a.kv_format == 2) {
+        float v[4];
+        float amax = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            v[i] = isfinite(y4[i] * scale_v) ? y4[i] * scale_v : 0.0f;
+            amax = fmaxf(amax, fabsf(v[i]));
+        }
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        const uint8_t sc = static_cast<uint8_t>(nvfp4_group_scale_code(amax));
+        const float sv = nvfp4_scale_value(sc);
+        const uint8_t n0 = nvfp4_group_nibble(v[0], sv);
+        const uint8_t n1 = nvfp4_group_nibble(v[1], sv);
+        const uint8_t n2 = nvfp4_group_nibble(v[2], sv);
+        const uint8_t n3 = nvfp4_group_nibble(v[3], sv);
+        const int64_t group = cell_off >> 4;
+        const int lane_in_group = lane & 3;
+        uint8_t* dst = static_cast<uint8_t*>(cache_base) + group * 9 + lane_in_group * 2;
+        dst[0] = static_cast<uint8_t>(n0 | (n1 << 4));
+        dst[1] = static_cast<uint8_t>(n2 | (n3 << 4));
+        if (lane_in_group == 0) static_cast<uint8_t*>(cache_base)[group * 9 + 8] = sc;
+    } else if (a.kv_format == 1) {
         // Unit-scale E4M3 KV (ABI has no per-head scale tensor): guard NaN/Inf -> 0 and clamp to [-448, 448].
         // Exact E4M3 normal range: min normal = 2^-6 (0.015625), max normal = 448.0.
         uint8_t* dst = static_cast<uint8_t*>(cache_base) + cell_off;
@@ -283,6 +331,40 @@ __global__ void compute_rel_bias_kernel(const float* __restrict__ r_f32,
     out[static_cast<int64_t>(th) * rel_extent + d_pos] = round_bf16_f32_d(acc);
 }
 
+// Load 8 consecutive values as packed BF16 pairs (uint4) for the Tensor-Core prefill tiles.
+__device__ __forceinline__ uint4 load_kv8_bf16(const void* cache, int64_t value_idx, int kv_format) {
+    if (kv_format == 0) {
+        return *reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(cache) + value_idx);
+    }
+    alignas(16) uint16_t vals[8];
+    if (kv_format == 1) {
+        const uint2 bytes = *reinterpret_cast<const uint2*>(static_cast<const uint8_t*>(cache) + value_idx);
+        const uint32_t words[2] = {bytes.x, bytes.y};
+        #pragma unroll
+        for (int w = 0; w < 2; ++w) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint8_t b = static_cast<uint8_t>((words[w] >> (8 * j)) & 0xFFu);
+                vals[w * 4 + j] = f32_to_bf16_d(e4m3_to_f32_d(b));
+            }
+        }
+    } else {
+        const uint8_t* base = static_cast<const uint8_t*>(cache);
+        const int64_t group = value_idx >> 4;
+        const int within = static_cast<int>(value_idx & 15);   // 0 or 8
+        const uint8_t* g = base + group * 9;
+        const uint8_t* p = g + (within >> 1);
+        const float s = nvfp4_scale_value(g[8]);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint8_t b = p[j];
+            vals[2 * j] = f32_to_bf16_d(nvfp4_code_value(b & 15u) * s);
+            vals[2 * j + 1] = f32_to_bf16_d(nvfp4_code_value(b >> 4) * s);
+        }
+    }
+    return *reinterpret_cast<const uint4*>(vals);
+}
+
 // ---- Width-invariant decode attention (warp-per-head, per-row split-K) ----
 
 __device__ __forceinline__ int decode_row_splits(int n_keys, int window_size) {
@@ -299,8 +381,20 @@ __device__ __forceinline__ int decode_row_splits(int n_keys, int window_size) {
     return (s > kMaxSplits) ? kMaxSplits : s;
 }
 
-__device__ __forceinline__ void load_kv4(const void* cache, int64_t off, bool fp8_kv, float out[4]) {
-    if (fp8_kv) {
+__device__ __forceinline__ void load_kv4(const void* cache, int64_t off, int kv_format, float out[4]) {
+    if (kv_format == 2) {
+        const uint8_t* base = static_cast<const uint8_t*>(cache);
+        const int64_t group = off >> 4;
+        const int within = static_cast<int>(off & 15);       // multiple of 4
+        const uint8_t* g = base + group * 9;
+        const uint8_t b0 = g[within >> 1];
+        const uint8_t b1 = g[(within >> 1) + 1];
+        const float s = nvfp4_scale_value(g[8]);
+        out[0] = nvfp4_code_value(b0 & 15u) * s;
+        out[1] = nvfp4_code_value(b0 >> 4) * s;
+        out[2] = nvfp4_code_value(b1 & 15u) * s;
+        out[3] = nvfp4_code_value(b1 >> 4) * s;
+    } else if (kv_format == 1) {
         const uint8_t* p = static_cast<const uint8_t*>(cache) + off;
         uint32_t packed = *reinterpret_cast<const uint32_t*>(p);
         out[0] = e4m3_to_f32_d(static_cast<uint8_t>(packed & 0xFFu));
@@ -359,8 +453,8 @@ __global__ void attn_decode_single_kernel(AttnRunArgs a, int T) {
                 const int64_t slot = (a.window_size > 0) ? (static_cast<int64_t>(j) % a.kv_cap) : static_cast<int64_t>(j);
                 const int64_t kv_off = (slot * a.H_kv + kv_h) * a.D + lane * 4;
                 float k4[4], v4[4];
-                load_kv4(k_cache, kv_off, a.fp8_kv, k4);
-                load_kv4(v_cache, kv_off, a.fp8_kv, v4);
+                load_kv4(k_cache, kv_off, a.kv_format, k4);
+                load_kv4(v_cache, kv_off, a.kv_format, v4);
 
                 const float dot = qv.x * k4[0] + qv.y * k4[1] + qv.z * k4[2] + qv.w * k4[3];
                 float score = warp_all_sum(dot) * a.scale;
@@ -485,8 +579,8 @@ __global__ void attn_decode_split_kernel(AttnRunArgs a, int T,
         const int64_t slot = (a.window_size > 0) ? (static_cast<int64_t>(j) % a.kv_cap) : static_cast<int64_t>(j);
         const int64_t kv_off = (slot * a.H_kv + kv_h) * a.D + lane * 4;
         float k4[4], v4[4];
-        load_kv4(k_cache, kv_off, a.fp8_kv, k4);
-        load_kv4(v_cache, kv_off, a.fp8_kv, v4);
+        load_kv4(k_cache, kv_off, a.kv_format, k4);
+        load_kv4(v_cache, kv_off, a.kv_format, v4);
 
         const float dot = q4[0] * k4[0] + q4[1] * k4[1] + q4[2] * k4[2] + q4[3] * k4[3];
         float score = warp_all_sum(dot) * a.scale;
@@ -676,19 +770,7 @@ __global__ void attn_prefill_tc_kernel(AttnRunArgs a, int T) {
                 const int j = kb + r;
                 const int64_t slot = (a.window_size > 0) ? (static_cast<int64_t>(j) % a.kv_cap) : static_cast<int64_t>(j);
                 const int64_t off = (slot * a.H_kv + kv_h) * kD + c8;
-                if (a.fp8_kv) {
-                    const uint2 kp = *reinterpret_cast<const uint2*>(static_cast<const uint8_t*>(k_cache) + off);
-                    auto cvt4 = [](uint32_t u, uint32_t& lo, uint32_t& hi) {
-                        lo = pack_bf16x2(f32_to_bf16_d(e4m3_to_f32_d(u & 0xFFu)),
-                                         f32_to_bf16_d(e4m3_to_f32_d((u >> 8) & 0xFFu)));
-                        hi = pack_bf16x2(f32_to_bf16_d(e4m3_to_f32_d((u >> 16) & 0xFFu)),
-                                         f32_to_bf16_d(e4m3_to_f32_d((u >> 24) & 0xFFu)));
-                    };
-                    cvt4(kp.x, kv.x, kv.y);
-                    cvt4(kp.y, kv.z, kv.w);
-                } else {
-                    kv = *reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(k_cache) + off);
-                }
+                kv = load_kv8_bf16(k_cache, off, a.kv_format);
             }
             *reinterpret_cast<uint4*>(&sK[r * kLdS + c8]) = kv;
         }
@@ -727,19 +809,7 @@ __global__ void attn_prefill_tc_kernel(AttnRunArgs a, int T) {
                 const int j = kb + r;
                 const int64_t slot = (a.window_size > 0) ? (static_cast<int64_t>(j) % a.kv_cap) : static_cast<int64_t>(j);
                 const int64_t off = (slot * a.H_kv + kv_h) * kD + c8;
-                if (a.fp8_kv) {
-                    const uint2 vp = *reinterpret_cast<const uint2*>(static_cast<const uint8_t*>(v_cache) + off);
-                    auto cvt4 = [](uint32_t u, uint32_t& lo, uint32_t& hi) {
-                        lo = pack_bf16x2(f32_to_bf16_d(e4m3_to_f32_d(u & 0xFFu)),
-                                         f32_to_bf16_d(e4m3_to_f32_d((u >> 8) & 0xFFu)));
-                        hi = pack_bf16x2(f32_to_bf16_d(e4m3_to_f32_d((u >> 16) & 0xFFu)),
-                                         f32_to_bf16_d(e4m3_to_f32_d((u >> 24) & 0xFFu)));
-                    };
-                    cvt4(vp.x, vv.x, vv.y);
-                    cvt4(vp.y, vv.z, vv.w);
-                } else {
-                    vv = *reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(v_cache) + off);
-                }
+                vv = load_kv8_bf16(v_cache, off, a.kv_format);
             }
             sVt[(c8 + 0) * kLdVt + r] = static_cast<uint16_t>(vv.x & 0xFFFFu);
             sVt[(c8 + 1) * kLdVt + r] = static_cast<uint16_t>(vv.x >> 16);
@@ -896,9 +966,11 @@ __global__ void copy_swa_ring_kernel(const uint8_t* __restrict__ src, int64_t sr
 }  // namespace
 
 void copy_swa_ring(const void* src, int64_t src_cap, void* dst, int64_t dst_cap,
-                   int64_t j_start, int count, int kv_dim, bool fp8_kv, void* stream) {
+                   int64_t j_start, int count, int kv_dim, int kv_format, void* stream) {
     if (count <= 0 || src_cap <= 0 || dst_cap <= 0) return;
-    const size_t row_bytes = static_cast<size_t>(kv_dim) * (fp8_kv ? 1u : 2u);
+    const size_t row_bytes = kv_format == 2 ? static_cast<size_t>(kv_dim / 16) * 9u
+                             : kv_format == 1 ? static_cast<size_t>(kv_dim)
+                                              : static_cast<size_t>(kv_dim) * 2u;
     copy_swa_ring_kernel<<<dim3(count), dim3(128), 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const uint8_t*>(src), src_cap, static_cast<uint8_t*>(dst), dst_cap,
         j_start, count, row_bytes);

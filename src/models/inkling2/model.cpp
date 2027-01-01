@@ -6,6 +6,7 @@
 
 #include "moengine/core/diag.hpp"
 #include "moengine/core/expert_cache.hpp"
+#include "moengine/platform/file.hpp"
 #include "moengine/log.hpp"
 #include "moengine/safetensors/quant_pack.hpp"
 #include "models/inkling2/session.hpp"
@@ -13,6 +14,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -451,7 +453,12 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
 
     max_ctx_ = (req.max_context > 0) ? std::min<int64_t>(req.max_context, meta_.max_position_embeddings)
                                      : meta_.max_position_embeddings;
-    fp8_kv_ = (req.kv == "fp8" || req.kv == "fp8_e4m3");
+    if (req.kv == "nvfp4" || req.kv == "nvfp4_e2m1" || req.kv == "fp4") kv_format_ = 2;
+    else if (req.kv == "fp8" || req.kv == "fp8_e4m3") kv_format_ = 1;
+    else kv_format_ = 0;
+    if (kv_format_ == 2 && (meta_.num_key_value_heads * meta_.head_dim) % 16 != 0) {
+        return {model::Status::Error, "inkling2: NVFP4 KV requires kv_dim divisible by 16"};
+    }
     pool_workers_ = req.pool_workers;
     pool_affinity_ = req.pool_affinity;
     diag_tier_vram_ = req.diag_tier_vram;
@@ -713,7 +720,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                         "(%d layers -> %d visits, %s KV, max_ctx=%lld)",
                         static_cast<double>(weight_bytes_) / static_cast<double>(1ull << 30),
                         static_cast<double>(embed_bytes_) / static_cast<double>(1ull << 30),
-                        meta_.num_hidden_layers, meta_.num_visits(), fp8_kv_ ? "fp8" : "bf16",
+                        meta_.num_hidden_layers, meta_.num_visits(), kv_name(),
                         static_cast<long long>(max_ctx_));
 
     // 4. Optional DSpark drafter (mtp.safetensors) when --spec >= 2.
@@ -772,9 +779,12 @@ model::Result InklingModel::attach(const model::LoadRequest& req,
     const uint64_t full_fp4_bytes = static_cast<uint64_t>(max_fp4_slots) * nvfp4_blob_bytes_;
     const uint64_t full_mx8_bytes = static_cast<uint64_t>(max_mx8_slots) * mxfp8_blob_bytes_;
 
-    // Reserve keep_free so KV and prefill scratch always have room on startup.
-    const uint64_t startup_keep_free = std::max<uint64_t>(vram_reserve_, 1024ull << 20);
-    uint64_t avail_for_experts = (free_b > startup_keep_free) ? (free_b - startup_keep_free) : 0ull;
+    // Reserve keep_free so KV and prefill scratch always have room on startup.  The old 1 GiB floor left
+    // 512 MiB of the 8 GiB card unused for experts even though KV grows elastically; keep only the configured
+    // reserve plus a small extent-rounding margin.
+    const uint64_t startup_keep_free = std::max<uint64_t>(vram_reserve_, 512ull << 20);
+    uint64_t avail_for_experts =
+        (free_b > startup_keep_free + (64ull << 20)) ? (free_b - startup_keep_free - (64ull << 20)) : 0ull;
 
     if (diag_tier_vram_ == 0) {
         avail_for_experts = 0;
@@ -783,16 +793,141 @@ model::Result InklingModel::attach(const model::LoadRequest& req,
         avail_for_experts = std::min(avail_for_experts, cap);
     }
 
+    // Routing frequency is per physical layer, but the looped core layers (6..17) are visited THREE times per
+    // token while prelude/coda layers are visited once.  A slot in a core layer therefore buys 3x the misses of a
+    // prelude/coda slot (and ~2x an MXFP8 slot, whose blob is twice as large for the same one visit).  Allocate the
+    // VRAM expert budget greedily by visits / blob-byte so the fixed 8 GiB holds the hottest per-byte layers.
+    std::vector<int> visits_fp4(static_cast<size_t>(std::max(0, meta_.n_nvfp4_layers)), 0);
+    std::vector<int> visits_mx8(static_cast<size_t>(std::max(0, meta_.n_mxfp8_layers)), 0);
+    for (const LoopVisit& v : meta_.visits) {
+        if (v.layer < 0 || v.layer >= meta_.num_hidden_layers) continue;
+        if (meta_.is_mxfp8_layer[static_cast<size_t>(v.layer)]) {
+            const int si = meta_.layer_to_mxfp8_idx[static_cast<size_t>(v.layer)];
+            if (si >= 0 && si < static_cast<int>(visits_mx8.size())) ++visits_mx8[static_cast<size_t>(si)];
+        } else {
+            const int si = meta_.layer_to_nvfp4_idx[static_cast<size_t>(v.layer)];
+            if (si >= 0 && si < static_cast<int>(visits_fp4.size())) ++visits_fp4[static_cast<size_t>(si)];
+        }
+    }
+    for (int& v : visits_fp4) v = std::max(v, 1);
+    for (int& v : visits_mx8) v = std::max(v, 1);
+
+    // Shipped routing profile: within each physical layer the first experts are the hottest, so fill each
+    // layer's cache slots in profile order instead of expert id order (huge hit-rate gain when routing is skewed).
+    std::vector<std::vector<int>> order_fp4(visits_fp4.size());
+    std::vector<std::vector<int>> order_mx8(visits_mx8.size());
+    struct ProfileEntry { bool mx; int sub; int expert; };
+    std::vector<ProfileEntry> profile_seq;
+    bool have_profile = false;
+    {
+        const std::string pp = moengine::platform::install_root() + "/data/profiles/inkling2-24x128.prof";
+        uint64_t pb = 0;
+        if (moengine::platform::file_size(pp, pb) && pb > 0) {
+            std::vector<std::pair<int32_t, int32_t>> ranked;
+            int64_t pslots = 0;
+            std::string perr;
+            if (moengine::core::read_expert_profile(core::FileRange{pp, 0, pb}, meta_.num_hidden_layers,
+                                                    meta_.n_routed_experts, ranked, pslots, perr)) {
+                have_profile = true;
+                std::vector<std::vector<uint8_t>> seen_fp4(order_fp4.size(), std::vector<uint8_t>(meta_.n_routed_experts, 0));
+                std::vector<std::vector<uint8_t>> seen_mx8(order_mx8.size(), std::vector<uint8_t>(meta_.n_routed_experts, 0));
+                for (const auto& [l, e] : ranked) {
+                    if (l < 0 || l >= meta_.num_hidden_layers || e < 0 || e >= meta_.n_routed_experts) continue;
+                    if (meta_.is_mxfp8_layer[static_cast<size_t>(l)]) {
+                        const int si = meta_.layer_to_mxfp8_idx[static_cast<size_t>(l)];
+                        if (si >= 0 && si < static_cast<int>(order_mx8.size()) && !seen_mx8[static_cast<size_t>(si)][static_cast<size_t>(e)]) {
+                            seen_mx8[static_cast<size_t>(si)][static_cast<size_t>(e)] = 1;
+                            order_mx8[static_cast<size_t>(si)].push_back(e);
+                            profile_seq.push_back(ProfileEntry{true, si, e});
+                        }
+                    } else {
+                        const int si = meta_.layer_to_nvfp4_idx[static_cast<size_t>(l)];
+                        if (si >= 0 && si < static_cast<int>(order_fp4.size()) && !seen_fp4[static_cast<size_t>(si)][static_cast<size_t>(e)]) {
+                            seen_fp4[static_cast<size_t>(si)][static_cast<size_t>(e)] = 1;
+                            order_fp4[static_cast<size_t>(si)].push_back(e);
+                            profile_seq.push_back(ProfileEntry{false, si, e});
+                        }
+                    }
+                }
+                moengine::log::info("moengine inkling2", "expert profile %s: %zu ranked pairs", pp.c_str(), ranked.size());
+            } else {
+                moengine::log::warn("moengine inkling2", "expert profile %s not used: %s", pp.c_str(), perr.c_str());
+            }
+        }
+    }
+    auto expert_at = [&](const std::vector<std::vector<int>>& order, int sub, int idx) -> int {
+        if (have_profile && sub >= 0 && sub < static_cast<int>(order.size()) &&
+            idx >= 0 && idx < static_cast<int>(order[static_cast<size_t>(sub)].size()))
+            return order[static_cast<size_t>(sub)][static_cast<size_t>(idx)];
+        return idx < meta_.n_routed_experts ? idx : -1;
+    };
+
+    struct ExpertLayerCand {
+        bool mx = false;
+        int sub = 0;
+        int visits = 1;
+        uint64_t blob = 0;
+        double ratio = 0.0;
+    };
+    std::vector<ExpertLayerCand> cands;
+    for (int i = 0; i < meta_.n_nvfp4_layers; ++i) {
+        const uint64_t b = nvfp4_blob_bytes_;
+        cands.push_back(ExpertLayerCand{false, i, visits_fp4[static_cast<size_t>(i)], b,
+                                        b ? (double) visits_fp4[static_cast<size_t>(i)] / (double) b : 0.0});
+    }
+    for (int i = 0; i < meta_.n_mxfp8_layers; ++i) {
+        const uint64_t b = mxfp8_blob_bytes_;
+        cands.push_back(ExpertLayerCand{true, i, visits_mx8[static_cast<size_t>(i)], b,
+                                        b ? (double) visits_mx8[static_cast<size_t>(i)] / (double) b : 0.0});
+    }
+    std::sort(cands.begin(), cands.end(), [](const ExpertLayerCand& a, const ExpertLayerCand& b) {
+        if (a.ratio != b.ratio) return a.ratio > b.ratio;
+        return a.blob < b.blob;
+    });
+
     uint64_t want_fp4 = 0, want_mx8 = 0;
-    if (avail_for_experts >= full_fp4_bytes + full_mx8_bytes) {
-        want_fp4 = full_fp4_bytes;
-        want_mx8 = full_mx8_bytes;
-    } else if (full_fp4_bytes + full_mx8_bytes > 0) {
-        // Prioritize MXFP8 layers (4 layers, 2x heavier on CPU DDR5) slightly, proportional to bytes.
-        const double mx_share = static_cast<double>(full_mx8_bytes) /
-                                static_cast<double>(full_fp4_bytes + full_mx8_bytes);
-        want_mx8 = std::min(full_mx8_bytes, static_cast<uint64_t>(static_cast<double>(avail_for_experts) * mx_share));
-        want_fp4 = std::min(full_fp4_bytes, avail_for_experts - want_mx8);
+    std::vector<std::pair<int, int>> selected_fp4, selected_mx8;   // (sub layer, expert) in placement order
+    if (have_profile && !profile_seq.empty()) {
+        // The shipped profile ranks all physical-layer experts by measured routing frequency.  Select the hottest
+        // pairs that fit the byte budget directly (the core-loop layers naturally dominate because their lookups are
+        // 3x, but a few very hot prelude/coda/MXFP8 experts join them).
+        std::vector<int> cap_fp4(visits_fp4.size(), 0), cap_mx8(visits_mx8.size(), 0);
+        uint64_t budget = avail_for_experts;
+        for (const ProfileEntry& pe : profile_seq) {
+            const uint64_t blob = pe.mx ? mxfp8_blob_bytes_ : nvfp4_blob_bytes_;
+            if (blob == 0 || budget < blob) continue;
+            int& cap = pe.mx ? cap_mx8[static_cast<size_t>(pe.sub)] : cap_fp4[static_cast<size_t>(pe.sub)];
+            if (cap >= meta_.n_routed_experts) continue;
+            ++cap;
+            budget -= blob;
+            if (pe.mx) {
+                want_mx8 += blob;
+                selected_mx8.emplace_back(pe.sub, pe.expert);
+            } else {
+                want_fp4 += blob;
+                selected_fp4.emplace_back(pe.sub, pe.expert);
+            }
+        }
+    } else {
+        uint64_t budget = avail_for_experts;
+        size_t i = 0;
+        while (i < cands.size() && budget > 0) {
+            size_t j = i + 1;
+            while (j < cands.size() && std::fabs(cands[j].ratio - cands[i].ratio) <= 1e-12) ++j;
+            bool progressed = true;
+            while (progressed) {
+                progressed = false;
+                for (size_t k = i; k < j; ++k) {
+                    ExpertLayerCand& c = cands[k];
+                    if (c.blob == 0 || budget < c.blob) continue;
+                    budget -= c.blob;
+                    if (c.mx) want_mx8 += c.blob;
+                    else want_fp4 += c.blob;
+                    progressed = true;
+                }
+            }
+            i = j;
+        }
     }
 
     std::string err;
@@ -837,12 +972,63 @@ model::Result InklingModel::attach(const model::LoadRequest& req,
                                         req.expert_profile.c_str(), placed);
                 } else {
                     moengine::log::warn("moengine inkling2",
-                                        "NVFP4 expert profile %s could not be used (%s); pre-warming in ID order",
+                                        "NVFP4 expert profile %s could not be used (%s); warming by shipped profile",
                                         req.expert_profile.c_str(), perr.empty() ? "invalid" : perr.c_str());
                 }
             }
             if (!prewarmed) {
-                nvfp4_cache_.prewarm_default(nvfp4_host_arena_, nvfp4_layer_bytes_, dma_stream_);
+            std::vector<int> filled(visits_fp4.size(), 0);
+            int placed_done = 0;
+            if (!selected_fp4.empty()) {
+                for (const auto& se : selected_fp4) {
+                    if (placed_done >= active_slots) break;
+                    if (nvfp4_cache_.fetch(se.first, se.second, nvfp4_host_arena_, nvfp4_layer_bytes_, dma_stream_)) {
+                        ++filled[static_cast<size_t>(se.first)];
+                        ++placed_done;
+                    }
+                }
+                // Extent rounding can provide a few extra slots: fill them by the visit-weighted fallback.
+                while (placed_done < active_slots) {
+                    int best = -1, best_visits = -1, best_filled = INT32_MAX;
+                    for (int i = 0; i < static_cast<int>(visits_fp4.size()); ++i) {
+                        if (filled[static_cast<size_t>(i)] >= meta_.n_routed_experts) continue;
+                        if (visits_fp4[static_cast<size_t>(i)] > best_visits ||
+                            (visits_fp4[static_cast<size_t>(i)] == best_visits &&
+                             filled[static_cast<size_t>(i)] < best_filled)) {
+                            best = i;
+                            best_visits = visits_fp4[static_cast<size_t>(i)];
+                            best_filled = filled[static_cast<size_t>(i)];
+                        }
+                    }
+                    if (best < 0) break;
+                    const int e = expert_at(order_fp4, best, filled[static_cast<size_t>(best)]);
+                    if (e >= 0 && nvfp4_cache_.fetch(best, e, nvfp4_host_arena_, nvfp4_layer_bytes_, dma_stream_))
+                        ++filled[static_cast<size_t>(best)];
+                    else
+                        break;
+                    ++placed_done;
+                }
+            } else {
+                for (int placed = 0; placed < active_slots; ++placed) {
+                    int best = -1, best_visits = -1, best_filled = INT32_MAX;
+                    for (int i = 0; i < static_cast<int>(visits_fp4.size()); ++i) {
+                        if (filled[static_cast<size_t>(i)] >= meta_.n_routed_experts) continue;
+                        if (visits_fp4[static_cast<size_t>(i)] > best_visits ||
+                            (visits_fp4[static_cast<size_t>(i)] == best_visits &&
+                             filled[static_cast<size_t>(i)] < best_filled)) {
+                            best = i;
+                            best_visits = visits_fp4[static_cast<size_t>(i)];
+                            best_filled = filled[static_cast<size_t>(i)];
+                        }
+                    }
+                    if (best < 0) break;
+                    const int e = expert_at(order_fp4, best, filled[static_cast<size_t>(best)]);
+                    if (e >= 0 && nvfp4_cache_.fetch(best, e, nvfp4_host_arena_, nvfp4_layer_bytes_, dma_stream_))
+                        ++filled[static_cast<size_t>(best)];
+                    else
+                        break;
+                }
+            }
             }
         }
         nvfp4_cache_.sync_device_table(dma_stream_);
@@ -885,12 +1071,62 @@ model::Result InklingModel::attach(const model::LoadRequest& req,
                                         mx8_path.c_str(), placed);
                 } else {
                     moengine::log::warn("moengine inkling2",
-                                        "MXFP8 expert profile %s could not be used (%s); pre-warming in ID order",
+                                        "MXFP8 expert profile %s could not be used (%s); warming by shipped profile",
                                         mx8_path.c_str(), perr.empty() ? "invalid" : perr.c_str());
                 }
             }
             if (!prewarmed) {
-                mxfp8_cache_.prewarm_default(mxfp8_host_arena_, mxfp8_layer_bytes_, dma_stream_);
+            std::vector<int> filled(visits_mx8.size(), 0);
+            int placed_done = 0;
+            if (!selected_mx8.empty()) {
+                for (const auto& se : selected_mx8) {
+                    if (placed_done >= active_slots) break;
+                    if (mxfp8_cache_.fetch(se.first, se.second, mxfp8_host_arena_, mxfp8_layer_bytes_, dma_stream_)) {
+                        ++filled[static_cast<size_t>(se.first)];
+                        ++placed_done;
+                    }
+                }
+                while (placed_done < active_slots) {
+                    int best = -1, best_visits = -1, best_filled = INT32_MAX;
+                    for (int i = 0; i < static_cast<int>(visits_mx8.size()); ++i) {
+                        if (filled[static_cast<size_t>(i)] >= meta_.n_routed_experts) continue;
+                        if (visits_mx8[static_cast<size_t>(i)] > best_visits ||
+                            (visits_mx8[static_cast<size_t>(i)] == best_visits &&
+                             filled[static_cast<size_t>(i)] < best_filled)) {
+                            best = i;
+                            best_visits = visits_mx8[static_cast<size_t>(i)];
+                            best_filled = filled[static_cast<size_t>(i)];
+                        }
+                    }
+                    if (best < 0) break;
+                    const int e = expert_at(order_mx8, best, filled[static_cast<size_t>(best)]);
+                    if (e >= 0 && mxfp8_cache_.fetch(best, e, mxfp8_host_arena_, mxfp8_layer_bytes_, dma_stream_))
+                        ++filled[static_cast<size_t>(best)];
+                    else
+                        break;
+                    ++placed_done;
+                }
+            } else {
+                for (int placed = 0; placed < active_slots; ++placed) {
+                    int best = -1, best_visits = -1, best_filled = INT32_MAX;
+                    for (int i = 0; i < static_cast<int>(visits_mx8.size()); ++i) {
+                        if (filled[static_cast<size_t>(i)] >= meta_.n_routed_experts) continue;
+                        if (visits_mx8[static_cast<size_t>(i)] > best_visits ||
+                            (visits_mx8[static_cast<size_t>(i)] == best_visits &&
+                             filled[static_cast<size_t>(i)] < best_filled)) {
+                            best = i;
+                            best_visits = visits_mx8[static_cast<size_t>(i)];
+                            best_filled = filled[static_cast<size_t>(i)];
+                        }
+                    }
+                    if (best < 0) break;
+                    const int e = expert_at(order_mx8, best, filled[static_cast<size_t>(best)]);
+                    if (e >= 0 && mxfp8_cache_.fetch(best, e, mxfp8_host_arena_, mxfp8_layer_bytes_, dma_stream_))
+                        ++filled[static_cast<size_t>(best)];
+                    else
+                        break;
+                }
+            }
             }
         }
         mxfp8_cache_.sync_device_table(dma_stream_);

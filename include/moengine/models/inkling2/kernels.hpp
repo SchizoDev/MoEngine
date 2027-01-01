@@ -117,7 +117,7 @@ struct AttnPrepareArgs {
     SegPointers segs;
     int64_t kv_cap = 0;                 ///< ring_size (local) or max_ctx (full)
     bool is_local = false;
-    bool fp8_kv = false;
+    int kv_format = 0;                  ///< 0 BF16, 1 FP8 E4M3, 2 NVFP4 (E2M1+E4M3/16)
     int H = 24;
     int H_kv = 8;
     int D = 128;
@@ -134,7 +134,7 @@ struct AttnPrepareArgs {
 
 /// Copy `count` KV rows for logical positions `[j_start, j_start + count)` between two modulo-indexed SWA rings.
 void copy_swa_ring(const void* src, int64_t src_cap, void* dst, int64_t dst_cap,
-                   int64_t j_start, int count, int kv_dim, bool fp8_kv, void* stream);
+                   int64_t j_start, int count, int kv_dim, int kv_format, void* stream);
 
 void attn_prepare(const AttnPrepareArgs& a, int T, void* stream);
 
@@ -158,7 +158,7 @@ struct AttnRunArgs {
     int64_t kv_cap = 0;                 ///< ring_size (local) or max_ctx (full)
     int window_size = 0;                ///< 1024 for local, 0 for full
     int rel_extent = 1024;
-    bool fp8_kv = false;
+    int kv_format = 0;                  ///< 0 BF16, 1 FP8 E4M3, 2 NVFP4 (E2M1+E4M3/16)
     int H = 24;
     int H_kv = 8;
     int D = 128;
@@ -188,5 +188,24 @@ void mxfp8_expert_grouped(const unsigned long long* grp_ptr, const int32_t* grp_
                           const int32_t* ent_dst, const int32_t* ent_tok, int T, int cap_groups, int cap_entries,
                           int H, int F, float gate_softcap, float up_softcap, const float* x_f32, void* scratch,
                           float* y_out, void* stream);
+
+/// ---- Graph-capturable CPU expert hand-off ----
+struct alignas(64) CpuBell {
+    alignas(64) uint32_t ring = 0;       ///< 1 | layer << 8 | rows << 16 (device release -> host acquire)
+    uint32_t ticket = 0;                 ///< visit ticket the host matches in done
+    uint32_t pad0[14] = {};
+    alignas(64) uint32_t done = 0;       ///< host release -> device acquire
+    uint32_t abort = 0;
+    uint32_t pad1[14] = {};
+};
+
+/// Publish one visit's ids, input rows and miss mask to mapped host memory and ring the CPU coordinator.
+void cpu_ring(const int32_t* ids, const float* x, int rows, int layer, int k, int H,
+              const unsigned long long* blobs, float* x_m, int32_t* ids_m, uint8_t* miss_m,
+              CpuBell* bell, uint32_t* seq, void* stream);
+/// Wait for the CPU's completion ticket of the visit last published on this stream.
+void cpu_wait(CpuBell* bell, void* stream);
+/// Overwrite the missed pairs' rows of `out` with the CPU-computed mapped rows.
+void cpu_merge(const uint8_t* miss_m, const float* cpu_dev, float* out, int pairs, int H, void* stream);
 
 }  // namespace moengine::models::inkling2::kernels

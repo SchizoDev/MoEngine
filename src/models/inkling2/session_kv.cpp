@@ -12,8 +12,7 @@ model::Result InklingSession::ensure_kv_capacity(int64_t need_tokens) {
                                         " > " + std::to_string(max_ctx_) + ")"};
     }
     const Inkling2Meta& m = model_.meta();
-    const uint64_t elem_b = model_.fp8_kv() ? 1ull : 2ull;
-    const uint64_t row_b = static_cast<uint64_t>(m.num_key_value_heads * m.head_dim) * elem_b;
+    const uint64_t row_b = static_cast<uint64_t>(model_.kv_row_bytes(m.num_key_value_heads * m.head_dim));
     const uint64_t need_b = static_cast<uint64_t>(need_tokens) * row_b;
 
     // Always inspect ElasticArray::backed() directly (never trust stale counters after kv_trim).
@@ -97,8 +96,7 @@ model::Result InklingSession::ensure_kv_capacity(int64_t need_tokens) {
 
 void InklingSession::kv_trim(int64_t positions) {
     const Inkling2Meta& m = model_.meta();
-    const uint64_t elem_b = model_.fp8_kv() ? 1ull : 2ull;
-    const uint64_t row_b = static_cast<uint64_t>(m.num_key_value_heads * m.head_dim) * elem_b;
+    const uint64_t row_b = static_cast<uint64_t>(model_.kv_row_bytes(m.num_key_value_heads * m.head_dim));
     const uint64_t keep_b = static_cast<uint64_t>(std::max<int64_t>(0, positions)) * row_b;
     drain_stream();
     model_.invalidate_graphs();
@@ -136,9 +134,8 @@ int64_t InklingSession::kv_bytes() const {
 
 model::ModelSession::KvAdmissionInfo InklingSession::kv_admission_info() const {
     const Inkling2Meta& m = model_.meta();
-    const uint64_t elem_b = model_.fp8_kv() ? 1ull : 2ull;
     const uint64_t per_tok = static_cast<uint64_t>(m.n_full_visits) * 2ull *
-                             static_cast<uint64_t>(m.num_key_value_heads * m.head_dim) * elem_b;
+                             static_cast<uint64_t>(model_.kv_row_bytes(m.num_key_value_heads * m.head_dim));
     KvAdmissionInfo info;
     info.vram_bytes_per_token = per_tok;
     info.vram_used_tokens = kv_backed_tokens_;
@@ -150,9 +147,8 @@ model::ModelSession::KvAdmissionInfo InklingSession::kv_admission_info() const {
 
 int64_t InklingSession::kv_ceiling() {
     const Inkling2Meta& m = model_.meta();
-    const uint64_t elem_b = model_.fp8_kv() ? 1ull : 2ull;
     const uint64_t per_tok = static_cast<uint64_t>(m.n_full_visits) * 2ull *
-                             static_cast<uint64_t>(m.num_key_value_heads * m.head_dim) * elem_b;
+                             static_cast<uint64_t>(model_.kv_row_bytes(m.num_key_value_heads * m.head_dim));
     if (per_tok == 0) return max_ctx_;
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return max_ctx_;
@@ -190,8 +186,7 @@ model::Result InklingSession::running_restored(int64_t /*pos*/, const uint8_t* /
 
 size_t InklingSession::cells_bytes(int64_t positions) const {
     const Inkling2Meta& m = model_.meta();
-    const size_t elem_b = model_.fp8_kv() ? 1u : 2u;
-    const size_t row_b = static_cast<size_t>(m.num_key_value_heads * m.head_dim) * elem_b;
+    const size_t row_b = static_cast<size_t>(model_.kv_row_bytes(m.num_key_value_heads * m.head_dim));
     return static_cast<size_t>(std::max<int64_t>(0, positions)) * static_cast<size_t>(m.n_full_visits) * 2u * row_b;
 }
 
@@ -200,8 +195,7 @@ model::Result InklingSession::save_cells(std::vector<core::ConversationKv>& kv, 
     if (positions < 0 || positions > max_ctx_) return {model::Status::Error, "inkling2: save_cells past context"};
     kv.clear();
     if (positions == 0) return {};
-    const size_t elem_b = model_.fp8_kv() ? 1u : 2u;
-    const size_t row_b = static_cast<size_t>(m.num_key_value_heads * m.head_dim) * elem_b;
+    const size_t row_b = static_cast<size_t>(model_.kv_row_bytes(m.num_key_value_heads * m.head_dim));
     const size_t bytes = static_cast<size_t>(positions) * row_b;
     kv.reserve(static_cast<size_t>(m.n_full_visits));
     cudaStream_t cu = static_cast<cudaStream_t>(stream_);
@@ -210,7 +204,7 @@ model::Result InklingSession::save_cells(std::vector<core::ConversationKv>& kv, 
             return {model::Status::Error, "inkling2: save_cells exceeds backed full KV"};
         }
         core::ConversationKv c;
-        c.format = model_.fp8_kv() ? 1 : 0;
+        c.format = model_.kv_format();
         c.cells = positions;
         c.heads = m.num_key_value_heads;
         c.head_dim = m.head_dim;
@@ -243,7 +237,7 @@ model::Result InklingSession::restore_cells(const std::vector<core::Conversation
     if (static_cast<int>(kv.size()) != m.n_full_visits) {
         return {model::Status::Refused, "inkling2: conversation KV entry count mismatch"};
     }
-    const int want_fmt = model_.fp8_kv() ? 1 : 0;
+    const int want_fmt = model_.kv_format();
     for (const auto& c : kv) {
         if (c.format != want_fmt) {
             return {model::Status::Refused, "inkling2: conversation KV format mismatch"};

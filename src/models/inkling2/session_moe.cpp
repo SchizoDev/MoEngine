@@ -1,6 +1,7 @@
 // src/models/inkling2/session_moe.cpp - InklingSession verbatim BF16 projections and hybrid GPU/CPU NVFP4+MXFP8 MoE.
 // Authored by Gemini (Antigravity); faithful to official vLLM Inkling2MoE (SiTU softcaps 4.0 / 25.0).
 #include "models/inkling2/session_internal.hpp"
+#include "moengine/platform/compiler.hpp"
 #include <algorithm>
 #include "moengine/safetensors/quant_pack.hpp"
 
@@ -146,6 +147,8 @@ void InklingSession::run_moe_layer(const LayerWeights& lw, const float* x_f32, f
                     }
                 }
                 if (!moe_->d_stage_blobs) {
+                    moengine::log::warn("moengine inkling2", "prefill stage arena failed: need %.0f MiB for %zu spilled experts; falling back to decode chunks",
+                                        (double) need_stage / 1048576.0, miss_experts.size());
                     // Tight VRAM fallback: execute in small chunks via hybrid GPU+CPU path (zero extra VRAM).
                     for (int off = 0; off < T; off += kMaxBatchRows) {
                         const int tn = std::min(kMaxBatchRows, T - off);
@@ -289,6 +292,23 @@ void InklingSession::run_moe_layer(const LayerWeights& lw, const float* x_f32, f
 
     // 3. Decode / small-batch path (T <= kMaxBatchRows): width-invariant native grouped GPU kernels + CPU fallback on misses.
     // Type 40 (NVFP4) consumes raw FP32 activations directly; L20-23 MXFP8 consumes dynamic MXFP8 activations natively.
+    const bool use_doorbell = !all_res && doorbell_ != nullptr;
+    if (use_doorbell) {
+        // Graph-capturable path: publish the visit's ids/input rows to mapped host memory and ring the CPU coordinator
+        // before the GPU hit kernel; a wait kernel then guarantees the CPU rows are ready before merge reads them.
+        kernels::cpu_ring(moe_->d_ids, x_f32, T, static_cast<int>(lw.layer_idx), K, H, d_layer_blobs,
+                          doorbell_->x_dev(), doorbell_->ids_dev(), doorbell_->miss_dev(),
+                          doorbell_->bell_dev(), doorbell_->seq_dev(), stream_);
+    } else if (!all_res) {
+        check_cu(cudaMemcpyAsync(moe_->h_ids, moe_->d_ids, static_cast<size_t>(pairs) * sizeof(int32_t),
+                                 cudaMemcpyDeviceToHost, cu),
+                 "moe ids D2H", cuda_err_);
+        check_cu(cudaMemcpyAsync(moe_->h_x, x_f32, static_cast<size_t>(T) * H * sizeof(float),
+                                 cudaMemcpyDeviceToHost, cu),
+                 "moe x D2H", cuda_err_);
+        if (cudaEventRecord(static_cast<cudaEvent_t>(d2h_ev_), cu) != cudaSuccess)
+            check_cu(cudaGetLastError(), "moe D2H event record", cuda_err_);
+    }
     moengine::kernels::moe_plan(moe_->d_ids, T, K, E, d_layer_blobs, moe_->d_grp_ptr, moe_->d_grp_start,
                                 moe_->d_n_groups, moe_->d_ent_dst, moe_->d_ent_tok, stream_);
 
@@ -304,15 +324,17 @@ void InklingSession::run_moe_layer(const LayerWeights& lw, const float* x_f32, f
                                                  moe_->d_expert_y, stream_);
     }
 
-    if (!all_res) {
-        // Hybrid CPU fallback for spilled experts (overlapped with GPU via d2h_ev_).
-        check_cu(cudaMemcpyAsync(moe_->h_ids, moe_->d_ids, static_cast<size_t>(pairs) * sizeof(int32_t),
-                                 cudaMemcpyDeviceToHost, cu),
-                 "moe ids D2H", cuda_err_);
-        check_cu(cudaMemcpyAsync(moe_->h_x, x_f32, static_cast<size_t>(T) * H * sizeof(float),
-                                 cudaMemcpyDeviceToHost, cu),
-                 "moe x D2H", cuda_err_);
-        cudaEventRecord(static_cast<cudaEvent_t>(d2h_ev_), cu);
+    if (use_doorbell) {
+        kernels::cpu_wait(doorbell_->bell_dev(), stream_);
+        check_cu(cudaMemcpyAsync(doorbell_->miss_copy_dev(), doorbell_->miss_host(), static_cast<size_t>(pairs),
+                                 cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream_)),
+                 "moe cpu miss mask H2D", cuda_err_);
+        check_cu(cudaMemcpyAsync(doorbell_->out_copy_dev(), doorbell_->out_host(), static_cast<size_t>(pairs) * H * sizeof(float),
+                                 cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream_)),
+                 "moe cpu output H2D", cuda_err_);
+        kernels::cpu_merge(doorbell_->miss_copy_dev(), doorbell_->out_copy_dev(), moe_->d_expert_y, pairs, H, stream_);
+    } else if (!all_res) {
+        // Hybrid CPU fallback for spilled experts, now truly overlapped with the GPU hit kernel.
         cudaEventSynchronize(static_cast<cudaEvent_t>(d2h_ev_));
 
         std::vector<int> miss_pairs;
@@ -400,6 +422,134 @@ void InklingSession::run_moe_layer(const LayerWeights& lw, const float* x_f32, f
     }
 
     kernels::moe_combine_f32(moe_->d_expert_y, moe_->d_weights, T, K, H, out_f32, stream_);
+}
+
+
+// ================================ CPU expert doorbell coordinator ================================
+
+InklingCpuDoorbell::InklingCpuDoorbell(InklingModel& model, moengine::kernels::cpu::ExpertPool* pool,
+                                       int H, int K, int E, int max_rows)
+    : model_(model), pool_(pool), H_(H), K_(K), E_(E), max_rows_(max_rows) {
+    const size_t pairs = static_cast<size_t>(max_rows_) * static_cast<size_t>(K_);
+    bool ok =
+        cudaHostAlloc(reinterpret_cast<void**>(&bell_h_), sizeof(kernels::CpuBell), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+        cudaHostGetDevicePointer(reinterpret_cast<void**>(&bell_d_), bell_h_, 0) == cudaSuccess &&
+        cudaHostAlloc(reinterpret_cast<void**>(&x_h_), pairs * static_cast<size_t>(H_) * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+        cudaHostGetDevicePointer(reinterpret_cast<void**>(&x_d_), x_h_, 0) == cudaSuccess &&
+        cudaHostAlloc(reinterpret_cast<void**>(&ids_h_), pairs * sizeof(int32_t), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+        cudaHostGetDevicePointer(reinterpret_cast<void**>(&ids_d_), ids_h_, 0) == cudaSuccess &&
+        cudaHostAlloc(reinterpret_cast<void**>(&miss_h_), pairs, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+        cudaHostGetDevicePointer(reinterpret_cast<void**>(&miss_d_), miss_h_, 0) == cudaSuccess &&
+        cudaMalloc(reinterpret_cast<void**>(&miss_copy_), pairs) == cudaSuccess &&
+        cudaHostAlloc(reinterpret_cast<void**>(&out_h_), pairs * static_cast<size_t>(H_) * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+        cudaHostGetDevicePointer(reinterpret_cast<void**>(&out_d_), out_h_, 0) == cudaSuccess &&
+        cudaMalloc(reinterpret_cast<void**>(&out_copy_), pairs * static_cast<size_t>(H_) * sizeof(float)) == cudaSuccess &&
+        cudaMalloc(reinterpret_cast<void**>(&seq_), 2 * sizeof(uint32_t)) == cudaSuccess &&
+        cudaMemset(seq_, 0, 2 * sizeof(uint32_t)) == cudaSuccess;
+    if (!ok) {
+        cudaGetLastError();
+        moengine::log::error("moengine inkling2", "cannot allocate the CPU expert doorbell buffers");
+        return;
+    }
+    *bell_h_ = kernels::CpuBell{};
+    thread_ = std::thread([this] { run_loop(); });
+}
+
+InklingCpuDoorbell::~InklingCpuDoorbell() {
+    stop();
+    if (thread_.joinable()) thread_.join();
+    if (seq_) cudaFree(seq_);
+    if (out_copy_) cudaFree(out_copy_);
+    if (miss_copy_) cudaFree(miss_copy_);
+    for (void* q : {static_cast<void*>(bell_h_), static_cast<void*>(x_h_), static_cast<void*>(ids_h_),
+                    static_cast<void*>(miss_h_), static_cast<void*>(out_h_)})
+        if (q) cudaFreeHost(q);
+}
+
+void InklingCpuDoorbell::stop() {
+    if (bell_h_) std::atomic_ref<uint32_t>(bell_h_->abort).store(1u, std::memory_order_release);
+    stop_.store(true, std::memory_order_release);
+}
+
+void InklingCpuDoorbell::process(int layer, int rows, uint32_t ticket) {
+    if (layer < 0 || layer >= static_cast<int>(model_.layers().size())) {
+        std::atomic_ref<uint32_t>(bell_h_->done).store(ticket, std::memory_order_release);
+        return;
+    }
+    int rows_any = 0;
+    for (int p = 0; p < rows * K_; ++p) rows_any |= miss_h_[p];
+    if (rows_any) {
+        const LayerWeights& lw = model_.layers()[static_cast<size_t>(layer)];
+        const moengine::kernels::cpu::NativeFmt& fmt =
+            lw.is_mxfp8 ? model_.cpu_mxfp8_fmt() : model_.cpu_nvfp4_fmt();
+        const uint8_t* host_arena = lw.is_mxfp8 ? model_.mxfp8_host_arena() : model_.nvfp4_host_arena();
+        const uint64_t blob_bytes = lw.is_mxfp8 ? model_.mxfp8_blob_bytes() : model_.nvfp4_blob_bytes();
+        const uint64_t layer_bytes = lw.is_mxfp8 ? model_.mxfp8_layer_bytes() : model_.nvfp4_layer_bytes();
+        if (host_arena != nullptr && pool_ != nullptr) {
+            thread_local std::vector<uint8_t> acts;
+            thread_local std::vector<moengine::kernels::cpu::ExpertJobMulti> jobs;
+            thread_local std::vector<int> expert_job;
+            const size_t act_stride = std::max<size_t>(fmt.act_bytes, 64u);
+            acts.resize(static_cast<size_t>(rows) * act_stride);
+            for (int t = 0; t < rows; ++t)
+                moengine::kernels::cpu::native_quant_act(
+                    fmt, x_h_ + static_cast<size_t>(t) * H_,
+                    acts.data() + static_cast<size_t>(t) * act_stride);
+            expert_job.assign(static_cast<size_t>(E_), -1);
+            jobs.clear();
+            for (int p = 0; p < rows * K_; ++p) {
+                if (!miss_h_[p]) continue;
+                const int e = ids_h_[p];
+                if (e < 0 || e >= E_) continue;
+                const int t = p / K_;
+                int j = expert_job[static_cast<size_t>(e)];
+                if (j < 0 || jobs[static_cast<size_t>(j)].nt >= moengine::kernels::cpu::MAXT) {
+                    j = static_cast<int>(jobs.size());
+                    expert_job[static_cast<size_t>(e)] = j;
+                    moengine::kernels::cpu::ExpertJobMulti job{};
+                    job.blob = host_arena + static_cast<uint64_t>(lw.sub_idx) * layer_bytes +
+                               static_cast<uint64_t>(e) * blob_bytes;
+                    jobs.push_back(job);
+                }
+                auto& job = jobs[static_cast<size_t>(j)];
+                job.nact[job.nt] = acts.data() + static_cast<size_t>(t) * act_stride;
+                job.out[job.nt] = out_h_ + static_cast<size_t>(p) * H_;
+                ++job.nt;
+            }
+            if (!jobs.empty())
+                pool_->run_split_multi_native(fmt, jobs.data(), static_cast<int>(jobs.size()));
+        }
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+    std::atomic_ref<uint32_t>(bell_h_->done).store(ticket, std::memory_order_release);
+
+}
+
+void InklingCpuDoorbell::run_loop() {
+    uint32_t spins = 0;
+    while (!stop_.load(std::memory_order_acquire)) {
+        const uint32_t code = std::atomic_ref<uint32_t>(bell_h_->ring).load(std::memory_order_acquire);
+        if (code == 0) {
+            if ((++spins & 1023u) == 0) std::this_thread::yield();
+            else moengine::platform::cpu_relax();
+            continue;
+        }
+        spins = 0;
+        std::atomic_ref<uint32_t>(bell_h_->ring).store(0u, std::memory_order_relaxed);
+        const uint32_t ticket = bell_h_->ticket;
+        const int rows = static_cast<int>((code >> 16) & 0xFFu);
+        const int layer = static_cast<int>((code >> 8) & 0xFFu);
+        process(layer, rows, ticket);
+    }
+}
+
+void InklingSession::ensure_doorbell() {
+    if (doorbell_ || model_.all_experts_resident()) return;
+    if (!cpu_pool_) return;
+    doorbell_ = std::make_unique<InklingCpuDoorbell>(
+        model_, cpu_pool_.get(), model_.meta().hidden_size, model_.meta().num_experts_per_tok,
+        model_.meta().n_routed_experts, kMaxBatchRows);
+    moengine::log::info("moengine inkling2", "CPU expert doorbell ready (graph-capturable hybrid decode)");
 }
 
 }  // namespace moengine::models::inkling2

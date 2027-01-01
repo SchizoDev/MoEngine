@@ -160,18 +160,23 @@ public:
             }
         }
 
-        // Official vLLM default KV cache dtype is bfloat16 (`auto` -> `bfloat16`); `fp8`/`fp8_e4m3` is opt-in lossy.
+        // Official vLLM default KV cache dtype is bfloat16 (`auto` -> `bfloat16`); `fp8`/`fp8_e4m3` and
+        // `nvfp4`/`fp4` are opt-in lossy formats.
         if (o.kv.empty() || o.kv == "auto" || o.kv == "bfloat16") o.kv = "bf16";
         if (o.kv == "fp8_e4m3") o.kv = "fp8";
-        if (o.kv != "bf16" && o.kv != "fp8") {
+        if (o.kv == "nvfp4_e2m1" || o.kv == "fp4") o.kv = "nvfp4";
+        if (o.kv != "bf16" && o.kv != "fp8" && o.kv != "nvfp4") {
             moengine::log::error("inkling2",
-                                 "unsupported --kv-cache-dtype '%s': official Inkling 2 supports 'bf16' (default) or opt-in 'fp8' (no silent aliasing)",
+                                 "unsupported --kv-cache-dtype '%s': official Inkling 2 supports 'bf16' (default), opt-in 'fp8', or opt-in 'nvfp4' (no silent aliasing)",
                                  o.kv.c_str());
             return 2;
         }
         if (o.kv == "fp8") {
             o.lossy.push_back({"--kv-cache-dtype fp8",
                                "unit-scale E4M3 KV cache (Lossy / approximate vs official bfloat16 baseline)"});
+        } else if (o.kv == "nvfp4") {
+            o.lossy.push_back({"--kv-cache-dtype nvfp4",
+                               "NVFP4 KV cache: E2M1 codes with an E4M3 scale per 16 values (Lossy / approximate vs official bfloat16 baseline)"});
         }
         return std::nullopt;
     }
@@ -209,6 +214,7 @@ public:
             }
             opts.nvfp4_arena = source->nvfp4_arena->data();
             opts.nvfp4_arena_bytes = source->nvfp4_arena->capacity;
+            moengine::log::info("moengine inkling2", "NVFP4 expert arena: %s", source->nvfp4_arena->note.c_str());
         }
 
         if (probe.n_mxfp8_layers > 0) {
@@ -222,6 +228,7 @@ public:
             }
             opts.mxfp8_arena = source->mxfp8_arena->data();
             opts.mxfp8_arena_bytes = source->mxfp8_arena->capacity;
+            moengine::log::info("moengine inkling2", "MXFP8 expert arena: %s", source->mxfp8_arena->note.c_str());
         }
 
         source->checkpoint = std::make_unique<DirectCheckpoint>();

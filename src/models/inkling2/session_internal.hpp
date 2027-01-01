@@ -24,11 +24,51 @@
 
 #include <algorithm>
 #include <atomic>
+#include <thread>
 #include <cmath>
 #include <cstring>
 #include <vector>
 
 namespace moengine::models::inkling2 {
+
+/// Graph-capturable host-side CPU expert coordinator for spilled Inkling experts.
+class InklingCpuDoorbell {
+public:
+    InklingCpuDoorbell(InklingModel& model, moengine::kernels::cpu::ExpertPool* pool,
+                       int H, int K, int E, int max_rows);
+    ~InklingCpuDoorbell();
+    InklingCpuDoorbell(const InklingCpuDoorbell&) = delete;
+    InklingCpuDoorbell& operator=(const InklingCpuDoorbell&) = delete;
+
+    void stop();
+    kernels::CpuBell* bell_dev() const { return bell_d_; }
+    float* x_dev() const { return x_d_; }
+    int32_t* ids_dev() const { return ids_d_; }
+    uint8_t* miss_dev() const { return miss_d_; }
+    const uint8_t* miss_host() const { return miss_h_; }
+    uint8_t* miss_copy_dev() const { return miss_copy_; }
+    float* out_dev() const { return out_d_; }
+    const float* out_host() const { return out_h_; }
+    float* out_copy_dev() const { return out_copy_; }
+    uint32_t* seq_dev() const { return seq_; }
+
+private:
+    void run_loop();
+    void process(int layer, int rows, uint32_t ticket);
+    InklingModel& model_;
+    moengine::kernels::cpu::ExpertPool* pool_;
+    int H_, K_, E_, max_rows_;
+    kernels::CpuBell* bell_h_ = nullptr;
+    kernels::CpuBell* bell_d_ = nullptr;
+    float* x_h_ = nullptr; float* x_d_ = nullptr;
+    int32_t* ids_h_ = nullptr; int32_t* ids_d_ = nullptr;
+    uint8_t* miss_h_ = nullptr; uint8_t* miss_d_ = nullptr; uint8_t* miss_copy_ = nullptr;
+    float* out_h_ = nullptr; float* out_d_ = nullptr; float* out_copy_ = nullptr;
+    uint32_t* seq_ = nullptr;
+    std::thread thread_;
+    std::atomic<bool> stop_{false};
+};
+
 
 struct InklingMoeScratch {
     int cap_T = 0;
@@ -140,6 +180,7 @@ struct InklingMoeScratch {
             cudaError_t ce = cudaMalloc(&ptr, bytes);
             if (ce != cudaSuccess) {
                 err = std::string("inkling2: cudaMalloc(") + what + ") failed: " + cudaGetErrorString(ce);
+                (void) cudaGetLastError();
                 return false;
             }
             return true;
@@ -149,6 +190,7 @@ struct InklingMoeScratch {
             cudaError_t ce = cudaHostAlloc(&ptr, bytes, cudaHostAllocDefault);
             if (ce != cudaSuccess) {
                 err = std::string("inkling2: cudaHostAlloc(") + what + ") failed: " + cudaGetErrorString(ce);
+                (void) cudaGetLastError();
                 return false;
             }
             return true;

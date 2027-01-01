@@ -2,6 +2,7 @@
 
 add_library(inkling2_kernels STATIC
   src/models/inkling2/kernels/inkling2_ops.cu
+  src/models/inkling2/kernels/doorbell.cu
   src/models/inkling2/kernels/inkling2_attn.cu
   src/models/inkling2/kernels/dspark.cu
   src/models/inkling2/kernels/vision.cu)
