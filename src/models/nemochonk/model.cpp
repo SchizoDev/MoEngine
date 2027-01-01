@@ -1167,8 +1167,9 @@ model::Result NemochonkModel::attach(const model::LoadRequest& req,
     }
 
     // Use hybrid P-core-first worker selection on hybrid CPUs (or --pool-workers / --pool-affinity override).
-    pool_affinity_ = req.pool_affinity_given ? req.pool_affinity : kernels::cpu::PoolAffinity::Auto;
-    pool_workers_ = kernels::cpu::start_pool_workers(req.pool_workers, req.pool_affinity_given, pool_affinity_);
+    pool_affinity_ = req.pool_affinity_given ? req.pool_affinity : moengine::kernels::cpu::PoolAffinity::Auto;
+    pool_workers_ =
+        moengine::kernels::cpu::start_pool_workers(req.pool_workers, req.pool_affinity_given, pool_affinity_);
     if (pool_workers_ < 1) pool_workers_ = 1;
     moengine::log::info("moengine nemochonk", "CPU expert pool: %d workers%s", pool_workers_,
                         req.pool_workers > 0 ? " (--pool-workers)" : " (auto hybrid)");

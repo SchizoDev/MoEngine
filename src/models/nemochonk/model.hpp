@@ -185,7 +185,7 @@ public:
     ImageEncoder& encoder() { return vision_encoder_; }
     int64_t max_ctx() const { return max_ctx_; }
     int pool_workers() const { return pool_workers_; }
-    kernels::cpu::PoolAffinity pool_affinity() const { return pool_affinity_; }
+    moengine::kernels::cpu::PoolAffinity pool_affinity() const { return pool_affinity_; }
     model::BatchShared& batch_shared() { return batch_shared_; }
     /// Uploads `steer_id`'s set once into a cached device basis table and returns it (idempotent).
     model::Result ensure_steering_gpu(int32_t steer_id, const core::SteeringBank& bank);
@@ -269,7 +269,7 @@ private:
     uint32_t doorbell_win_seq_ = 0;
     int device_ = -1;
     int pool_workers_ = 0;
-    kernels::cpu::PoolAffinity pool_affinity_ = kernels::cpu::PoolAffinity::Auto;
+    moengine::kernels::cpu::PoolAffinity pool_affinity_ = moengine::kernels::cpu::PoolAffinity::Auto;
     model::BatchShared batch_shared_;
     program::KvBudgetOptions kv_budget_;
     program::KvBudgetPlan kv_budget_plan_;
