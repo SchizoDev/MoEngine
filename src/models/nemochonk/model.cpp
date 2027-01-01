@@ -1166,13 +1166,12 @@ model::Result NemochonkModel::attach(const model::LoadRequest& req,
                             (long long) kv_budget_plan_.resolved_tokens, kv_budget_plan_.binding_constraint);
     }
 
-    // NemoChonk's row-sliced CPU expert pool scales with every physical core (E-cores included): the ABBA sweep at
-    // 108K context measured 23 workers (all cores less the host's) ahead of the hybrid 15 and P-core-only 7, so the
-    // default stays hw - 1 while --pool-workers still overrides it.
-    const int hw = static_cast<int>(std::thread::hardware_concurrency());
-    pool_workers_ = req.pool_workers > 0 ? req.pool_workers : std::max(1, hw > 1 ? hw - 1 : 1);
+    // Use hybrid P-core-first worker selection on hybrid CPUs (or --pool-workers / --pool-affinity override).
+    pool_affinity_ = req.pool_affinity_given ? req.pool_affinity : kernels::cpu::PoolAffinity::Auto;
+    pool_workers_ = kernels::cpu::start_pool_workers(req.pool_workers, req.pool_affinity_given, pool_affinity_);
+    if (pool_workers_ < 1) pool_workers_ = 1;
     moengine::log::info("moengine nemochonk", "CPU expert pool: %d workers%s", pool_workers_,
-                        req.pool_workers > 0 ? " (--pool-workers)" : " (auto)");
+                        req.pool_workers > 0 ? " (--pool-workers)" : " (auto hybrid)");
 
     // Build the MTP draft head's 2-bit screen now that the head rows have landed on the card.
     if (head_screen_) {

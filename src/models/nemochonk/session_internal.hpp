@@ -10,6 +10,7 @@
 #include "moengine/kernels/cpu/mxfp4_avx2.hpp"
 #include "moengine/kernels/cpu/mxfp4_act_vnni.hpp"
 #include "moengine/kernels/cpu/mxfp4_mxfp8_avx2.hpp"
+#include "moengine/kernels/cpu/pool.hpp"
 #include "moengine/kernels/mxfp4_expert.hpp"
 #include "moengine/kernels/dense_ops.hpp"
 #include "moengine/kernels/expert_plan.hpp"
@@ -415,7 +416,8 @@ class NemochonkCpuPool {
 public:
     static constexpr int kRowSliceMaxT = 64;
 
-    NemochonkCpuPool(int n_workers, int max_chunk, int latent_dim, int ff_dim)
+    NemochonkCpuPool(int n_workers, int max_chunk, int latent_dim, int ff_dim,
+                     kernels::cpu::PoolAffinity affinity = kernels::cpu::PoolAffinity::Auto)
         : n_workers_(std::max(1, n_workers)),
           latent_dim_(latent_dim),
           ff_dim_(ff_dim),
@@ -428,9 +430,14 @@ public:
                           static_cast<size_t>(shared_h_stride_t_) * static_cast<size_t>(latent_dim_));
         host_h_fp32_.resize(static_cast<size_t>(kRowSliceMaxT) * static_cast<size_t>(ff_dim_));
         host_o_fp32_.resize(static_cast<size_t>(kRowSliceMaxT) * static_cast<size_t>(latent_dim_));
+        const auto topo = kernels::cpu::detect_cpu_topology(/*skip_first=*/true, affinity);
         workers_.reserve(static_cast<size_t>(n_workers_));
         for (int ti = 0; ti < n_workers_; ++ti) {
             workers_.emplace_back([this, ti]() { worker_loop(ti); });
+            if (!topo.worker_cores.empty()) {
+                const int core_id = topo.worker_cores[static_cast<size_t>(ti) % topo.worker_cores.size()];
+                (void) moengine::platform::pin_thread_to_cpus(workers_.back(), {core_id});
+            }
         }
     }
 

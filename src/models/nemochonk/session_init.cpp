@@ -1023,7 +1023,7 @@ model::Result NemochonkSession::init(NemochonkSession* shared_owner) {
         }
         if (ok) {
             cpu_pool_ = std::make_shared<NemochonkCpuPool>(n_workers, prefill_cap_, m.expert_latent_dim,
-                                                           m.expert_hidden_dim);
+                                                           m.expert_hidden_dim, model_.pool_affinity());
         }
     }
 
